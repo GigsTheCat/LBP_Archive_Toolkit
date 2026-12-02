@@ -100,7 +100,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (selected.Hash == null || selected.Description == null)
                 {
-                    var dbService = new DatabaseService(ConfigManager.DatabasePath);
+                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
                     await dbService.FetchLevelDetailsAsync(selected);
                     PlaylistsManager.Save();
                 }
@@ -290,7 +290,7 @@ namespace LbpArchiveToolkit.ViewModels
                     int count = reader.ReadInt32();
                     
                     var newPlaylist = new Playlist { Id = Guid.NewGuid().ToString(), Name = name };
-                    var dbService = new DatabaseService(ConfigManager.DatabasePath);
+                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
                     
                     var fetchedLevels = new List<LevelItem>();
                     for (int i = 0; i < count; i++)
@@ -417,6 +417,16 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 var selectedItems = items.Cast<LevelItem>().ToList();
                 await LevelExtractionService.ExtractLevelsAsync(selectedItems, _viewService);
+            }
+        }
+
+        public void Cleanup()
+        {
+            if (_iconCts != null)
+            {
+                _iconCts.Cancel();
+                _iconCts.Dispose();
+                _iconCts = null;
             }
         }
     }

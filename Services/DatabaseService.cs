@@ -8,7 +8,7 @@ using System.Text;
 
 namespace LbpArchiveToolkit.Services
 {
-    public partial class DatabaseService
+    public partial class DatabaseService : IDisposable
     {
         #region State & Caching
 
@@ -1536,6 +1536,21 @@ namespace LbpArchiveToolkit.Services
 
         private static int GetTagIndex(string tagName) => 
             _tagToIndexMap.TryGetValue(tagName, out int index) ? index : -1;
+
+        public void Dispose()
+        {
+            if (_keepAliveMemConn != null)
+            {
+                try
+                {
+                    _keepAliveMemConn.Close();
+                    _keepAliveMemConn.Dispose();
+                }
+                catch { }
+                _keepAliveMemConn = null;
+            }
+            _ramLoadLock.Dispose();
+        }
 
         #endregion
     }

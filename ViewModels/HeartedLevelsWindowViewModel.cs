@@ -80,7 +80,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (selected.Hash == null || selected.Description == null)
                 {
-                    var dbService = new DatabaseService(ConfigManager.DatabasePath);
+                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
                     await dbService.FetchLevelDetailsAsync(selected);
                     HeartedLevelsManager.Save();
                 }
@@ -188,6 +188,16 @@ namespace LbpArchiveToolkit.ViewModels
                 });
 
                 StatusText = "Extraction finished.";
+            }
+        }
+
+        public void Cleanup()
+        {
+            if (_iconCts != null)
+            {
+                _iconCts.Cancel();
+                _iconCts.Dispose();
+                _iconCts = null;
             }
         }
     }

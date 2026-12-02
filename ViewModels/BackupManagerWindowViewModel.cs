@@ -177,7 +177,11 @@ namespace LbpArchiveToolkit.ViewModels
 
                 if (!selected.IsLocked.HasValue)
                 {
-                    _sltCts?.Cancel();
+                    if (_sltCts != null)
+                    {
+                        _sltCts.Cancel();
+                        _sltCts.Dispose();
+                    }
                     _sltCts = new CancellationTokenSource();
                     var token = _sltCts.Token;
 
@@ -479,6 +483,16 @@ namespace LbpArchiveToolkit.ViewModels
             Directory.CreateDirectory(destDir);
             foreach (string file in Directory.GetFiles(sourceDir)) File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)));
             foreach (string dir in Directory.GetDirectories(sourceDir)) CopyDirectoryRecursively(dir, Path.Combine(destDir, Path.GetFileName(dir)));
+        }
+
+        public void Cleanup()
+        {
+            if (_sltCts != null)
+            {
+                _sltCts.Cancel();
+                _sltCts.Dispose();
+                _sltCts = null;
+            }
         }
 
     }

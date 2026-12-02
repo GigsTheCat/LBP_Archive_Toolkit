@@ -214,5 +214,15 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
+        public void Cleanup()
+        {
+            if (_iconCts != null)
+            {
+                _iconCts.Cancel();
+                _iconCts.Dispose();
+                _iconCts = null;
+            }
+        }
+
     }
 }

@@ -110,7 +110,7 @@ namespace LbpArchiveToolkit.Utils
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(pixels);
+                if (w > 0 && h > 0) ArrayPool<byte>.Shared.Return(pixels);
             }
         }
 
@@ -353,7 +353,7 @@ namespace LbpArchiveToolkit.Utils
                 finally
                 {
                     ArrayPool<byte>.Shared.Return(finalData);
-                    if (unswizzled != null) ArrayPool<byte>.Shared.Return(unswizzled);
+                    if (unswizzled != null && !ReferenceEquals(unswizzled, finalData)) ArrayPool<byte>.Shared.Return(unswizzled);
                 }
             }
 

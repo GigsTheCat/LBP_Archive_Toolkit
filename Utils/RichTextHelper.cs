@@ -80,7 +80,12 @@ namespace LbpArchiveToolkit.Utils
                     element.ToolTipOpening -= OnToolTipOpening;
                     element.ToolTipOpening += OnToolTipOpening;
 
-                    if (element.ToolTip == null)
+                    if (element.ToolTip is ToolTip existingTip)
+                    {
+                        existingTip.Content = "Loading...";
+                        existingTip.Tag = null;
+                    }
+                    else
                     {
                         element.ToolTip = new ToolTip { Content = "Loading..." };
                     }
@@ -99,7 +104,12 @@ namespace LbpArchiveToolkit.Utils
                     fce.ToolTipOpening -= OnToolTipOpening;
                     fce.ToolTipOpening += OnToolTipOpening;
 
-                    if (fce.ToolTip == null)
+                    if (fce.ToolTip is ToolTip existingTip)
+                    {
+                        existingTip.Content = "Loading...";
+                        existingTip.Tag = null;
+                    }
+                    else
                     {
                         fce.ToolTip = new ToolTip { Content = "Loading..." };
                     }

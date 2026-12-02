@@ -107,12 +107,21 @@ namespace LbpArchiveToolkit
 
         protected override void OnClosing(CancelEventArgs e)
         {
+            if (_toastCts != null)
+            {
+                _toastCts.Cancel();
+                _toastCts.Dispose();
+                _toastCts = null;
+            }
+            notificationToastPopup.PlacementTarget = null;
+            _lastContextElement = null;
+
             LbpArchiveToolkit.Utils.WindowPositionManager.SavePosition(this);
             _viewModel.SaveState();
             base.OnClosing(e);
         }
 
-        private FrameworkElement? _lastContextElement;
+        private WeakReference<FrameworkElement>? _lastContextElement;
         private Point _lastRightClickPoint;
 
         private async void Vm_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -175,7 +184,7 @@ namespace LbpArchiveToolkit
             {
                 if (menu.PlacementTarget is FrameworkElement feContext)
                 {
-                    _lastContextElement = feContext;
+                    _lastContextElement = new WeakReference<FrameworkElement>(feContext);
                 }
 
                 string? creatorName = null;
@@ -298,9 +307,9 @@ namespace LbpArchiveToolkit
             }
             else if (targetElementName == "ContextElement")
             {
-                if (_lastContextElement != null && _lastContextElement.IsVisible)
+                if (_lastContextElement != null && _lastContextElement.TryGetTarget(out var lastContextElement) && lastContextElement.IsVisible)
                 {
-                    notificationToastPopup.PlacementTarget = _lastContextElement;
+                    notificationToastPopup.PlacementTarget = lastContextElement;
                     notificationToastPopup.Placement = System.Windows.Controls.Primitives.PlacementMode.Top;
                     notificationToastPopup.HorizontalOffset = 0;
                     notificationToastPopup.VerticalOffset = -8;
@@ -332,7 +341,11 @@ namespace LbpArchiveToolkit
             var fadeIn = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200));
             notificationToastBorder.BeginAnimation(UIElement.OpacityProperty, fadeIn);
 
-            _toastCts?.Cancel();
+            if (_toastCts != null)
+            {
+                _toastCts.Cancel();
+                _toastCts.Dispose();
+            }
             _toastCts = new CancellationTokenSource();
             var token = _toastCts.Token;
 
@@ -345,6 +358,7 @@ namespace LbpArchiveToolkit
             {
                 await Task.Delay(300, token);
                 notificationToastPopup.IsOpen = false;
+                notificationToastPopup.PlacementTarget = null;
             }
             catch (TaskCanceledException) { }
         }

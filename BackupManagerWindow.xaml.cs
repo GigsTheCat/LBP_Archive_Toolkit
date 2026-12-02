@@ -32,5 +32,11 @@ namespace LbpArchiveToolkit
             => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
             
         private void TitleBar_Close_Click(object sender, RoutedEventArgs e) => Close();
+
+        protected override void OnClosed(System.EventArgs e)
+        {
+            (DataContext as BackupManagerWindowViewModel)?.Cleanup();
+            base.OnClosed(e);
+        }
     }
 }

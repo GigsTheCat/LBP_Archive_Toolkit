@@ -365,10 +365,12 @@ namespace LbpArchiveToolkit.ViewModels
             }
 
             ConfigManager.SaveConfig();
+            _dbService.Dispose();
         }
 
         public void RefreshDatabaseService()
         {
+            _dbService.Dispose();
             _dbService = new DatabaseService(ConfigManager.DatabasePath);
             OnPropertyChanged(nameof(IsContributorsVisible));
             OnPropertyChanged(nameof(IsObjectContributorsVisible));
