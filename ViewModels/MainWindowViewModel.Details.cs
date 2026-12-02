@@ -38,7 +38,18 @@ namespace LbpArchiveToolkit.ViewModels
 
             if (currentLevel.Hash == null || currentLevel.Description == null)
             {
-                await _dbService.FetchLevelDetailsAsync(currentLevel);
+                try
+                {
+                    await _dbService.FetchLevelDetailsAsync(currentLevel);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log("MainWindowViewModel.UpdateLevelDetails", ex);
+                }
             }
 
             if (SelectedLevel != currentLevel) return;

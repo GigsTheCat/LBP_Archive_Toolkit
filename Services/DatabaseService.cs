@@ -15,8 +15,14 @@ namespace LbpArchiveToolkit.Services
         private readonly string _dbPath;
         private readonly System.Threading.Lock _schemaLock = new();
 
+        private readonly string _ramDbName = $"lbpramdb_{Guid.NewGuid():N}";
         private SqliteConnection? _keepAliveMemConn;
         private readonly SemaphoreSlim _ramLoadLock = new(1, 1);
+        private readonly System.Threading.Lock _memConnLock = new();
+        private readonly CancellationTokenSource _disposeCts = new();
+        private int _disposed;
+        private int _ramLoadUsers;
+        private int _locksDisposed;
 
         private volatile bool _isSchemaResolved = false;
         private bool _hasFtsTable = false;
@@ -108,12 +114,43 @@ namespace LbpArchiveToolkit.Services
             _dbPath = dbPath;
         }
 
-        private string GetConnectionString()
+        private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken token)
         {
-            if (LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam && _keepAliveMemConn != null)
-                return "Data Source=lbpramdb;Mode=Memory;Cache=Shared;Pooling=False";
+            token.ThrowIfCancellationRequested();
 
-            return new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ConnectionString;
+            SqliteConnection conn;
+            lock (_memConnLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new OperationCanceledException(token);
+
+                if (LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam && _keepAliveMemConn != null)
+                {
+                    conn = new SqliteConnection($"Data Source={_ramDbName};Mode=Memory;Cache=Shared;Pooling=False");
+                    try
+                    {
+                        conn.Open();
+                        return conn;
+                    }
+                    catch
+                    {
+                        conn.Dispose();
+                        throw;
+                    }
+                }
+            }
+
+            conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ConnectionString);
+            try
+            {
+                await conn.OpenAsync(token).ConfigureAwait(false);
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
         }
 
         private void ApplyConnectionOptimizations(SqliteConnection conn, bool isLightweight = false)
@@ -136,15 +173,35 @@ namespace LbpArchiveToolkit.Services
             }
         }
 
-        private async Task EnsureRamDbLoadedAsync(IProgress<string>? progress)
+        private async Task EnsureRamDbLoadedAsync(IProgress<string>? progress, CancellationToken token = default)
         {
-            if (!LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam || _keepAliveMemConn != null) return;
+            if (!LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam) return;
 
-            await _ramLoadLock.WaitAsync().ConfigureAwait(false);
+            lock (_memConnLock)
+            {
+                if (_keepAliveMemConn != null && Volatile.Read(ref _disposed) == 0) return;
+            }
+
+            Interlocked.Increment(ref _ramLoadUsers);
             try
             {
-                if (_keepAliveMemConn == null)
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new OperationCanceledException(token);
+
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
+                var linkedToken = linkedCts.Token;
+
+                await _ramLoadLock.WaitAsync(linkedToken).ConfigureAwait(false);
+                try
                 {
+                    if (Volatile.Read(ref _disposed) != 0)
+                        throw new OperationCanceledException(linkedToken);
+
+                    lock (_memConnLock)
+                    {
+                        if (_keepAliveMemConn != null) return;
+                    }
+
                     string sizeStr = "the";
                     if (File.Exists(_dbPath))
                     {
@@ -156,26 +213,53 @@ namespace LbpArchiveToolkit.Services
                         catch { }
                     }
                     progress?.Report($"Loading {sizeStr} database into RAM... (This may take a moment)");
-                    
+
                     await Task.Run(() =>
                     {
-                        var memConn = new SqliteConnection("Data Source=lbpramdb;Mode=Memory;Cache=Shared");
-                        memConn.Open();
+                        linkedToken.ThrowIfCancellationRequested();
 
-                        var builder = new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false };
-                        using var diskConn = new SqliteConnection(builder.ConnectionString);
-                        diskConn.Open();
+                        var memConn = new SqliteConnection($"Data Source={_ramDbName};Mode=Memory;Cache=Shared");
+                        try
+                        {
+                            memConn.Open();
 
-                        // Performs an ultra-fast raw page copy from the SSD directly into RAM
-                        diskConn.BackupDatabase(memConn);
+                            var builder = new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false };
+                            using var diskConn = new SqliteConnection(builder.ConnectionString);
+                            diskConn.Open();
 
-                        _keepAliveMemConn = memConn;
-                    }).ConfigureAwait(false);
+                            // Performs an ultra-fast raw page copy from the SSD directly into RAM
+                            diskConn.BackupDatabase(memConn);
+
+                            lock (_memConnLock)
+                            {
+                                if (Volatile.Read(ref _disposed) != 0 || linkedToken.IsCancellationRequested)
+                                {
+                                    memConn.Close();
+                                    memConn.Dispose();
+                                    linkedToken.ThrowIfCancellationRequested();
+                                    return;
+                                }
+                                _keepAliveMemConn = memConn;
+                            }
+                        }
+                        catch
+                        {
+                            memConn.Dispose();
+                            throw;
+                        }
+                    }, linkedToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _ramLoadLock.Release();
                 }
             }
             finally
             {
-                _ramLoadLock.Release();
+                if (Interlocked.Decrement(ref _ramLoadUsers) == 0 && Volatile.Read(ref _disposed) != 0)
+                {
+                    TryDisposeRamLoadResources();
+                }
             }
         }
 
@@ -202,8 +286,7 @@ namespace LbpArchiveToolkit.Services
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
             if (_colDesc == "NULL") return "No description provided.";
             
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             using var cmd = new SqliteCommand($"SELECT {_colDesc} FROM slot WHERE id = @id", conn);
             cmd.Parameters.AddWithValue("@id", levelId);
             
@@ -217,8 +300,7 @@ namespace LbpArchiveToolkit.Services
             if (level.Hash != null && level.Description != null) return;
 
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
 
             string q = $"SELECT {_colHash}, {_colIcon}, {_colLabels}, {_colTags}, {_colCommunityLabels}, {_colDesc} FROM slot WHERE id = @id";
             using var cmd = new SqliteCommand(q, conn);
@@ -245,15 +327,14 @@ namespace LbpArchiveToolkit.Services
 
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
 
-            // Copy disk database into DDR5 RAM if requested
+            // Copy disk database into RAM if requested
             if (LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam)
             {
-                await EnsureRamDbLoadedAsync(progress).ConfigureAwait(false);
+                await EnsureRamDbLoadedAsync(progress, token).ConfigureAwait(false);
             }
 
             // Route standard SQL queries to whichever database source was resolved
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             long reqL0 = 0, reqL1 = 0;
@@ -879,11 +960,10 @@ namespace LbpArchiveToolkit.Services
 
                 if (LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam)
                 {
-                    await EnsureRamDbLoadedAsync(null).ConfigureAwait(false);
+                    await EnsureRamDbLoadedAsync(null, token).ConfigureAwait(false);
                 }
 
-                using var conn = new SqliteConnection(GetConnectionString());
-                await conn.OpenAsync(token).ConfigureAwait(false);
+                using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
                 ApplyConnectionOptimizations(conn);
 
                 var queryBuilder = new StringBuilder();
@@ -966,8 +1046,7 @@ namespace LbpArchiveToolkit.Services
 
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn, true);
 
             string query;
@@ -1027,8 +1106,7 @@ namespace LbpArchiveToolkit.Services
             var list = new List<string>();
             if (!_hasContribsTable) return list;
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT npHandle FROM level_contributors WHERE slot_id = @id ORDER BY npHandle ASC", conn);
@@ -1048,8 +1126,7 @@ namespace LbpArchiveToolkit.Services
             var list = new List<string>();
             if (!_hasObjectContribsTable) return list;
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT npHandle FROM object_contributors WHERE slot_id = @id ORDER BY npHandle ASC", conn);
@@ -1068,8 +1145,7 @@ namespace LbpArchiveToolkit.Services
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
             if (!_hasObjectOriginsTable) return false;
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT 1 FROM object_origins WHERE origin_slot_id = @id LIMIT 1", conn);
@@ -1085,8 +1161,7 @@ namespace LbpArchiveToolkit.Services
             var list = new List<(long id, string name)>();
             if (!_hasObjectOriginsTable) return list;
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             // Limit to 500 to prevent massive text rendering from crashing the UI
@@ -1107,8 +1182,7 @@ namespace LbpArchiveToolkit.Services
             var list = new List<(long id, string name)>();
             if (!_hasObjectOriginsTable) return list;
 
-            using var conn = new SqliteConnection(GetConnectionString());
-            await conn.OpenAsync(token).ConfigureAwait(false);
+            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
             ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT s.id, s.name FROM object_origins oo JOIN slot s ON oo.origin_slot_id = s.id WHERE oo.slot_id = @id ORDER BY oo.object_count DESC", conn);
@@ -1537,19 +1611,45 @@ namespace LbpArchiveToolkit.Services
         private static int GetTagIndex(string tagName) => 
             _tagToIndexMap.TryGetValue(tagName, out int index) ? index : -1;
 
+        private void TryDisposeRamLoadResources()
+        {
+            if (Interlocked.Exchange(ref _locksDisposed, 1) == 0)
+            {
+                _ramLoadLock.Dispose();
+                _disposeCts.Dispose();
+            }
+        }
+
         public void Dispose()
         {
-            if (_keepAliveMemConn != null)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            if (Volatile.Read(ref _locksDisposed) == 0)
+            {
+                try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+
+            SqliteConnection? connToDispose;
+            lock (_memConnLock)
+            {
+                connToDispose = _keepAliveMemConn;
+                _keepAliveMemConn = null;
+            }
+
+            if (connToDispose != null)
             {
                 try
                 {
-                    _keepAliveMemConn.Close();
-                    _keepAliveMemConn.Dispose();
+                    connToDispose.Close();
+                    connToDispose.Dispose();
                 }
                 catch { }
-                _keepAliveMemConn = null;
             }
-            _ramLoadLock.Dispose();
+
+            if (Volatile.Read(ref _ramLoadUsers) == 0)
+            {
+                TryDisposeRamLoadResources();
+            }
         }
 
         #endregion
