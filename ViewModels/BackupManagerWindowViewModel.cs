@@ -60,6 +60,7 @@ namespace LbpArchiveToolkit.ViewModels
         public string IconStatusText { get; set => SetProperty(ref field, value); } = "Select a backup\nto view details";
 
         private CancellationTokenSource? _sltCts;
+        private bool _isCleanedUp;
 
         public ICommand ViewTexturesCommand { get; }
         public ICommand EditCommand { get; }
@@ -110,6 +111,8 @@ namespace LbpArchiveToolkit.ViewModels
                     .OrderByDescending(b => b.DateSaved)
                     .ToList();
             });
+
+            if (_isCleanedUp) return;
 
             BackupList.AddRange(backups);
 
@@ -165,6 +168,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async void UpdateSelectionDetails()
         {
+            if (_isCleanedUp) return;
             var selected = SelectedBackup;
             if (selected != null)
             {
@@ -487,6 +491,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void Cleanup()
         {
+            _isCleanedUp = true;
             if (_sltCts != null)
             {
                 _sltCts.Cancel();

@@ -227,8 +227,42 @@ namespace LbpArchiveToolkit.Services
                             using var diskConn = new SqliteConnection(builder.ConnectionString);
                             diskConn.Open();
 
-                            // Performs an ultra-fast raw page copy from the SSD directly into RAM
-                            diskConn.BackupDatabase(memConn);
+                            // Performs an incremental raw page copy from SSD into RAM so cancellation can abort between steps
+                            using var backup = SQLitePCL.raw.sqlite3_backup_init(memConn.Handle!, "main", diskConn.Handle!, "main");
+                            if (backup.IsInvalid)
+                            {
+                                int err = SQLitePCL.raw.sqlite3_errcode(memConn.Handle!);
+                                SqliteException.ThrowExceptionForRC(err, memConn.Handle);
+                            }
+
+                            int lastPct = -1;
+                            while (true)
+                            {
+                                linkedToken.ThrowIfCancellationRequested();
+                                int rc = SQLitePCL.raw.sqlite3_backup_step(backup, 4096);
+                                if (rc == SQLitePCL.raw.SQLITE_DONE) break;
+                                if (rc == SQLitePCL.raw.SQLITE_BUSY || rc == SQLitePCL.raw.SQLITE_LOCKED)
+                                {
+                                    Thread.Sleep(10);
+                                    continue;
+                                }
+                                if (rc != SQLitePCL.raw.SQLITE_OK)
+                                {
+                                    SqliteException.ThrowExceptionForRC(rc, memConn.Handle);
+                                }
+
+                                int pageCount = SQLitePCL.raw.sqlite3_backup_pagecount(backup);
+                                if (pageCount > 0)
+                                {
+                                    int remaining = SQLitePCL.raw.sqlite3_backup_remaining(backup);
+                                    int pct = (int)(((long)(pageCount - remaining) * 100) / pageCount);
+                                    if (pct != lastPct)
+                                    {
+                                        lastPct = pct;
+                                        progress?.Report($"Loading {sizeStr} database into RAM... ({pct}%)");
+                                    }
+                                }
+                            }
 
                             lock (_memConnLock)
                             {

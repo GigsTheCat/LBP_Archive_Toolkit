@@ -26,6 +26,7 @@ namespace LbpArchiveToolkit
         
         public bool HasContributorsTable => _viewModel.IsContributorsVisible;
         public bool HasObjectContributorsTable => _viewModel.IsObjectContributorsVisible;
+        public Services.DatabaseService DatabaseService => _viewModel.DatabaseService;
         public IReadOnlyDictionary<string, string> AvailableThemes => LbpArchiveToolkit.Themes.ThemeManager.AvailableThemes;
         
         public void InitiateCreatorSearch(string npHandle) => _viewModel.InitiateCreatorSearch(npHandle);
@@ -237,9 +238,9 @@ namespace LbpArchiveToolkit
 
         public void ApplyTheme(string themeName) => LbpArchiveToolkit.Themes.ThemeManager.ApplyTheme(themeName);
 
-        public void ShowSettingsDialog()
+        public bool ShowSettingsDialog()
         {
-            new SettingsWindow { Owner = this }.ShowDialog();
+            return new SettingsWindow { Owner = this }.ShowDialog() == true;
         }
 
         public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties)

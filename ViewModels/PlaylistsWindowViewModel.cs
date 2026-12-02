@@ -56,7 +56,9 @@ namespace LbpArchiveToolkit.ViewModels
         }
 
         private CancellationTokenSource? _iconCts;
+        private CancellationTokenSource? _importCts;
         private long _currentIconRequestId = -1;
+        private bool _isCleanedUp;
 
         public string LevelTitle { get; set => SetProperty(ref field, value); } = "";
         public string LevelCreator { get; set => SetProperty(ref field, value); } = "";
@@ -95,15 +97,24 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async void UpdateSelectionDetails()
         {
+            if (_isCleanedUp) return;
             var selected = SelectedLevel;
             if (selected != null)
             {
                 if (selected.Hash == null || selected.Description == null)
                 {
-                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
-                    await dbService.FetchLevelDetailsAsync(selected);
-                    PlaylistsManager.Save();
+                    try
+                    {
+                        await _viewService.DatabaseService.FetchLevelDetailsAsync(selected);
+                        PlaylistsManager.Save();
+                    }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("PlaylistsWindowViewModel.UpdateSelectionDetails", ex);
+                    }
                 }
+
+                if (_isCleanedUp || SelectedLevel != selected) return;
 
                 LevelTitle = selected.LevelName ?? "Unnamed Level";
                 LevelCreator = $"By: {selected.Creator ?? "Unknown"}  |  Game: {selected.Game ?? "Unknown"}";
@@ -289,15 +300,24 @@ namespace LbpArchiveToolkit.ViewModels
                     string name = reader.ReadString();
                     int count = reader.ReadInt32();
                     
+                    if (_isCleanedUp) return;
+
+                    _importCts?.Cancel();
+                    _importCts?.Dispose();
+                    _importCts = new CancellationTokenSource();
+                    var token = _importCts.Token;
+
                     var newPlaylist = new Playlist { Id = Guid.NewGuid().ToString(), Name = name };
-                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
+                    var dbService = _viewService.DatabaseService;
                     
                     var fetchedLevels = new List<LevelItem>();
                     for (int i = 0; i < count; i++)
                     {
+                        token.ThrowIfCancellationRequested();
+
                         long id = reader.Read7BitEncodedInt64();
                         var results = new List<LevelItem>();
-                        await foreach (var lvl in dbService.SearchLevelsAsync(id.ToString(), false, false, 0, "All Genres", "1", new HashSet<long>(), new HashSet<long>(), new HashSet<long>(), new AdvancedSearchCriteria(), null, false, false, true, false, false, CancellationToken.None))
+                        await foreach (var lvl in dbService.SearchLevelsAsync(id.ToString(), false, false, 0, "All Genres", "1", new HashSet<long>(), new HashSet<long>(), new HashSet<long>(), new AdvancedSearchCriteria(), null, false, false, true, false, false, token))
                         {
                             results.Add(lvl);
                         }
@@ -307,6 +327,8 @@ namespace LbpArchiveToolkit.ViewModels
                             fetchedLevels.Add(results[0]);
                         }
                     }
+
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
 
                     if (fetchedLevels.Count == 0)
                     {
@@ -321,9 +343,15 @@ namespace LbpArchiveToolkit.ViewModels
                     
                     _viewService.Alert($"Successfully imported playlist '{newPlaylist.Name}' with {fetchedLevels.Count} level(s)!", "Success");
                 }
+                catch (OperationCanceledException)
+                {
+                }
                 catch (Exception ex)
                 {
-                    _viewService.Alert($"Failed to import share code. The code may be invalid or corrupted.\nError: {ex.Message}", "Error");
+                    if (!_isCleanedUp)
+                    {
+                        _viewService.Alert($"Failed to import share code. The code may be invalid or corrupted.\nError: {ex.Message}", "Error");
+                    }
                 }
             }
         }
@@ -422,11 +450,18 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void Cleanup()
         {
+            _isCleanedUp = true;
             if (_iconCts != null)
             {
                 _iconCts.Cancel();
                 _iconCts.Dispose();
                 _iconCts = null;
+            }
+            if (_importCts != null)
+            {
+                _importCts.Cancel();
+                _importCts.Dispose();
+                _importCts = null;
             }
         }
     }

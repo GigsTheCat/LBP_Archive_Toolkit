@@ -16,6 +16,7 @@ namespace LbpArchiveToolkit.ViewModels
         private readonly IViewService _viewService;
         private CancellationTokenSource? _iconCts;
         private long _currentIconRequestId = -1;
+        private bool _isCleanedUp;
 
         public BulkObservableCollection<UserItem> HeartedList { get; } = new();
 
@@ -89,6 +90,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async void UpdateSelectionDetails()
         {
+            if (_isCleanedUp) return;
             var selected = SelectedUser;
             if (selected != null)
             {
@@ -216,6 +218,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void Cleanup()
         {
+            _isCleanedUp = true;
             if (_iconCts != null)
             {
                 _iconCts.Cancel();

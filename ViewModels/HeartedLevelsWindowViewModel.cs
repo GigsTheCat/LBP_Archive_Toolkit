@@ -15,6 +15,7 @@ namespace LbpArchiveToolkit.ViewModels
         private readonly IViewService _viewService;
         private CancellationTokenSource? _iconCts;
         private long _currentIconRequestId = -1;
+        private bool _isCleanedUp;
 
         public BulkObservableCollection<LevelItem> HeartedList { get; } = new();
 
@@ -75,15 +76,24 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async void UpdateSelectionDetails()
         {
+            if (_isCleanedUp) return;
             var selected = SelectedLevel;
             if (selected != null)
             {
                 if (selected.Hash == null || selected.Description == null)
                 {
-                    using var dbService = new DatabaseService(ConfigManager.DatabasePath);
-                    await dbService.FetchLevelDetailsAsync(selected);
-                    HeartedLevelsManager.Save();
+                    try
+                    {
+                        await _viewService.DatabaseService.FetchLevelDetailsAsync(selected);
+                        HeartedLevelsManager.Save();
+                    }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("HeartedLevelsWindowViewModel.UpdateSelectionDetails", ex);
+                    }
                 }
+
+                if (_isCleanedUp || SelectedLevel != selected) return;
 
                 LevelTitle = selected.LevelName ?? "";
                 LevelDescription = selected.Description ?? "";
@@ -193,6 +203,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void Cleanup()
         {
+            _isCleanedUp = true;
             if (_iconCts != null)
             {
                 _iconCts.Cancel();

@@ -49,6 +49,7 @@ namespace LbpArchiveToolkit.ViewModels
                 catch (Exception ex)
                 {
                     LogManager.Log("MainWindowViewModel.UpdateLevelDetails", ex);
+                    currentLevel.Description ??= "Failed to load level details.";
                 }
             }
 
@@ -208,17 +209,29 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async void ToggleLevelHeart()
         {
-            if (SelectedLevel != null)
+            var level = SelectedLevel;
+            if (level != null)
             {
-                if (SelectedLevel.Hash == null || SelectedLevel.Description == null)
+                if (level.Hash == null || level.Description == null)
                 {
-                    await _dbService.FetchLevelDetailsAsync(SelectedLevel);
+                    try
+                    {
+                        await _dbService.FetchLevelDetailsAsync(level);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("MainWindowViewModel.ToggleLevelHeart", ex);
+                    }
                 }
 
-                if (HeartedLevelsManager.IsHearted(SelectedLevel.Id)) HeartedLevelsManager.Remove(SelectedLevel.Id);
-                else HeartedLevelsManager.Add(SelectedLevel);
+                if (HeartedLevelsManager.IsHearted(level.Id)) HeartedLevelsManager.Remove(level.Id);
+                else HeartedLevelsManager.Add(level);
                 
-                UpdateLevelSavedString(SelectedLevel);
+                UpdateLevelSavedString(level);
                 RefreshHeartStates();
             }
         }
@@ -281,9 +294,10 @@ namespace LbpArchiveToolkit.ViewModels
                 _iconCts.Dispose();
             }
             _iconCts = new CancellationTokenSource();
+            var token = _iconCts.Token;
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, _iconCts.Token);
-            if (_currentIconRequestId != expectedRequestId || _iconCts.Token.IsCancellationRequested) return;
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, token);
+            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
             if (bmp != null) { 
                 LevelIconSource = bmp;
@@ -304,9 +318,10 @@ namespace LbpArchiveToolkit.ViewModels
                 _iconCts.Dispose();
             }
             _iconCts = new CancellationTokenSource();
+            var token = _iconCts.Token;
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, _iconCts.Token);
-            if (_currentIconRequestId != expectedRequestId || _iconCts.Token.IsCancellationRequested) return;
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, token);
+            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
             if (bmp != null) { UserIconSource = bmp; UserIconStatusText = ""; }
             else UserIconStatusText = "Icon offline\nor missing.";

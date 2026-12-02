@@ -13,6 +13,7 @@ namespace LbpArchiveToolkit.ViewModels
     {
         bool HasContributorsTable { get; }
         bool HasObjectContributorsTable { get; }
+        LbpArchiveToolkit.Services.DatabaseService DatabaseService { get; }
         System.Collections.Generic.IReadOnlyDictionary<string, string> AvailableThemes { get; }
 
         void InitiateCreatorSearch(string npHandle);
@@ -23,7 +24,7 @@ namespace LbpArchiveToolkit.ViewModels
         bool ShowInputDialog(string message, string title, string defaultText, out string inputText);
         bool ShowMissingDatabaseDialog();
         void ApplyTheme(string themeName);
-        void ShowSettingsDialog();
+        bool ShowSettingsDialog();
         (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties);
         void ShowToast(string message, string targetElementName);
         void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, System.Action<string> onCreatorClicked, System.Action<long> onLevelClicked);

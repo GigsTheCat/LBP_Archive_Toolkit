@@ -1,3 +1,4 @@
+using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.Models;
 using System.Linq;
 using System.Windows.Input;
@@ -174,8 +175,24 @@ namespace LbpArchiveToolkit.ViewModels
 
             OpenSettingsCommand = new RelayCommand(_ => 
             {
-                _viewService.ShowSettingsDialog();
-                RefreshDatabaseService();
+                string oldDbPath = ConfigManager.DatabasePath;
+                bool oldLoadRam = ConfigManager.LoadDbIntoRam;
+                bool oldMmap = ConfigManager.UseMemoryMappedIO;
+                string oldBackupDir = ConfigManager.BackupDirectory;
+
+                if (_viewService.ShowSettingsDialog())
+                {
+                    if (oldDbPath != ConfigManager.DatabasePath ||
+                        oldLoadRam != ConfigManager.LoadDbIntoRam ||
+                        oldMmap != ConfigManager.UseMemoryMappedIO)
+                    {
+                        RefreshDatabaseService();
+                    }
+                    else if (oldBackupDir != ConfigManager.BackupDirectory)
+                    {
+                        _ = LoadDataAsync();
+                    }
+                }
             });
             
             OpenBackupManagerCommand = new RelayCommand(_ => _viewService.OpenBackupManager());

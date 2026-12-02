@@ -62,6 +62,7 @@ namespace LbpArchiveToolkit.ViewModels
     {
         private readonly IViewService _viewService;
         private DatabaseService _dbService;
+        public DatabaseService DatabaseService => _dbService;
 
         public static readonly HttpClient SharedHttpClient = new(new SocketsHttpHandler
         {
@@ -350,9 +351,9 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void SaveState()
         {
-            if (_searchCts != null) { _searchCts.Cancel(); _searchCts.Dispose(); }
-            if (_iconCts != null) { _iconCts.Cancel(); _iconCts.Dispose(); }
-            if (_autocompleteCts != null) { _autocompleteCts.Cancel(); _autocompleteCts.Dispose(); }
+            if (_searchCts != null) { _searchCts.Cancel(); _searchCts.Dispose(); _searchCts = null; }
+            if (_iconCts != null) { _iconCts.Cancel(); _iconCts.Dispose(); _iconCts = null; }
+            if (_autocompleteCts != null) { _autocompleteCts.Cancel(); _autocompleteCts.Dispose(); _autocompleteCts = null; }
 
             if (_currentSearch != null)
             {

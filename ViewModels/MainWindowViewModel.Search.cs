@@ -120,8 +120,10 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (_viewService.ShowMissingDatabaseDialog())
                 {
-                    _viewService.ShowSettingsDialog();
-                    RefreshDatabaseService();
+                    if (_viewService.ShowSettingsDialog())
+                    {
+                        RefreshDatabaseService();
+                    }
                     if (File.Exists(ConfigManager.DatabasePath))
                     {
                         _ = SearchAsync();
