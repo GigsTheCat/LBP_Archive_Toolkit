@@ -53,6 +53,8 @@ namespace LbpArchiveToolkit.Models
         public byte[]? LabelsBlob { get; set; }
         public byte[]? CommunityLabelsBlob { get; set; }
         public byte[]? TagsBlob { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool? IsObjectOrigin { get; set; }
         private byte _flags;
         public bool IsMmPick { get => (_flags & 1) != 0; set { if (value) _flags |= 1; else _flags &= 0xFE; } }
         public bool IsLocked { get => (_flags & 2) != 0; set { if (value) _flags |= 2; else _flags &= 0xFD; } }

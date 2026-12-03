@@ -13,6 +13,10 @@ namespace LbpArchiveToolkit.Services
         #region State & Caching
 
         private readonly string _dbPath;
+        private readonly string _readOnlyConnString;
+        private readonly string _memConnString;
+        private readonly ConditionalWeakTable<SQLitePCL.sqlite3, object> _optimizedHandles = new();
+        private static readonly object _optimizedSentinel = new();
         private readonly System.Threading.Lock _schemaLock = new();
 
         private readonly string _ramDbName = $"lbpramdb_{Guid.NewGuid():N}";
@@ -112,6 +116,13 @@ namespace LbpArchiveToolkit.Services
         public DatabaseService(string dbPath)
         {
             _dbPath = dbPath;
+            _readOnlyConnString = new SqliteConnectionStringBuilder
+            {
+                DataSource = _dbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = true
+            }.ConnectionString;
+            _memConnString = $"Data Source={_ramDbName};Mode=Memory;Cache=Shared;Pooling=False";
         }
 
         private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken token)
@@ -126,10 +137,11 @@ namespace LbpArchiveToolkit.Services
 
                 if (LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam && _keepAliveMemConn != null)
                 {
-                    conn = new SqliteConnection($"Data Source={_ramDbName};Mode=Memory;Cache=Shared;Pooling=False");
+                    conn = new SqliteConnection(_memConnString);
                     try
                     {
                         conn.Open();
+                        ApplyConnectionOptimizations(conn, isInMemory: true);
                         return conn;
                     }
                     catch
@@ -140,10 +152,11 @@ namespace LbpArchiveToolkit.Services
                 }
             }
 
-            conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ConnectionString);
+            conn = new SqliteConnection(_readOnlyConnString);
             try
             {
                 await conn.OpenAsync(token).ConfigureAwait(false);
+                ApplyConnectionOptimizations(conn, isInMemory: false);
                 return conn;
             }
             catch
@@ -153,19 +166,25 @@ namespace LbpArchiveToolkit.Services
             }
         }
 
-        private void ApplyConnectionOptimizations(SqliteConnection conn, bool isLightweight = false)
+        private void ApplyConnectionOptimizations(SqliteConnection conn, bool isInMemory = false)
         {
             try
             {
-                string cacheSize = isLightweight ? "-2000" : "-64000";
-                string pragmaCmd = $"PRAGMA journal_mode = WAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = {cacheSize};";
-                if (LbpArchiveToolkit.Configuration.ConfigManager.UseMemoryMappedIO)
+                var handle = conn.Handle;
+                if (handle != null && _optimizedHandles.TryGetValue(handle, out _))
+                    return;
+
+                string pragmaCmd = "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -64000;";
+                if (!isInMemory && LbpArchiveToolkit.Configuration.ConfigManager.UseMemoryMappedIO)
                 {
                     pragmaCmd += " PRAGMA mmap_size = 32212254720;";
                 }
 
                 using var cmdPragma = new SqliteCommand(pragmaCmd, conn);
                 cmdPragma.ExecuteNonQuery();
+
+                if (handle != null)
+                    _optimizedHandles.TryAdd(handle, _optimizedSentinel);
             }
             catch (Exception ex)
             {
@@ -329,29 +348,73 @@ namespace LbpArchiveToolkit.Services
         }
 
         // Lazy loads heavy un-indexed level details individually (saves upwards of 20MB of GC pressure during bulk loading)
-        public async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default)
+        public async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default, bool includeObjectOrigin = false)
         {
-            if (level.Hash != null && level.Description != null) return;
+            bool needDetails = level.Hash == null || level.Description == null;
+            bool needOrigin = includeObjectOrigin && !level.IsObjectOrigin.HasValue;
+            if (!needDetails && !needOrigin) return;
 
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
 
-            string q = $"SELECT {_colHash}, {_colIcon}, {_colLabels}, {_colTags}, {_colCommunityLabels}, {_colDesc} FROM slot WHERE id = @id";
+            string originExpr = (needOrigin && _hasObjectOriginsTable) ? "EXISTS(SELECT 1 FROM object_origins WHERE origin_slot_id = @id)" : "0";
+            string q = $"SELECT {_colHash}, {_colIcon}, {_colLabels}, {_colTags}, {_colCommunityLabels}, {_colDesc}, {originExpr} FROM slot WHERE id = @id";
             using var cmd = new SqliteCommand(q, conn);
             cmd.Parameters.AddWithValue("@id", level.Id);
 
             using var r = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
             if (await r.ReadAsync(token).ConfigureAwait(false))
             {
-                level.Hash = r.IsDBNull(0) ? "" : (r.GetFieldType(0) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(0)) : r.GetString(0));
-                level.IconHash = r.IsDBNull(1) ? "" : (r.GetFieldType(1) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(1)) : r.GetString(1));
-                level.LabelsBlob = r.IsDBNull(2) ? null : r.GetFieldValue<byte[]>(2);
-                level.TagsBlob = r.IsDBNull(3) ? null : r.GetFieldValue<byte[]>(3);
-                level.CommunityLabelsBlob = _colCommunityLabels != "NULL" && !r.IsDBNull(4) ? r.GetFieldValue<byte[]>(4) : null;
-                if (level.Description == null && _colDesc != "NULL")
+                level.Hash ??= r.IsDBNull(0) ? "" : (r.GetFieldType(0) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(0)) : r.GetString(0));
+                level.IconHash ??= r.IsDBNull(1) ? "" : (r.GetFieldType(1) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(1)) : r.GetString(1));
+                level.LabelsBlob ??= r.IsDBNull(2) ? null : r.GetFieldValue<byte[]>(2);
+                level.TagsBlob ??= r.IsDBNull(3) ? null : r.GetFieldValue<byte[]>(3);
+                level.CommunityLabelsBlob ??= _colCommunityLabels != "NULL" && !r.IsDBNull(4) ? r.GetFieldValue<byte[]>(4) : null;
+                if (level.Description == null)
                 {
-                    level.Description = r.IsDBNull(5) ? "" : r.GetString(5);
+                    level.Description = _colDesc != "NULL" && !r.IsDBNull(5) ? r.GetString(5) : "";
                 }
+                if (needOrigin)
+                {
+                    level.IsObjectOrigin = !r.IsDBNull(6) && r.GetBoolean(6);
+                }
+            }
+        }
+
+        private async Task EnsureHashIndexCreatedAsync(IProgress<string>? progress, CancellationToken token)
+        {
+            try
+            {
+                progress?.Report("Building hash index (this will take a few seconds for the first time)...");
+
+                bool useMemDb;
+                lock (_memConnLock)
+                {
+                    useMemDb = LbpArchiveToolkit.Configuration.ConfigManager.LoadDbIntoRam && _keepAliveMemConn != null;
+                }
+
+                if (!useMemDb)
+                {
+                    SqliteConnection.ClearAllPools();
+                }
+
+                string writeConnString = useMemDb
+                    ? _memConnString
+                    : new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ConnectionString;
+
+                using var indexConn = new SqliteConnection(writeConnString);
+                await indexConn.OpenAsync(token).ConfigureAwait(false);
+                ApplyConnectionOptimizations(indexConn, isInMemory: useMemDb);
+                using var cmdIndex = new SqliteCommand($"CREATE INDEX IF NOT EXISTS idx_slot_hash ON slot({_colHash})", indexConn);
+                await cmdIndex.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                _hasHashIndex = true;
+                progress?.Report("Hash index built successfully. Searching...");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Fall back gracefully if the DB file is restricted (read-only)
+                LbpArchiveToolkit.LogManager.Log("DatabaseService.SearchLevelsAsync (Build Hash Index)", ex);
+                progress?.Report("Failed to build hash index. Falling back to slow scan...");
             }
         }
 
@@ -367,9 +430,18 @@ namespace LbpArchiveToolkit.Services
                 await EnsureRamDbLoadedAsync(progress, token).ConfigureAwait(false);
             }
 
+            bool hasKeyword = !string.IsNullOrWhiteSpace(keyword);
+            long searchIdVal = 0;
+            bool isIdSearch = searchById && hasKeyword && long.TryParse(keyword.Trim(), out searchIdVal);
+            bool isHashSearch = searchByHash && hasKeyword;
+
+            if (isHashSearch && _colHash != "NULL" && !_hasHashIndex)
+            {
+                await EnsureHashIndexCreatedAsync(progress, token).ConfigureAwait(false);
+            }
+
             // Route standard SQL queries to whichever database source was resolved
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
 
             long reqL0 = 0, reqL1 = 0;
             var labelTags = LabelParser.GetTags();
@@ -397,29 +469,6 @@ namespace LbpArchiveToolkit.Services
 
             var queryBuilder = new StringBuilder();
             var parameters = new List<SqliteParameter>();
-
-            bool hasKeyword = !string.IsNullOrWhiteSpace(keyword);
-            long searchIdVal = 0;
-            bool isIdSearch = searchById && hasKeyword && long.TryParse(keyword.Trim(), out searchIdVal);
-            bool isHashSearch = searchByHash && hasKeyword;
-
-            if (isHashSearch && _colHash != "NULL" && !_hasHashIndex)
-            {
-                try
-                {
-                    progress?.Report("Building hash index (this will take a few seconds for the first time)...");
-                    using var cmdIndex = new SqliteCommand($"CREATE INDEX IF NOT EXISTS idx_slot_hash ON slot({_colHash})", conn);
-                    await cmdIndex.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                    _hasHashIndex = true;
-                    progress?.Report("Hash index built successfully. Searching...");
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    // Fall back gracefully if the DB file is restricted (read-only)
-                    LbpArchiveToolkit.LogManager.Log("DatabaseService.SearchLevelsAsync (Build Hash Index)", ex);
-                    progress?.Report("Failed to build hash index. Falling back to slow scan...");
-                }
-            }
 
             bool hasTagsFilter = advanced.RequiredLabels.Count > 0 || advanced.RequiredTags.Count > 0 || advanced.IsTeamPick;
             bool useFtsForTags = hasTagsFilter && _hasTagsFtsTable && !hasKeyword;
@@ -998,7 +1047,6 @@ namespace LbpArchiveToolkit.Services
                 }
 
                 using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-                ApplyConnectionOptimizations(conn);
 
                 var queryBuilder = new StringBuilder();
                 var parameters = new List<SqliteParameter>();
@@ -1081,7 +1129,6 @@ namespace LbpArchiveToolkit.Services
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
 
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn, true);
 
             string query;
             if (isUserSearch)
@@ -1141,7 +1188,6 @@ namespace LbpArchiveToolkit.Services
             if (!_hasContribsTable) return list;
 
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT npHandle FROM level_contributors WHERE slot_id = @id ORDER BY npHandle ASC", conn);
             cmd.Parameters.AddWithValue("@id", slotId);
@@ -1161,7 +1207,6 @@ namespace LbpArchiveToolkit.Services
             if (!_hasObjectContribsTable) return list;
 
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT npHandle FROM object_contributors WHERE slot_id = @id ORDER BY npHandle ASC", conn);
             cmd.Parameters.AddWithValue("@id", slotId);
@@ -1174,21 +1219,6 @@ namespace LbpArchiveToolkit.Services
             return list;
         }
 
-        public async Task<bool> IsObjectOriginAsync(long originSlotId, CancellationToken token = default)
-        {
-            await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
-            if (!_hasObjectOriginsTable) return false;
-
-            using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
-
-            using var cmd = new SqliteCommand("SELECT 1 FROM object_origins WHERE origin_slot_id = @id LIMIT 1", conn);
-            cmd.Parameters.AddWithValue("@id", originSlotId);
-
-            var result = await cmd.ExecuteScalarAsync(token).ConfigureAwait(false);
-            return result != null;
-        }
-
         public async Task<List<(long id, string name)>> GetLevelsUsingObjectsFromAsync(long originSlotId, CancellationToken token = default)
         {
             await Task.Run(() => EnsureSchemaResolved()).ConfigureAwait(false);
@@ -1196,7 +1226,6 @@ namespace LbpArchiveToolkit.Services
             if (!_hasObjectOriginsTable) return list;
 
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
 
             // Limit to 500 to prevent massive text rendering from crashing the UI
             using var cmd = new SqliteCommand("SELECT s.id, s.name FROM object_origins oo JOIN slot s ON oo.slot_id = s.id WHERE oo.origin_slot_id = @id ORDER BY oo.object_count DESC LIMIT 500", conn);
@@ -1217,7 +1246,6 @@ namespace LbpArchiveToolkit.Services
             if (!_hasObjectOriginsTable) return list;
 
             using var conn = await OpenConnectionAsync(token).ConfigureAwait(false);
-            ApplyConnectionOptimizations(conn);
 
             using var cmd = new SqliteCommand("SELECT s.id, s.name FROM object_origins oo JOIN slot s ON oo.origin_slot_id = s.id WHERE oo.slot_id = @id ORDER BY oo.object_count DESC", conn);
             cmd.Parameters.AddWithValue("@id", slotId);
@@ -1531,10 +1559,27 @@ namespace LbpArchiveToolkit.Services
 
                 if (!File.Exists(_dbPath)) return;
 
-                var connStringBuilder = new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false };
-                using var conn = new SqliteConnection(connStringBuilder.ConnectionString);
-                conn.Open();
+                SqliteConnection schemaConn;
+                try
+                {
+                    var rwBuilder = new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadWrite, Pooling = false };
+                    schemaConn = new SqliteConnection(rwBuilder.ConnectionString);
+                    schemaConn.Open();
+                    try
+                    {
+                        using var cmdWal = new SqliteCommand("PRAGMA journal_mode = WAL;", schemaConn);
+                        cmdWal.ExecuteNonQuery();
+                    }
+                    catch { }
+                }
+                catch
+                {
+                    var roBuilder = new SqliteConnectionStringBuilder { DataSource = _dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false };
+                    schemaConn = new SqliteConnection(roBuilder.ConnectionString);
+                    schemaConn.Open();
+                }
 
+                using var conn = schemaConn;
                 ApplyConnectionOptimizations(conn);
 
                 var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1684,6 +1729,12 @@ namespace LbpArchiveToolkit.Services
             {
                 TryDisposeRamLoadResources();
             }
+
+            try
+            {
+                SqliteConnection.ClearAllPools();
+            }
+            catch { }
         }
 
         #endregion

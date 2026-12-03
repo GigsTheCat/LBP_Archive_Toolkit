@@ -373,6 +373,8 @@ namespace LbpArchiveToolkit.ViewModels
         {
             _dbService.Dispose();
             _dbService = new DatabaseService(ConfigManager.DatabasePath);
+            foreach (var item in ResultsList) item.IsObjectOrigin = null;
+            if (SelectedLevel != null) UpdateLevelDetails();
             OnPropertyChanged(nameof(IsContributorsVisible));
             OnPropertyChanged(nameof(IsObjectContributorsVisible));
             OnPropertyChanged(nameof(HasCompletionData));

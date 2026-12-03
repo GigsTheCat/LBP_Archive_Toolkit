@@ -35,12 +35,13 @@ namespace LbpArchiveToolkit.ViewModels
             IsIconLockVisible = currentLevel.IsLocked;
             IconScale = currentLevel.IsSubLevel ? 0.85 : 1.0;
             HeartLevelButtonText = HeartedLevelsManager.IsHearted(currentLevel.Id) ? "♡ UNHEART LEVEL" : "♥ HEART LEVEL";
+            IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
 
-            if (currentLevel.Hash == null || currentLevel.Description == null)
+            if (currentLevel.Hash == null || currentLevel.Description == null || !currentLevel.IsObjectOrigin.HasValue)
             {
                 try
                 {
-                    await _dbService.FetchLevelDetailsAsync(currentLevel);
+                    await _dbService.FetchLevelDetailsAsync(currentLevel, includeObjectOrigin: true);
                 }
                 catch (OperationCanceledException)
                 {
@@ -134,9 +135,8 @@ namespace LbpArchiveToolkit.ViewModels
                 LevelTags.Clear();
             }
             
-            IsObjectOriginVisible = false;
+            IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
             _ = LoadIconAsync(currentLevel.IconHash, currentRequestId);
-            _ = CheckIfObjectOriginAsync(currentLevel.Id, currentRequestId);
             
             OnPropertyChanged(nameof(LevelCreatorText));
             OnPropertyChanged(nameof(LevelStatsText));
@@ -157,19 +157,6 @@ namespace LbpArchiveToolkit.ViewModels
             }
             catch { }
             return (user, icon);
-        }
-
-        private async Task CheckIfObjectOriginAsync(long slotId, long expectedRequestId)
-        {
-            try
-            {
-                bool isOrigin = await _dbService.IsObjectOriginAsync(slotId);
-                if (_currentIconRequestId == expectedRequestId)
-                {
-                    IsObjectOriginVisible = isOrigin;
-                }
-            }
-            catch { }
         }
 
         private void UpdateUserDetails()
