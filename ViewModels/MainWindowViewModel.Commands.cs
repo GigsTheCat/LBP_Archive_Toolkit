@@ -145,7 +145,7 @@ namespace LbpArchiveToolkit.ViewModels
             });
 
             ShowContributorsCommand = new RelayCommand(_ => _ = ShowContributorsAsync(), _ => SelectedLevel != null);
-            ShowObjectUsagesCommand = new RelayCommand(_ => _ = ShowObjectUsagesAsync(), _ => SelectedLevel != null);
+            ShowObjectUsagesCommand = new RelayCommand(_ => _ = ShowObjectUsagesAsync(), _ => SelectedLevel != null && IsObjectOriginVisible);
             
             SearchCreatorCommand = new RelayCommand(param => 
             {

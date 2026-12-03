@@ -73,6 +73,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private CancellationTokenSource? _searchCts;
         private CancellationTokenSource? _iconCts;
+        private CancellationTokenSource? _detailsCts;
         private long _currentIconRequestId = -1;
 
         private readonly HashSet<long> _savedLevels = new();
@@ -255,7 +256,15 @@ namespace LbpArchiveToolkit.ViewModels
         public string HeartLevelButtonText { get; set => SetProperty(ref field, value); } = "♥ HEART LEVEL";
         public bool IsToggleTagsButtonVisible { get; set => SetProperty(ref field, value); }
         public string ToggleTagsButtonText { get; set => SetProperty(ref field, value); } = "SHOW TAGS";
-        public bool IsObjectOriginVisible { get; set => SetProperty(ref field, value); }
+        public bool IsObjectOriginVisible
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                    (ShowObjectUsagesCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            }
+        }
 
         private bool _showingLbp1Tags = false;
 
@@ -353,6 +362,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             if (_searchCts != null) { _searchCts.Cancel(); _searchCts.Dispose(); _searchCts = null; }
             if (_iconCts != null) { _iconCts.Cancel(); _iconCts.Dispose(); _iconCts = null; }
+            if (_detailsCts != null) { _detailsCts.Cancel(); _detailsCts.Dispose(); _detailsCts = null; }
             if (_autocompleteCts != null) { _autocompleteCts.Cancel(); _autocompleteCts.Dispose(); _autocompleteCts = null; }
 
             if (_currentSearch != null)

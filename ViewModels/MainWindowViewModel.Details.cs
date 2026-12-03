@@ -12,6 +12,13 @@ namespace LbpArchiveToolkit.ViewModels
     {
         private async void UpdateLevelDetails()
         {
+            if (_detailsCts != null)
+            {
+                _detailsCts.Cancel();
+                _detailsCts.Dispose();
+                _detailsCts = null;
+            }
+
             if (SelectedLevel == null)
             {
                 IsMmPickVisible = false;
@@ -35,13 +42,20 @@ namespace LbpArchiveToolkit.ViewModels
             IsIconLockVisible = currentLevel.IsLocked;
             IconScale = currentLevel.IsSubLevel ? 0.85 : 1.0;
             HeartLevelButtonText = HeartedLevelsManager.IsHearted(currentLevel.Id) ? "♡ UNHEART LEVEL" : "♥ HEART LEVEL";
-            IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
+            if (currentLevel.IsObjectOrigin.HasValue)
+            {
+                IsObjectOriginVisible = currentLevel.IsObjectOrigin.Value;
+            }
 
             if (currentLevel.Hash == null || currentLevel.Description == null || !currentLevel.IsObjectOrigin.HasValue)
             {
+                _detailsCts = new CancellationTokenSource();
+                var detailsToken = _detailsCts.Token;
+
                 try
                 {
-                    await _dbService.FetchLevelDetailsAsync(currentLevel, includeObjectOrigin: true);
+                    await Task.Delay(50, detailsToken);
+                    await _dbService.FetchLevelDetailsAsync(currentLevel, detailsToken, includeObjectOrigin: true);
                 }
                 catch (OperationCanceledException)
                 {
@@ -334,7 +348,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ShowObjectUsagesAsync()
         {
-            if (SelectedLevel != null)
+            if (SelectedLevel != null && SelectedLevel.IsObjectOrigin == true)
             {
                 try
                 {

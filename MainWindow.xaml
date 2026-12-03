@@ -574,7 +574,7 @@
                                     <Button Content="ADD TO PLAYLIST" Command="{Binding AddToPlaylistCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button x:Name="btnCopyHash" Content="COPY HASH" Command="{Binding CopyHashCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button Content="CONTRIBUTORS" Command="{Binding ShowContributorsCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
-                                    <Button Content="🎁 OBJECT USAGES" Command="{Binding ShowObjectUsagesCommand}" Visibility="{Binding IsObjectOriginVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
+                                    <Button Content="🎁 OBJECT USAGES" Command="{Binding ShowObjectUsagesCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button x:Name="btnExtract" Content="EXTRACT &amp; BACKUP" Command="{Binding ExtractSelectedCommand}" CommandParameter="{Binding SelectedItems, ElementName=dgResults}" Style="{DynamicResource BtnExtract}" />
                                 </StackPanel>
                             </Grid>
