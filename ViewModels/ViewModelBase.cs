@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace LbpArchiveToolkit.ViewModels
@@ -28,7 +30,11 @@ namespace LbpArchiveToolkit.ViewModels
                     BaseViewService.SetClipboardImage(parameter);
                     BaseViewService.ShowToast("Image Copied!", "Mouse");
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    LogManager.Log("ViewModelBase.ExecuteCopyImage", ex);
+                    BaseViewService.Alert($"Failed to copy image:\n{ex.Message}", "Error");
+                }
             }
         }
 
@@ -45,7 +51,31 @@ namespace LbpArchiveToolkit.ViewModels
                         BaseViewService.SaveImageToFile(parameter, fileName);
                         BaseViewService.ShowToast("Image Saved!", "ContextElement");
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("ViewModelBase.ExecuteSaveImage", ex);
+                        BaseViewService.Alert($"Failed to save image:\n{ex.Message}", "Error");
+                    }
+                }
+            }
+        }
+
+        protected async Task RunSafeAsync(Func<Task> action, string context, bool showErrorAlert = false)
+        {
+            try
+            {
+                await action();
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when superseded or cancelled
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log(context, ex);
+                if (showErrorAlert)
+                {
+                    BaseViewService?.Alert($"An unexpected error occurred:\n{ex.Message}", "Error");
                 }
             }
         }

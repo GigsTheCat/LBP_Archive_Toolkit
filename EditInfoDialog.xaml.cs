@@ -18,10 +18,9 @@ namespace LbpArchiveToolkit
         public bool IsSubLevel => _viewModel.IsSubLevel;
         public bool IsShareable => _viewModel.IsShareable;
 
-        public EditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
+        public EditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable, IViewService viewService)
         {
             InitializeComponent();
-            var viewService = (IViewService)Application.Current.MainWindow;
             
             _viewModel = new EditInfoDialogViewModel(viewService, currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable);
 

@@ -33,5 +33,22 @@ namespace LbpArchiveToolkit.Models
         public bool ExcludeShareable { get; set; } = false;
         public int MaxHearts { get; set; } = 0;
         public int MaxPlays { get; set; } = 0;
+
+        // True when any criteria deviates from its default and would narrow results.
+        // Used by the too-broad search guards; keep every filterable field accounted
+        // for here (MaxClearPercentage/MaxHearts/MaxPlays default to non-restrictive values).
+        public bool HasActiveFilters =>
+            MinHearts > 0 || MinPlays > 0 ||
+            MinHeartPercentage > 0 || MinYayPercentage > 0 ||
+            MinClearPercentage > 0 || MaxClearPercentage < 100 ||
+            MaxHearts > 0 || MaxPlays > 0 ||
+            PublishedAfter.HasValue || PublishedBefore.HasValue ||
+            !string.IsNullOrWhiteSpace(ExcludedCreators) ||
+            !string.IsNullOrWhiteSpace(ExcludedContributors) ||
+            !string.IsNullOrWhiteSpace(ExcludedObjectContributors) ||
+            ExcludedLabels.Count > 0 || ExcludedTags.Count > 0 ||
+            RequiredLabels.Count > 0 || RequiredTags.Count > 0 ||
+            IsTeamPick || RequireLocked || RequireSubLevel || RequireShareable ||
+            ExcludeTeamPick || ExcludeLocked || ExcludeSubLevels || ExcludeShareable;
     }
 }

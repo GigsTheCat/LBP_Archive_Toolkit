@@ -46,7 +46,8 @@ namespace LbpArchiveToolkit.Utils
                         entries.Add((keyOffset, dataOffset, dataLen));
                     }
 
-                    // Loop through all entries and look for both SUB_TITLE and DETAIL
+                    // Loop through all entries and look for the title (SUB_TITLE on PS3,
+                    // SUBTITLE on PS4) and DETAIL for the description.
                     foreach (var entry in entries)
                     {
                         long keyPos = (long)keyTableStart + entry.keyOffset;
@@ -58,7 +59,7 @@ namespace LbpArchiveToolkit.Utils
                         while (fs.Position < fs.Length && (b = br.ReadByte()) != 0) keyBytes.Add(b);
                         string key = Encoding.UTF8.GetString(keyBytes.ToArray());
 
-                        if (key == "SUB_TITLE" || key == "DETAIL")
+                        if (key == "SUB_TITLE" || key == "SUBTITLE" || key == "DETAIL")
                         {
                             if (entry.dataLen > 1024 * 1024) continue;
 
@@ -79,7 +80,7 @@ namespace LbpArchiveToolkit.Utils
                             
                             string decodedText = Encoding.UTF8.GetString(dataBytes);
 
-                            if (key == "SUB_TITLE") result.Title = decodedText;
+                            if (key == "SUB_TITLE" || key == "SUBTITLE") result.Title = decodedText;
                             else if (key == "DETAIL") result.Description = decodedText;
                         }
                     }

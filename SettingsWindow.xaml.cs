@@ -7,12 +7,10 @@ namespace LbpArchiveToolkit
 {
     public partial class SettingsWindow : Window
     {
-        public SettingsWindow()
+        public SettingsWindow(IViewService viewService)
         {
             InitializeComponent();
             
-            // Acquire IViewService to inject into the viewmodel
-            var viewService = (IViewService)Application.Current.MainWindow;
             var viewModel = new SettingsWindowViewModel(viewService);
 
             // Handle ViewModel dialog closure requests

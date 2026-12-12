@@ -5,14 +5,10 @@ namespace LbpArchiveToolkit
 {
     public partial class HeartedCreatorsWindow : Window
     {
-        public HeartedCreatorsWindow()
+        public HeartedCreatorsWindow(IViewService viewService)
         {
             InitializeComponent();
-
-            // Retrieve the application's IViewService to inject into the ViewModel 
-            // (Implemented structurally in MainWindow and required for UI prompts)
-            var viewService = (IViewService)Application.Current.MainWindow;
-            
+            LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(this, viewService);
             var viewModel = new HeartedCreatorsWindowViewModel(viewService);
             
             // Allow the ViewModel to close this window using the delegate

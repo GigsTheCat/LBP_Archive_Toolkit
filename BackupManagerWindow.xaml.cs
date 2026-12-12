@@ -5,14 +5,10 @@ namespace LbpArchiveToolkit
 {
     public partial class BackupManagerWindow : Window
     {
-        public BackupManagerWindow()
+        public BackupManagerWindow(IViewService viewService)
         {
             InitializeComponent();
-
-            // Retrieve the application's IViewService to inject into the ViewModel 
-            // (Implemented structurally in MainWindow and required for UI prompts)
-            var viewService = (IViewService)Application.Current.MainWindow;
-            
+            LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(this, viewService);
             DataContext = new BackupManagerWindowViewModel(viewService);
 
             LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);

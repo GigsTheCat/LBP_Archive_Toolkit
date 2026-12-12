@@ -47,12 +47,14 @@ namespace LbpArchiveToolkit.Configuration
 
         private static readonly System.Threading.Lock _saveLock = new();
 
-        private static readonly string AppDataFolder = Path.Combine(
+        internal static string? AppDataFolderOverride { get; set; }
+
+        private static string AppDataFolder => AppDataFolderOverride ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "LbpArchiveToolkit"
         );
 
-        private static readonly string ConfigPath = Path.Combine(AppDataFolder, "config.json");
+        private static string ConfigPath => Path.Combine(AppDataFolder, "config.json");
         private const string LegacyConfigPath = "config.json";
 
         #endregion
@@ -77,20 +79,20 @@ namespace LbpArchiveToolkit.Configuration
             public string? LocalArchivePath { get; set; }
             public string? Theme { get; set; }
             public string? GameRegion { get; set; }
-            public int MaxParallelDownloads { get; set; }
-            public bool ForceLbp3Backups { get; set; }
-            public bool ForceLbp3Ps4Backups { get; set; }
+            public int? MaxParallelDownloads { get; set; }
+            public bool? ForceLbp3Backups { get; set; }
+            public bool? ForceLbp3Ps4Backups { get; set; }
             public bool? Lbp2BetaToRetail { get; set; }
-            public bool UseMemoryMappedIO { get; set; }
-            public bool LoadDbIntoRam { get; set; }
+            public bool? UseMemoryMappedIO { get; set; }
+            public bool? LoadDbIntoRam { get; set; }
             public bool? ShowExtractionSuccessPrompt { get; set; }
             public bool? EnableAutocomplete { get; set; }
-            public double WindowWidth { get; set; }
-            public double WindowHeight { get; set; }
-            public double WindowLeft { get; set; }
-            public double WindowTop { get; set; }
-            public bool IsMaximized { get; set; }
-            public DateTime LastUpdateCheck { get; set; }
+            public double? WindowWidth { get; set; }
+            public double? WindowHeight { get; set; }
+            public double? WindowLeft { get; set; }
+            public double? WindowTop { get; set; }
+            public bool? IsMaximized { get; set; }
+            public DateTime? LastUpdateCheck { get; set; }
             public List<string>? SavedLevels { get; set; }
             
             public SearchState? LastSearch { get; set; }
@@ -131,20 +133,21 @@ namespace LbpArchiveToolkit.Configuration
                     LocalArchivePath = data.LocalArchivePath ?? LocalArchivePath;
                     Theme = data.Theme ?? Theme;
                     GameRegion = data.GameRegion ?? GameRegion;
-                    MaxParallelDownloads = data.MaxParallelDownloads;
-                    ForceLbp3Backups = data.ForceLbp3Backups;
-                    ForceLbp3Ps4Backups = data.ForceLbp3Ps4Backups;
+                    if (data.MaxParallelDownloads is int threads && threads is >= 1 and <= 10)
+                        MaxParallelDownloads = threads;
+                    ForceLbp3Backups = data.ForceLbp3Backups ?? ForceLbp3Backups;
+                    ForceLbp3Ps4Backups = data.ForceLbp3Ps4Backups ?? ForceLbp3Ps4Backups;
                     Lbp2BetaToRetail = data.Lbp2BetaToRetail ?? Lbp2BetaToRetail;
-                    UseMemoryMappedIO = data.UseMemoryMappedIO;
-                    LoadDbIntoRam = data.LoadDbIntoRam;
+                    UseMemoryMappedIO = data.UseMemoryMappedIO ?? UseMemoryMappedIO;
+                    LoadDbIntoRam = data.LoadDbIntoRam ?? LoadDbIntoRam;
                     ShowExtractionSuccessPrompt = data.ShowExtractionSuccessPrompt ?? ShowExtractionSuccessPrompt;
                     EnableAutocomplete = data.EnableAutocomplete ?? EnableAutocomplete;
-                    WindowWidth = data.WindowWidth;
-                    WindowHeight = data.WindowHeight;
-                    WindowLeft = data.WindowLeft;
-                    WindowTop = data.WindowTop;
-                    IsMaximized = data.IsMaximized;
-                    LastUpdateCheck = data.LastUpdateCheck;
+                    if (data.WindowWidth is double w && w > 0) WindowWidth = w;
+                    if (data.WindowHeight is double h && h > 0) WindowHeight = h;
+                    WindowLeft = data.WindowLeft ?? WindowLeft;
+                    WindowTop = data.WindowTop ?? WindowTop;
+                    IsMaximized = data.IsMaximized ?? IsMaximized;
+                    LastUpdateCheck = data.LastUpdateCheck ?? LastUpdateCheck;
                     LegacySavedLevels = data.SavedLevels ?? new List<string>();
                     LastSearch = data.LastSearch;
                 }

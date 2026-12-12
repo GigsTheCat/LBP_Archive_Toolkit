@@ -18,7 +18,7 @@ namespace LbpArchiveToolkit.Utils
         [GeneratedRegex(@"(\@[a-zA-Z0-9_-]+)")]
         private static partial Regex MentionRegex();
 
-        public static void SetDescriptionRichText(RichTextBox txtDescription, string? text, Action<string> onMentionClick)
+        public static void SetDescriptionRichText(RichTextBox txtDescription, string? text, Action<string> onMentionClick, IViewService? viewService = null)
         {
             txtDescription.IsDocumentEnabled = true;
             txtDescription.Document.Blocks.Clear();
@@ -48,6 +48,7 @@ namespace LbpArchiveToolkit.Utils
                     e.Handled = true;
                 };
                 CreatorPreviewBehavior.SetCreatorName(link, mentionStr.Substring(1));
+                if (viewService != null) CreatorPreviewBehavior.SetViewService(link, viewService);
                 para.Inlines.Add(link);
                 lastIndex = match.Index + match.Length;
             }
@@ -66,6 +67,13 @@ namespace LbpArchiveToolkit.Utils
         public static readonly DependencyProperty CreatorNameProperty =
             DependencyProperty.RegisterAttached("CreatorName", typeof(string), typeof(CreatorPreviewBehavior),
                 new PropertyMetadata(null, OnCreatorNameChanged));
+
+        public static readonly DependencyProperty ViewServiceProperty =
+            DependencyProperty.RegisterAttached("ViewService", typeof(IViewService), typeof(CreatorPreviewBehavior),
+                new PropertyMetadata(null));
+
+        public static IViewService? GetViewService(DependencyObject obj) => (IViewService?)obj.GetValue(ViewServiceProperty);
+        public static void SetViewService(DependencyObject obj, IViewService? value) => obj.SetValue(ViewServiceProperty, value);
 
         public static string GetCreatorName(DependencyObject obj) => (string)obj.GetValue(CreatorNameProperty);
         public static void SetCreatorName(DependencyObject obj, string value) => obj.SetValue(CreatorNameProperty, value);
@@ -152,15 +160,15 @@ namespace LbpArchiveToolkit.Utils
 
             if (toolTip.Tag as string == creatorName) return;
 
-            var loadingText = new TextBlock { Text = "Loading...", Foreground = (Brush)Application.Current.FindResource("FgPrimary") };
-            toolTip.Content = loadingText;
-            toolTip.Tag = creatorName; 
-
             try
             {
-                var viewService = Application.Current.MainWindow as IViewService;
+                var viewService = ResolveViewService(sender as DependencyObject);
                 if (viewService == null) return;
-                
+
+                var loadingText = new TextBlock { Text = "Loading...", Foreground = (Brush)Application.Current.FindResource("FgPrimary") };
+                toolTip.Content = loadingText;
+                toolTip.Tag = creatorName;
+
                 var (user, iconObj) = await viewService.LoadCreatorPreviewAsync(creatorName);
 
                 if (user != null)
@@ -233,10 +241,62 @@ namespace LbpArchiveToolkit.Utils
                     toolTip.Content = new TextBlock { Text = "Creator not found in database.", Foreground = (Brush)Application.Current.FindResource("FgSecondary") };
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                LogManager.Log("CreatorPreviewBehavior.OnToolTipOpening", ex);
+                toolTip.Tag = null;
                 toolTip.Content = new TextBlock { Text = "Error loading creator info.", Foreground = (Brush)Application.Current.FindResource("FgSecondary") };
             }
+        }
+
+        internal static IViewService? ResolveViewService(DependencyObject? d)
+        {
+            var visited = new System.Collections.Generic.HashSet<DependencyObject>();
+            var current = d;
+
+            while (current != null && visited.Add(current))
+            {
+                if (current is IViewService directService)
+                    return directService;
+
+                if (GetViewService(current) is IViewService attachedService)
+                    return attachedService;
+
+                if (current is System.Windows.Controls.Primitives.Popup popup)
+                {
+                    current = popup.PlacementTarget ?? LogicalTreeHelper.GetParent(popup);
+                    continue;
+                }
+
+                if (current is Window window)
+                {
+                    current = window.Owner;
+                    continue;
+                }
+
+                DependencyObject? parent = null;
+                if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                {
+                    parent = VisualTreeHelper.GetParent(current);
+                }
+                parent ??= LogicalTreeHelper.GetParent(current);
+
+                if (parent != null)
+                {
+                    current = parent;
+                    continue;
+                }
+
+                if (Window.GetWindow(current) is Window hostWindow)
+                {
+                    current = hostWindow;
+                    continue;
+                }
+
+                break;
+            }
+
+            return Application.Current?.MainWindow as IViewService;
         }
     }
 }

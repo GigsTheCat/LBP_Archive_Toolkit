@@ -21,9 +21,8 @@ namespace LbpArchiveToolkit
         private MainWindowViewModel _viewModel;
         private CancellationTokenSource? _toastCts;
 
-        // --- Backwards Compatibility Passthroughs for Child Windows ---
-        public static readonly HttpClient SharedHttpClient = MainWindowViewModel.SharedHttpClient;
-        
+        // --- IViewService & Passthroughs ---
+        public HttpClient HttpClient => Services.SharedHttpClientProvider.Instance;
         public bool HasContributorsTable => _viewModel.IsContributorsVisible;
         public bool HasObjectContributorsTable => _viewModel.IsObjectContributorsVisible;
         public Services.DatabaseService DatabaseService => _viewModel.DatabaseService;
@@ -102,8 +101,10 @@ namespace LbpArchiveToolkit
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             await _viewModel.LoadDataAsync(true);
-            
-            _ = Services.UpdateService.CheckForUpdatesAsync(this, SharedHttpClient);
+
+            colClears.Visibility = _viewModel.HasCompletionData ? Visibility.Visible : Visibility.Collapsed;
+
+            _ = Services.UpdateService.CheckForUpdatesAsync(this, HttpClient);
         }
 
         protected override void OnClosing(CancelEventArgs e)
@@ -143,7 +144,7 @@ namespace LbpArchiveToolkit
                         LbpArchiveToolkit.Utils.RichTextHelper.SetDescriptionRichText(txtDescription, selected.Description, name =>
                         {
                             _viewModel.InitiateUserSearch(name);
-                        });
+                        }, this);
                     }
 
                     _ = Dispatcher.BeginInvoke(new Action(() =>
@@ -232,7 +233,7 @@ namespace LbpArchiveToolkit
 
         public bool ShowMissingDatabaseDialog()
         {
-            var dlg = new MissingDatabaseDialog { Owner = this };
+            var dlg = new MissingDatabaseDialog(this) { Owner = this };
             return dlg.ShowDialog() == true;
         }
 
@@ -240,7 +241,7 @@ namespace LbpArchiveToolkit
 
         public bool ShowSettingsDialog()
         {
-            return new SettingsWindow { Owner = this }.ShowDialog() == true;
+            return new SettingsWindow(this) { Owner = this }.ShowDialog() == true;
         }
 
         public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties)
@@ -249,14 +250,14 @@ namespace LbpArchiveToolkit
             return dlg.ShowDialog() == true ? (dlg.Criteria, dlg.ShouldSearch) : null;
         }
 
-        public void OpenBackupManager() => new BackupManagerWindow { Owner = this }.ShowDialog();
-        public void OpenHeartedLevels() => new HeartedLevelsWindow { Owner = this }.ShowDialog();
-        public void OpenHeartedCreators() => new HeartedCreatorsWindow { Owner = this }.ShowDialog();
-        public void OpenPlaylists() => new PlaylistsWindow { Owner = this }.ShowDialog();
-        public void ShowAddToPlaylistDialog(LevelItem level) => new AddToPlaylistDialog(level) { Owner = this }.ShowDialog();
-        public void OpenDownloads() => new DownloadsWindow { Owner = this }.ShowDialog();
-        public void OpenLogViewer() => new LogViewerWindow { Owner = this }.ShowDialog();
-        public void OpenAbout() => new AboutWindow { Owner = this }.ShowDialog();
+        public void OpenBackupManager() => new BackupManagerWindow(this) { Owner = this }.ShowDialog();
+        public void OpenHeartedLevels() => new HeartedLevelsWindow(this) { Owner = this }.ShowDialog();
+        public void OpenHeartedCreators() => new HeartedCreatorsWindow(this) { Owner = this }.ShowDialog();
+        public void OpenPlaylists() => new PlaylistsWindow(this) { Owner = this }.ShowDialog();
+        public void ShowAddToPlaylistDialog(LevelItem level) => new AddToPlaylistDialog(level, this) { Owner = this }.ShowDialog();
+        public void OpenDownloads() => new DownloadsWindow(this) { Owner = this }.ShowDialog();
+        public void OpenLogViewer() => new LogViewerWindow(this) { Owner = this }.ShowDialog();
+        public void OpenAbout() => new AboutWindow() { Owner = this }.ShowDialog();
 
         private class ProgressDialogAdapter : IProgressDialog
         {
@@ -372,7 +373,7 @@ namespace LbpArchiveToolkit
                 return;
             }
 
-            var dialog = new CustomDialog("", "Contributors", false) { Owner = this };
+            var dialog = new CustomDialog("", "Contributors", false, viewService: this) { Owner = this };
             
             // Expand the generic dialog for the contributors view
             dialog.Width = 650;
@@ -392,6 +393,7 @@ namespace LbpArchiveToolkit
                     string name = c;
                     link.Click += (s, ev) => { dialog.Close(); onCreatorClicked(name); };
                     LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetCreatorName(link, name);
+                    LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(link, this);
                     dialog.txtMessage.Inlines.Add(link);
                     dialog.txtMessage.Inlines.Add(new Run("\n"));
                 }
@@ -432,7 +434,7 @@ namespace LbpArchiveToolkit
 
         public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
         {
-            var dialog = new CustomDialog("", "Object Usages", false) { Owner = this };
+            var dialog = new CustomDialog("", "Object Usages", false, viewService: this) { Owner = this };
             
             // Expand the generic dialog for the usages view
             dialog.Width = 650;
@@ -481,44 +483,48 @@ namespace LbpArchiveToolkit
 
         public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
         {
-            var dlg = new EditInfoDialog(currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable) { Owner = this };
+            var dlg = new EditInfoDialog(currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable, this) { Owner = this };
             bool success = dlg.ShowDialog() == true;
             return (success, dlg.LevelName, dlg.Description, dlg.NewIconPath, dlg.IsLocked, dlg.IsSubLevel, dlg.IsShareable);
         }
 
         public void ShowTextureViewerDialog(string backupPath, string levelName)
         {
-            var dlg = new TextureViewerDialog(backupPath, levelName) { Owner = this };
+            var dlg = new TextureViewerDialog(backupPath, levelName, this) { Owner = this };
             dlg.ShowDialog();
         }
 
         public void SetClipboardText(string text)
         {
-            try { Clipboard.SetText(text); } catch { }
+            try { Clipboard.SetText(text); }
+            catch (Exception ex) { LogManager.Log("MainWindow.SetClipboardText", ex); }
         }
 
         public void SetClipboardImage(object image)
         {
-            try 
-            { 
-                if (image is System.Windows.Media.Imaging.BitmapSource bmp) Clipboard.SetImage(bmp); 
-            } catch { }
+            try
+            {
+                if (image is System.Windows.Media.Imaging.BitmapSource bmp) Clipboard.SetImage(bmp);
+            }
+            catch (Exception ex) { LogManager.Log("MainWindow.SetClipboardImage", ex); }
         }
 
         public void OpenUrl(string url)
         {
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) { LogManager.Log("MainWindow.OpenUrl", ex); }
         }
 
         public void OpenDirectory(string path)
         {
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = path, UseShellExecute = true, Verb = "open" }); } catch { }
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = path, UseShellExecute = true, Verb = "open" }); }
+            catch (Exception ex) { LogManager.Log("MainWindow.OpenDirectory", ex); }
         }
 
         public object? LoadImage(string filePath)
         {
             try { return LbpArchiveToolkit.Utils.WpfImageHelper.LoadBitmapImage(filePath); }
-            catch { return null; }
+            catch (Exception ex) { LogManager.Log("MainWindow.LoadImage", ex); return null; }
         }
 
         public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true)

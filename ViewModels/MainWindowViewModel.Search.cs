@@ -17,7 +17,7 @@ namespace LbpArchiveToolkit.ViewModels
         private async Task SearchAsync()
         {
             string keyword = SearchText?.Trim() ?? "";
-            bool hasAdvancedFilters = _advancedCriteria.MinHearts > 0 || _advancedCriteria.MinPlays > 0 || _advancedCriteria.MinHeartPercentage > 0 || _advancedCriteria.MinYayPercentage > 0 || _advancedCriteria.MinClearPercentage > 0 || _advancedCriteria.MaxClearPercentage < 100 || _advancedCriteria.IsTeamPick || _advancedCriteria.RequireLocked || _advancedCriteria.RequireSubLevel || _advancedCriteria.RequireShareable || _advancedCriteria.ExcludeTeamPick || _advancedCriteria.ExcludeLocked || _advancedCriteria.ExcludeSubLevels || _advancedCriteria.ExcludeShareable || _advancedCriteria.RequiredLabels.Count > 0 || _advancedCriteria.RequiredTags.Count > 0;
+            bool hasAdvancedFilters = _advancedCriteria.HasActiveFilters;
 
             if (string.IsNullOrWhiteSpace(keyword) && LimitIndex == 4 && !hasAdvancedFilters)
             {
@@ -53,6 +53,8 @@ namespace LbpArchiveToolkit.ViewModels
             }
             _searchCts = new CancellationTokenSource();
             var searchToken = _searchCts.Token;
+            long myGeneration = ++_searchGeneration;
+            bool IsStillCurrentSearch() => myGeneration == _searchGeneration;
 
             string? limitFilter = LimitIndex == 4 ? "All" : (LimitIndex == 3 ? "1000" : (LimitIndex == 2 ? "500" : (LimitIndex == 1 ? "200" : "100")));
             string? genreFilter = SelectedGenre;
@@ -67,6 +69,7 @@ namespace LbpArchiveToolkit.ViewModels
                     bool searchByHash = SearchTypeIndex == 5;
                     await PerformLevelSearchAsync(keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, limitFilter, _advancedCriteria, searchToken, "Found", searchContribs, searchObjects, searchById, searchByHash);
 
+                    if (!IsStillCurrentSearch()) return;
                     SelectedLevel = ResultsList.FirstOrDefault();
 
                     _currentSearch = new SearchState
@@ -107,6 +110,7 @@ namespace LbpArchiveToolkit.ViewModels
                  else
                 {
                     await PerformUserSearchAsync(keyword, ExactMatch, limitFilter, searchToken, "Found", false);
+                    if (!IsStillCurrentSearch()) return;
                     if (UserResultsList.Count > 0) SelectedUser = UserResultsList[0];
 
                     _currentSearch = new SearchState
@@ -130,18 +134,27 @@ namespace LbpArchiveToolkit.ViewModels
                         return;
                     }
                 }
+                if (!IsStillCurrentSearch()) return;
                 StatusText = "Search failed. Database missing.";
             }
-            catch (OperationCanceledException) { StatusText = "Search cancelled."; }
+            catch (OperationCanceledException)
+            {
+                // Ignore if a newer search has already taken over the UI state.
+                if (IsStillCurrentSearch()) StatusText = "Search cancelled.";
+            }
             catch (Exception ex)
             {
+                if (!IsStillCurrentSearch()) return;
                 _viewService.Alert($"Database Error: {ex.Message}", "Error");
                 StatusText = "Search failed.";
             }
             finally
             {
-                IsSearching = false;
-                IsProgressVisible = false;
+                if (IsStillCurrentSearch())
+                {
+                    IsSearching = false;
+                    IsProgressVisible = false;
+                }
             }
         }
 
@@ -175,6 +188,8 @@ namespace LbpArchiveToolkit.ViewModels
             }
             _searchCts = new CancellationTokenSource();
             var searchToken = _searchCts.Token;
+            long myGeneration = ++_searchGeneration;
+            bool IsStillCurrentSearch() => myGeneration == _searchGeneration;
 
             string keyword = SearchText?.Trim() ?? "";
             string? limitFilter = LimitIndex == 4 ? "All" : (LimitIndex == 3 ? "1000" : (LimitIndex == 2 ? "500" : (LimitIndex == 1 ? "200" : "100")));
@@ -184,7 +199,11 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (IsLevelSearch)
                 {
-                    var progressReporter = new Progress<string>(status => StatusText = status);
+                    // Progress<T> posts callbacks asynchronously; guard against a newer search.
+                    var progressReporter = new Progress<string>(status =>
+                    {
+                        if (!searchToken.IsCancellationRequested) StatusText = status;
+                    });
                     var candidates = new List<LevelItem>();
 
                     // Use a candidate pool limit (minimum 500 for good random variety, or the user's limit if larger)
@@ -198,6 +217,7 @@ namespace LbpArchiveToolkit.ViewModels
                         }
                     });
 
+                    if (!IsStillCurrentSearch()) return;
                     if (candidates.Count > 0)
                     {
                         // Restored to correctly pick a random item if C# receives the 20k pool
@@ -251,6 +271,7 @@ namespace LbpArchiveToolkit.ViewModels
                 else if (SearchTypeIndex == 1)
                 {
                     await PerformUserSearchAsync(keyword, ExactMatch, limitFilter, searchToken, "Found", true);
+                    if (!IsStillCurrentSearch()) return;
                     if (UserResultsList.Count > 0) SelectedUser = UserResultsList[0];
 
                     if (UserResultsList.Count == 0)
@@ -267,17 +288,25 @@ namespace LbpArchiveToolkit.ViewModels
                     };
                 }
             }
-            catch (OperationCanceledException) { StatusText = "Search cancelled."; }
+            catch (OperationCanceledException)
+            {
+                // Ignore if a newer search has already taken over the UI state.
+                if (IsStillCurrentSearch()) StatusText = "Search cancelled.";
+            }
             catch (Exception ex)
             {
+                if (!IsStillCurrentSearch()) return;
                 _viewService.Alert($"Database Error: {ex.Message}", "Error");
                 StatusText = "Search failed.";
             }
             finally
             {
-                IsSearching = false;
-                IsProgressVisible = false;
-                IsProgressIndeterminate = false;
+                if (IsStillCurrentSearch())
+                {
+                    IsSearching = false;
+                    IsProgressVisible = false;
+                    IsProgressIndeterminate = false;
+                }
             }
         }
 
@@ -285,7 +314,12 @@ namespace LbpArchiveToolkit.ViewModels
         {
             int count = 0;
             var sw = Stopwatch.StartNew();
-            var progressReporter = new Progress<string>(status => StatusText = status);
+            // Progress<T> posts callbacks asynchronously, so a superseded search could
+            // still write StatusText after a newer search started. Guard on cancellation.
+            var progressReporter = new Progress<string>(status =>
+            {
+                if (!token.IsCancellationRequested) StatusText = status;
+            });
 
             await Task.Run(async () =>
             {
@@ -301,7 +335,11 @@ namespace LbpArchiveToolkit.ViewModels
                         count++;
                         if (sw.ElapsedMilliseconds > 500)
                         {
-                            await _viewService.InvokeOnUIThreadAsync(() => StatusText = $"Gathering {count} levels...");
+                            await _viewService.InvokeOnUIThreadAsync(() =>
+                            {
+                                if (token.IsCancellationRequested) return;
+                                StatusText = $"Gathering {count} levels...";
+                            });
                             sw.Restart();
                         }
                     }
@@ -316,6 +354,8 @@ namespace LbpArchiveToolkit.ViewModels
                             buffer.Clear();
                             await _viewService.InvokeOnUIThreadAsync(() =>
                             {
+                                // Dispatcher may run this after a newer search cleared the list.
+                                if (token.IsCancellationRequested) return;
                                 ResultsList.AddRange(chunk);
                                 StatusText = string.IsNullOrEmpty(keyword) ? $"{statusPrefix} {count} levels..." : $"{statusPrefix} {count} levels for '{keyword}'...";
                             });
@@ -326,24 +366,35 @@ namespace LbpArchiveToolkit.ViewModels
 
                 if (isAllLimit)
                 {
-                    await _viewService.InvokeOnUIThreadAsync(() => StatusText = $"Sorting {count} levels...");
-                    
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (token.IsCancellationRequested) return;
+                        StatusText = $"Sorting {count} levels...";
+                    });
+
                     // MVVM-friendly: Lightning fast in-place C# background sort
                     allResults!.Sort((a, b) => b.Hearts.CompareTo(a.Hearts));
-                    
+
                     // Push all at once (BulkObservableCollection suppresses UI updates until done)
                     await _viewService.InvokeOnUIThreadAsync(() =>
                     {
+                        if (token.IsCancellationRequested) return;
                         ResultsList.AddRange(allResults);
                     });
                 }
                 else if (buffer.Count > 0)
                 {
                     var chunk = buffer.ToList();
-                    await _viewService.InvokeOnUIThreadAsync(() => { ResultsList.AddRange(chunk); });
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (token.IsCancellationRequested) return;
+                        ResultsList.AddRange(chunk);
+                    });
                 }
             });
 
+            // A newer search may have taken over the UI while we were streaming results.
+            if (token.IsCancellationRequested) return;
             IsProgressIndeterminate = false;
             ProgressMaximum = count;
             ProgressValue = count;
@@ -353,6 +404,8 @@ namespace LbpArchiveToolkit.ViewModels
         private async Task PerformUserSearchAsync(string keyword, bool exact, string? limitFilter, CancellationToken token, string statusPrefix, bool randomSingle = false)
         {
             var results = await _dbService.SearchUsersAsync(keyword, exact, limitFilter, randomSingle, token);
+            // A newer search may have taken over the UI while we were waiting for results.
+            if (token.IsCancellationRequested) return;
             IsProgressIndeterminate = false;
             ProgressMaximum = results.Count;
             ProgressValue = results.Count;
@@ -471,7 +524,7 @@ namespace LbpArchiveToolkit.ViewModels
                 var previousState = _searchHistory[^1];
                 _searchHistory.RemoveAt(_searchHistory.Count - 1);
                 
-                ApplySearchState(previousState);
+                _ = RunSafeAsync(() => ApplySearchStateAsync(previousState), "MainWindowViewModel.NavigateBack");
                 InvalidateCommands();
             }
         }
@@ -486,13 +539,19 @@ namespace LbpArchiveToolkit.ViewModels
                 var nextState = _forwardHistory[^1];
                 _forwardHistory.RemoveAt(_forwardHistory.Count - 1);
                 
-                ApplySearchState(nextState);
+                _ = RunSafeAsync(() => ApplySearchStateAsync(nextState), "MainWindowViewModel.NavigateForward");
                 InvalidateCommands();
             }
         }
 
         private static void PushToHistory(List<SearchState> history, SearchState state)
         {
+            // If a search was superseded before completing, _currentSearch still points at the
+            // same object that was already pushed. Don't add a consecutive duplicate, which would
+            // make Back/Forward traverse the same state twice.
+            if (history.Count > 0 && ReferenceEquals(history[^1], state))
+                return;
+
             // Free unused heavy blobs from memory
             if (state.SelectedItem != null)
             {
@@ -510,7 +569,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ApplySearchState(SearchState state)
+        private async Task ApplySearchStateAsync(SearchState state)
         {
             _isApplyingState = true;
             try
@@ -527,7 +586,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
             finally { _isApplyingState = false; }
 
-            bool hasAdv = state.AdvancedCriteria.MinHearts > 0 || state.AdvancedCriteria.MinPlays > 0 || state.AdvancedCriteria.MinHeartPercentage > 0 || state.AdvancedCriteria.MinYayPercentage > 0 || state.AdvancedCriteria.MinClearPercentage > 0 || state.AdvancedCriteria.MaxClearPercentage > 0 || state.AdvancedCriteria.IsTeamPick || state.AdvancedCriteria.RequireLocked || state.AdvancedCriteria.RequireSubLevel || state.AdvancedCriteria.RequireShareable || state.AdvancedCriteria.ExcludeTeamPick || state.AdvancedCriteria.ExcludeLocked || state.AdvancedCriteria.ExcludeSubLevels || state.AdvancedCriteria.ExcludeShareable || state.AdvancedCriteria.RequiredLabels.Count > 0 || state.AdvancedCriteria.RequiredTags.Count > 0;
+            bool hasAdv = state.AdvancedCriteria.HasActiveFilters;
             if (string.IsNullOrWhiteSpace(state.SearchText) && state.LimitIndex == 4 && !hasAdv && !state.IsSurpriseMe)
             {
                 StatusText = "Previous search was too broad and will not be restored.";
@@ -550,6 +609,9 @@ namespace LbpArchiveToolkit.ViewModels
                 _searchCts.Dispose();
             }
             _searchCts = new CancellationTokenSource();
+            var restoreToken = _searchCts.Token;
+            long myGeneration = ++_searchGeneration;
+            bool IsStillCurrentSearch() => myGeneration == _searchGeneration;
 
             try
             {
@@ -570,20 +632,36 @@ namespace LbpArchiveToolkit.ViewModels
                 }
                 else if (IsLevelSearch)
                 {
-                    await PerformLevelSearchAsync(state.SearchText, state.Exact, state.SearchDesc, state.GameIndex, state.Genre, limitFilter, state.AdvancedCriteria, _searchCts.Token, "Restored", state.SearchTypeIndex == 2, state.SearchTypeIndex == 3, state.SearchTypeIndex == 4, state.SearchTypeIndex == 5);
+                    await PerformLevelSearchAsync(state.SearchText, state.Exact, state.SearchDesc, state.GameIndex, state.Genre, limitFilter, state.AdvancedCriteria, restoreToken, "Restored", state.SearchTypeIndex == 2, state.SearchTypeIndex == 3, state.SearchTypeIndex == 4, state.SearchTypeIndex == 5);
+                    if (!IsStillCurrentSearch()) return;
                     var viewFirst = ResultsList.FirstOrDefault();
                     SelectedLevel = state.SelectedItem != null ? ResultsList.FirstOrDefault(x => x.Id == state.SelectedItem.Id) ?? viewFirst : viewFirst;
                 }
                 else
                 {
-                    await PerformUserSearchAsync(state.SearchText, state.Exact, limitFilter, _searchCts.Token, "Restored", false);
+                    await PerformUserSearchAsync(state.SearchText, state.Exact, limitFilter, restoreToken, "Restored", false);
+                    if (!IsStillCurrentSearch()) return;
                     var viewFirst = UserResultsList.FirstOrDefault();
                     SelectedUser = state.SelectedUser != null ? UserResultsList.FirstOrDefault(x => x.NpHandle == state.SelectedUser.NpHandle) ?? viewFirst : viewFirst;
                 }
             }
-            catch (OperationCanceledException) { StatusText = "Search cancelled."; }
-            catch (Exception) { StatusText = "Failed to restore search."; }
-            finally { IsSearching = false; IsProgressVisible = false; }
+            catch (OperationCanceledException)
+            {
+                // Ignore if a newer search has already taken over the UI state.
+                if (IsStillCurrentSearch()) StatusText = "Search cancelled.";
+            }
+            catch (Exception)
+            {
+                if (IsStillCurrentSearch()) StatusText = "Failed to restore search.";
+            }
+            finally
+            {
+                if (IsStillCurrentSearch())
+                {
+                    IsSearching = false;
+                    IsProgressVisible = false;
+                }
+            }
         }
 
         private async Task ExtractLevelsAsync(IList<LevelItem> levels)

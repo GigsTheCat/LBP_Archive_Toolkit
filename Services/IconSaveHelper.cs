@@ -19,24 +19,31 @@ namespace LbpArchiveToolkit.Services
             if (!string.IsNullOrEmpty(iconHash) && !isIconGuid)
             {
                 string iconHashStr = iconHash.ToLowerInvariant();
-                try
-                {
-                    if (resources.TryGetValue(iconHashStr, out byte[]? iconResrc) && iconResrc != null)
-                    {
-                        await Task.Run(() =>
-                        {
-                            byte[] pngBytes = TextureDecoder.DecodeToPngCentered(iconResrc);
-                            File.WriteAllBytes(Path.Combine(bkpPath, iconFileName), pngBytes);
-                        }).ConfigureAwait(false);
-                        iconSaved = true;
-                    }
-                }
-                catch
+                string iconOutputPath = Path.Combine(bkpPath, iconFileName);
+
+                if (resources.TryGetValue(iconHashStr, out byte[]? iconResrc) && iconResrc != null)
                 {
                     try
                     {
-                        string server = ConfigManager.DownloadServer;
-                        string url = AssetDownloader.GetDownloadUrl(iconHash, server);
+                        byte[] pngBytes = await Task.Run(() => WpfImageHelper.CreateIconFromBytes(iconResrc), token).ConfigureAwait(false);
+                        if (pngBytes.Length > 0)
+                        {
+                            await File.WriteAllBytesAsync(iconOutputPath, pngBytes, token).ConfigureAwait(false);
+                            iconSaved = true;
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        LbpArchiveToolkit.LogManager.Log("IconSaveHelper.SaveLevelIconAsync (Resource)", ex);
+                    }
+                }
+
+                if (!iconSaved && !ConfigManager.DownloadServer.Equals("local", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string url = AssetDownloader.GetDownloadUrl(iconHash, ConfigManager.DownloadServer);
 
                         if (!string.IsNullOrEmpty(url))
                         {
@@ -46,15 +53,19 @@ namespace LbpArchiveToolkit.Services
                                 if (response.Content.Headers.ContentLength > 5242880) throw new InvalidOperationException("Icon too large");
                                 byte[] rawBytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
 
-                                byte[] pngData = await Task.Run(() => TextureDecoder.DecodeToPngCentered(rawBytes), token).ConfigureAwait(false);
-                                await File.WriteAllBytesAsync(Path.Combine(bkpPath, iconFileName), pngData, token).ConfigureAwait(false);
-                                iconSaved = true;
+                                byte[] pngData = await Task.Run(() => WpfImageHelper.CreateIconFromBytes(rawBytes), token).ConfigureAwait(false);
+                                if (pngData.Length > 0)
+                                {
+                                    await File.WriteAllBytesAsync(iconOutputPath, pngData, token).ConfigureAwait(false);
+                                    iconSaved = true;
+                                }
                             }
                         }
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        LbpArchiveToolkit.LogManager.Log("IconSaveHelper.SaveLevelIconAsync", ex);
+                        LbpArchiveToolkit.LogManager.Log("IconSaveHelper.SaveLevelIconAsync (HTTP)", ex);
                     }
                 }
             }

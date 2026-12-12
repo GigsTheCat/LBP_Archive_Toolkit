@@ -6,11 +6,10 @@ namespace LbpArchiveToolkit
 {
     public partial class TextureViewerDialog : Window
     {
-        public TextureViewerDialog(string backupPath, string levelName)
+        public TextureViewerDialog(string backupPath, string levelName, IViewService viewService)
         {
             InitializeComponent();
             
-            var viewService = (IViewService)Application.Current.MainWindow;
             var viewModel = new TextureViewerDialogViewModel(viewService, backupPath, levelName);
             
             viewModel.RequestClose += () => Close();

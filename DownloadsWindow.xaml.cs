@@ -5,10 +5,9 @@ namespace LbpArchiveToolkit
 {
     public partial class DownloadsWindow : Window
     {
-        public DownloadsWindow()
+        public DownloadsWindow(ViewModels.IViewService viewService)
         {
             InitializeComponent();
-            var viewService = (ViewModels.IViewService)Application.Current.MainWindow;
             DataContext = new DownloadsWindowViewModel(viewService);
             LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);
         }

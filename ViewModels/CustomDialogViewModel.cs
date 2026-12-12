@@ -62,10 +62,10 @@ namespace LbpArchiveToolkit.ViewModels
             OkCommand = new RelayCommand(_ => RequestClose?.Invoke(true));
             YesCommand = new RelayCommand(_ => RequestClose?.Invoke(true));
             NoCommand = new RelayCommand(_ => RequestClose?.Invoke(false));
-            CopyCommand = new RelayCommand(_ => ExecuteCopy());
+            CopyCommand = new AsyncRelayCommand(_ => ExecuteCopyAsync(), allowReentrancy: true);
         }
 
-        private async void ExecuteCopy()
+        private async Task ExecuteCopyAsync()
         {
             try
             {

@@ -8,12 +8,13 @@ namespace LbpArchiveToolkit.Services
 {
     public static class LevelExtractionService
     {
-        public static async Task ExtractLevelsAsync(List<LevelItem> levelsToExtract, IViewService viewService, Action<LevelItem>? onLevelSaved = null, string? customBackupDir = null)
+        public static async Task ExtractLevelsAsync(List<LevelItem> levelsToExtract, IViewService viewService, Action<LevelItem>? onLevelSaved = null, string? customBackupDir = null, bool trackAsSaved = true, bool suppressCompletionPrompt = false)
         {
             int successCount = 0;
             int failureCount = 0;
             bool wasCancelled = false;
             var errorMessages = new List<string>();
+            var partialWarnings = new List<string>();
 
             using (var progressDialog = viewService.ShowProgressWindow("Extracting..."))
             {
@@ -48,13 +49,20 @@ namespace LbpArchiveToolkit.Services
                                 MaxParallelDownloads = ConfigManager.MaxParallelDownloads
                             };
 
-                            var result = await AssetDownloader.RunExtractionProcessAsync(lvl, ConfigManager.DatabasePath, customBackupDir ?? ConfigManager.BackupDirectory, MainWindow.SharedHttpClient, config, token, progressIndicator);
+                            var result = await AssetDownloader.RunExtractionProcessAsync(lvl, ConfigManager.DatabasePath, customBackupDir ?? ConfigManager.BackupDirectory, viewService.HttpClient, config, token, progressIndicator);
 
-                            if (result is ExtractionResult.Success)
+                            if (result is ExtractionResult.Success successResult)
                             {
                                 successCount++;
 
-                                if (!SavedLevelsManager.Contains(lvl.Id.ToString()))
+                                if (successResult.MissingAssetCount > 0)
+                                {
+                                    string sample = string.Join(", ", successResult.MissingAssetHashes!.Take(5));
+                                    string suffix = successResult.MissingAssetCount > 5 ? $", ... (+{successResult.MissingAssetCount - 5} more)" : "";
+                                    partialWarnings.Add($"'{lvl.LevelName}': Missing {successResult.MissingAssetCount} dependency asset(s) ({sample}{suffix}).");
+                                }
+
+                                if (trackAsSaved && !SavedLevelsManager.Contains(lvl.Id.ToString()))
                                 {
                                     SavedLevelsManager.SavedLevels.Add(lvl.Id.ToString());
                                 }
@@ -77,7 +85,7 @@ namespace LbpArchiveToolkit.Services
                         }
                     }
 
-                    if (successCount > 0)
+                    if (trackAsSaved && successCount > 0)
                     {
                         SavedLevelsManager.Save();
                     }
@@ -94,7 +102,13 @@ namespace LbpArchiveToolkit.Services
                 viewService.Alert($"Failed to download/pack {failureCount} level(s).\n\nReasons:\n{errors}", "Extraction Failed");
             }
 
-            if (successCount > 0)
+            if (partialWarnings.Count > 0)
+            {
+                string warnings = string.Join("\n\n", partialWarnings);
+                viewService.Alert($"Some packed level(s) are missing dependency assets (textures/resources may be missing in-game):\n\n{warnings}", "Packed with Missing Assets");
+            }
+
+            if (!suppressCompletionPrompt && successCount > 0)
             {
                 if (ConfigManager.ShowExtractionSuccessPrompt)
                 {

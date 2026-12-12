@@ -64,14 +64,10 @@ namespace LbpArchiveToolkit.ViewModels
         private DatabaseService _dbService;
         public DatabaseService DatabaseService => _dbService;
 
-        public static readonly HttpClient SharedHttpClient = new(new SocketsHttpHandler
-        {
-            MaxConnectionsPerServer = 10,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(15)
-        }) { Timeout = TimeSpan.FromMinutes(5) };
-
         private CancellationTokenSource? _searchCts;
+        // Incremented every time a new search/restore starts; stale searches use it to
+        // detect that they've been superseded and skip UI updates (status text, progress bar, button state).
+        private long _searchGeneration;
         private CancellationTokenSource? _iconCts;
         private CancellationTokenSource? _detailsCts;
         private long _currentIconRequestId = -1;
@@ -173,7 +169,10 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             }
             catch (OperationCanceledException) { }
-            catch { }
+            catch (Exception ex)
+            {
+                LogManager.Log("MainWindowViewModel.TriggerAutocompleteAsync", ex);
+            }
         }
 
         public int SearchTypeIndex
@@ -243,7 +242,7 @@ namespace LbpArchiveToolkit.ViewModels
         public LevelItem? SelectedLevel
         {
             get;
-            set { if (SetProperty(ref field, value)) UpdateLevelDetails(); }
+            set { if (SetProperty(ref field, value)) _ = RunSafeAsync(UpdateLevelDetailsAsync, "MainWindowViewModel.UpdateLevelDetailsAsync"); }
         }
 
         public object? LevelIconSource { get; set => SetProperty(ref field, value); }
@@ -262,7 +261,7 @@ namespace LbpArchiveToolkit.ViewModels
             set
             {
                 if (SetProperty(ref field, value))
-                    (ShowObjectUsagesCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                    (ShowObjectUsagesCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             }
         }
 
@@ -355,7 +354,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
 
             if (isStartup && ConfigManager.LastSearch != null)
-                ApplySearchState(ConfigManager.LastSearch);
+                _ = RunSafeAsync(() => ApplySearchStateAsync(ConfigManager.LastSearch), "MainWindowViewModel.ApplySearchStateAsync");
         }
 
         public void SaveState()
@@ -384,7 +383,7 @@ namespace LbpArchiveToolkit.ViewModels
             _dbService.Dispose();
             _dbService = new DatabaseService(ConfigManager.DatabasePath);
             foreach (var item in ResultsList) item.IsObjectOrigin = null;
-            if (SelectedLevel != null) UpdateLevelDetails();
+            if (SelectedLevel != null) _ = RunSafeAsync(UpdateLevelDetailsAsync, "MainWindowViewModel.RefreshDatabaseService.UpdateLevelDetailsAsync");
             OnPropertyChanged(nameof(IsContributorsVisible));
             OnPropertyChanged(nameof(IsObjectContributorsVisible));
             OnPropertyChanged(nameof(HasCompletionData));
@@ -412,6 +411,16 @@ namespace LbpArchiveToolkit.ViewModels
         {
             _savedLevels.Clear();
             SavedLevelsManager.Clear();
+            foreach (var item in ResultsList) UpdateLevelSavedString(item);
+        }
+
+        public void SyncSavedLevels()
+        {
+            _savedLevels.Clear();
+            foreach (var levelId in SavedLevelsManager.SavedLevels)
+            {
+                if (long.TryParse(levelId, out long parsedId)) _savedLevels.Add(parsedId);
+            }
             foreach (var item in ResultsList) UpdateLevelSavedString(item);
         }
     }

@@ -13,7 +13,7 @@ namespace LbpArchiveToolkit.Utils
         {
             if (end <= 0) return;
             int n = (end / 4) - 1;
-            if (n < 0) return;
+            if (n < 1) return;
 
             var v = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(data.AsSpan()[..((n + 1) * 4)]);
 
@@ -42,7 +42,7 @@ namespace LbpArchiveToolkit.Utils
         {
             if (end <= 0) return;
             int n = (end / 4) - 1;
-            if (n < 0) return;
+            if (n < 1) return;
 
             var v = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(data.AsSpan()[..((n + 1) * 4)]);
 

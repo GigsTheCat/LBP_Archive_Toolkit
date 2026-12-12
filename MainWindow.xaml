@@ -401,7 +401,7 @@
                                             </Style>
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
-                                    <DataGridTextColumn x:Name="colClears" Header="CLEARS" Width="80" Binding="{Binding Clears, StringFormat=N0}" ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
+                                    <DataGridTextColumn x:Name="colClears" Header="CLEARS" Width="80" Visibility="Collapsed" Binding="{Binding Clears, StringFormat=N0}" ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
                                     <DataGridTextColumn Header="GENRE" Width="110" Binding="{Binding Genre}" ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
                                 </DataGrid.Columns>
                             </DataGrid>

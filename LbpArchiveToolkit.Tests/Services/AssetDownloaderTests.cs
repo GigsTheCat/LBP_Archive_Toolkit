@@ -1,0 +1,235 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using LbpArchiveToolkit.Models;
+using LbpArchiveToolkit.Services;
+using LbpArchiveToolkit.Utils;
+using Microsoft.Data.Sqlite;
+using Xunit;
+
+namespace LbpArchiveToolkit.Tests.Services;
+
+public class AssetDownloaderTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _dbPath;
+    private readonly string _backupDir;
+
+    public AssetDownloaderTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "LbpArchiveToolkit_DownloaderTests_" + Guid.NewGuid().ToString("N"));
+        _backupDir = Path.Combine(_tempDir, "backups");
+        Directory.CreateDirectory(_backupDir);
+        _dbPath = Path.Combine(_tempDir, "slot.db");
+    }
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        AssetDownloader.CleanupLocalArchives();
+        try
+        {
+            if (Directory.Exists(_tempDir))
+                Directory.Delete(_tempDir, recursive: true);
+        }
+        catch { }
+    }
+
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, (HttpStatusCode status, byte[]? body)> _responses;
+
+        public StubHttpMessageHandler(Dictionary<string, (HttpStatusCode status, byte[]? body)> responses)
+        {
+            _responses = responses;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri!.ToString();
+            string hash = url.Split('/')[^1];
+
+            if (_responses.TryGetValue(hash, out var entry))
+            {
+                var msg = new HttpResponseMessage(entry.status);
+                if (entry.body != null) msg.Content = new ByteArrayContent(entry.body);
+                return Task.FromResult(msg);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private static byte[] BuildMinimalLvlWithDependency(string depHashHex)
+    {
+        // Minimal 'LVLb' blob with REV_DEPENDENCIES (0x109) and 1 hash dependency at offset 12
+        byte[] depBytes = Convert.FromHexString(depHashHex);
+        using var ms = new MemoryStream();
+        using var w = new BinaryWriter(ms);
+        w.Write("LVLb"u8);
+        w.WriteUInt32BE(LbpConstants.REV_LBP1_MAX);
+        w.WriteUInt32BE(12); // dependency table offset
+        w.WriteUInt32BE(1);  // 1 dependency
+        w.Write((byte)1);    // flag: has 20-byte hash
+        w.Write(depBytes);
+        w.WriteUInt32BE(LbpConstants.RES_TYPE_TEXTURE);
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    private void CreateMinimalDb(long levelId, string rootHash, string iconHash)
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE slot (
+                id INTEGER PRIMARY KEY,
+                minPlayers INTEGER,
+                maxPlayers INTEGER,
+                levelType INTEGER,
+                shareable INTEGER,
+                initiallyLocked INTEGER,
+                background INTEGER,
+                isSubLevel INTEGER,
+                isAdventurePlanet INTEGER,
+                authorLabels BLOB,
+                description TEXT,
+                rootLevel TEXT,
+                icon TEXT
+            );
+            INSERT INTO slot (id, minPlayers, maxPlayers, levelType, shareable, initiallyLocked, background, isSubLevel, isAdventurePlanet, description, rootLevel, icon)
+            VALUES (@id, 1, 4, 0, 1, 0, 0, 0, 0, 'desc', @root, @icon);
+            """;
+        cmd.Parameters.AddWithValue("@id", levelId);
+        cmd.Parameters.AddWithValue("@root", rootHash);
+        cmd.Parameters.AddWithValue("@icon", iconHash);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void CreateLegacyMinimalDb(long levelId, string rootHash, string iconHash)
+    {
+        // Simulates an older/basic dry.db schema: no player counts, flags, labels,
+        // and hash/description columns named root_level/desc/iconHash.
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE slot (
+                id INTEGER PRIMARY KEY,
+                root_level TEXT,
+                desc TEXT,
+                iconHash TEXT
+            );
+            INSERT INTO slot (id, root_level, desc, iconHash) VALUES (@id, @root, 'legacy description', @icon);
+            """;
+        cmd.Parameters.AddWithValue("@id", levelId);
+        cmd.Parameters.AddWithValue("@root", rootHash);
+        cmd.Parameters.AddWithValue("@icon", iconHash);
+        cmd.ExecuteNonQuery();
+    }
+
+    [Fact]
+    public async Task RunExtractionProcessAsync_PopulatesHashAndDescription_FromLegacySchemaWithoutPrefetchedDetails()
+    {
+        byte[] depBytes = "unused_dep"u8.ToArray();
+        string depHash = Convert.ToHexStringLower(SHA1.HashData(depBytes));
+        byte[] rootBytes = BuildMinimalLvlWithDependency(depHash);
+        string rootHash = Convert.ToHexStringLower(SHA1.HashData(rootBytes));
+
+        CreateLegacyMinimalDb(789, rootHash, "01020304");
+
+        var lvl = new LevelItem
+        {
+            Id = 789,
+            LevelName = "Legacy Level",
+            Creator = "Tester",
+            Game = "LBP1"
+            // Hash/IconHash/Description intentionally left null, as produced by search queries
+        };
+
+        var responses = new Dictionary<string, (HttpStatusCode, byte[]?)>(StringComparer.Ordinal)
+        {
+            [rootHash] = (HttpStatusCode.OK, rootBytes),
+            [depHash] = (HttpStatusCode.OK, depBytes)
+        };
+
+        using var client = new HttpClient(new StubHttpMessageHandler(responses));
+        var config = new ExtractionConfig { DownloadServer = "zaprit", MaxParallelDownloads = 2 };
+
+        ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None);
+
+        Assert.IsType<ExtractionResult.Success>(result);
+        Assert.Equal(rootHash, lvl.Hash);
+        Assert.Equal("01020304", lvl.IconHash);
+        Assert.Equal("legacy description", lvl.Description);
+    }
+
+    [Fact]
+    public async Task RunExtractionProcessAsync_ReportsMissingDependencyHashes_On404Or403()
+    {
+        byte[] missingTexPayload = "unused_missing_texture"u8.ToArray();
+        string missingDepHash = Convert.ToHexStringLower(SHA1.HashData(missingTexPayload));
+
+        byte[] rootBytes = BuildMinimalLvlWithDependency(missingDepHash);
+        string rootHash = Convert.ToHexStringLower(SHA1.HashData(rootBytes));
+
+        CreateMinimalDb(123, rootHash, "01020304");
+
+        var lvl = new LevelItem
+        {
+            Id = 123,
+            LevelName = "Partial Level",
+            Creator = "Tester",
+            Game = "LBP1",
+            Hash = rootHash,
+            IconHash = "01020304"
+        };
+
+        var responses = new Dictionary<string, (HttpStatusCode, byte[]?)>(StringComparer.Ordinal)
+        {
+            [rootHash] = (HttpStatusCode.OK, rootBytes),
+            [missingDepHash] = (HttpStatusCode.NotFound, null)
+        };
+
+        using var client = new HttpClient(new StubHttpMessageHandler(responses));
+        var config = new ExtractionConfig { DownloadServer = "zaprit", MaxParallelDownloads = 2 };
+
+        ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None);
+
+        var success = Assert.IsType<ExtractionResult.Success>(result);
+        Assert.Equal(1, success.MissingAssetCount);
+        Assert.NotNull(success.MissingAssetHashes);
+        Assert.Contains(missingDepHash, success.MissingAssetHashes);
+    }
+
+    [Fact]
+    public async Task RunExtractionProcessAsync_ReturnsErrorWhenRootLevelMissing()
+    {
+        string missingRootHash = Convert.ToHexStringLower(SHA1.HashData("missing_root"u8));
+        CreateMinimalDb(456, missingRootHash, "01020304");
+
+        var lvl = new LevelItem
+        {
+            Id = 456,
+            LevelName = "Missing Root",
+            Creator = "Tester",
+            Game = "LBP1",
+            Hash = missingRootHash,
+            IconHash = "01020304"
+        };
+
+        using var client = new HttpClient(new StubHttpMessageHandler(new Dictionary<string, (HttpStatusCode, byte[]?)>()));
+        var config = new ExtractionConfig { DownloadServer = "zaprit", MaxParallelDownloads = 2 };
+
+        ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None);
+
+        Assert.IsType<ExtractionResult.Error>(result);
+    }
+}

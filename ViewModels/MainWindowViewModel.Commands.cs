@@ -44,20 +44,20 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InvalidateCommands()
         {
-            (BackCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ForwardCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ExtractSelectedCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (BatchDownloadCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (HeartLevelCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (CopyHashCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ShowContributorsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ShowObjectUsagesCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (SearchCreatorCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (HeartUserCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserLevelsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserContributionsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserObjectsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (AddToPlaylistCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (BackCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ForwardCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ExtractSelectedCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (BatchDownloadCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (HeartLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (CopyHashCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ShowContributorsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ShowObjectUsagesCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (SearchCreatorCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (HeartUserCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserObjectsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (AddToPlaylistCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         private void InitializeCommands()
@@ -93,13 +93,13 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             });
 
-            SearchCommand = new RelayCommand(_ => 
+            SearchCommand = new AsyncRelayCommand(_ =>
             {
                 IsAutocompleteOpen = false;
-                _ = SearchAsync();
-            });
+                return SearchAsync();
+            }, allowReentrancy: true, onError: ex => _viewService.Alert($"Search failed: {ex.Message}", "Error"));
             CancelSearchCommand = new RelayCommand(_ => { _searchCts?.Cancel(); StatusText = "Cancelling search..."; });
-            SurpriseMeCommand = new RelayCommand(_ => _ = SurpriseMeAsync());
+            SurpriseMeCommand = new AsyncRelayCommand(_ => SurpriseMeAsync(), allowReentrancy: true, onError: ex => _viewService.Alert($"Random search failed: {ex.Message}", "Error"));
             BackCommand = new RelayCommand(_ => NavigateBack(), _ => _searchHistory.Count > 0);
             ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => _forwardHistory.Count > 0);
             
@@ -113,18 +113,18 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             });
 
-            ExtractSelectedCommand = new RelayCommand(param => 
+            ExtractSelectedCommand = new AsyncRelayCommand(async param =>
             {
                 if (param is System.Collections.IList items)
                 {
                     var list = items.Cast<LevelItem>().ToList();
-                    if (list.Any()) _ = ExtractLevelsAsync(list);
+                    if (list.Any()) await ExtractLevelsAsync(list);
                 }
-            }, _ => SelectedLevel != null);
+            }, _ => SelectedLevel != null, ex => _viewService.Alert($"Extraction failed: {ex.Message}", "Error"));
 
-            BatchDownloadCommand = new RelayCommand(_ => _ = BatchDownloadAsync(SelectedUser!), _ => SelectedUser != null);
+            BatchDownloadCommand = new AsyncRelayCommand(_ => BatchDownloadAsync(SelectedUser!), _ => SelectedUser != null, ex => _viewService.Alert($"Batch download failed: {ex.Message}", "Error"));
             ToggleTagsCommand = new RelayCommand(_ => ToggleTags());
-            HeartLevelCommand = new RelayCommand(_ => ToggleLevelHeart(), _ => SelectedLevel != null);
+            HeartLevelCommand = new AsyncRelayCommand(_ => ToggleLevelHeartAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to update level heart: {ex.Message}", "Error"));
             
             CopyHashCommand = new RelayCommand(_ => 
             {
@@ -144,8 +144,8 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             });
 
-            ShowContributorsCommand = new RelayCommand(_ => _ = ShowContributorsAsync(), _ => SelectedLevel != null);
-            ShowObjectUsagesCommand = new RelayCommand(_ => _ = ShowObjectUsagesAsync(), _ => SelectedLevel != null && IsObjectOriginVisible);
+            ShowContributorsCommand = new AsyncRelayCommand(_ => ShowContributorsAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Error fetching contributors: {ex.Message}", "Error"));
+            ShowObjectUsagesCommand = new AsyncRelayCommand(_ => ShowObjectUsagesAsync(), _ => SelectedLevel != null && IsObjectOriginVisible, ex => _viewService.Alert($"Error fetching object usages: {ex.Message}", "Error"));
             
             SearchCreatorCommand = new RelayCommand(param => 
             {
@@ -155,11 +155,11 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             }, param => param is LevelItem l && !string.IsNullOrEmpty(l.Creator));
 
-            HeartUserCommand = new RelayCommand(param => 
+            HeartUserCommand = new AsyncRelayCommand(param =>
             {
-                if (param is LevelItem level) ToggleUserHeart(level.Creator, true);
-                else ToggleUserHeart(SelectedUser?.NpHandle, false);
-            }, param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null);
+                if (param is LevelItem level) return ToggleUserHeartAsync(level.Creator, true);
+                return ToggleUserHeartAsync(SelectedUser?.NpHandle, false);
+            }, param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null, ex => _viewService.Alert($"Failed to update creator heart: {ex.Message}", "Error"));
 
             ViewUserLevelsCommand = new RelayCommand(
                 param => InitiateCreatorSearch(param is LevelItem l ? l.Creator! : SelectedUser!.NpHandle),
@@ -195,10 +195,20 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             });
             
-            OpenBackupManagerCommand = new RelayCommand(_ => _viewService.OpenBackupManager());
+            OpenBackupManagerCommand = new RelayCommand(_ =>
+            {
+                string oldBackupDir = ConfigManager.BackupDirectory;
+                _viewService.OpenBackupManager();
+                SyncSavedLevels();
+                if (oldBackupDir != ConfigManager.BackupDirectory)
+                {
+                    _ = LoadDataAsync();
+                }
+            });
             OpenHeartedLevelsCommand = new RelayCommand(_ => 
             {
                 _viewService.OpenHeartedLevels();
+                SyncSavedLevels();
                 RefreshHeartStates();
             });
              OpenHeartedCreatorsCommand = new RelayCommand(_ => 
@@ -209,9 +219,10 @@ namespace LbpArchiveToolkit.ViewModels
             OpenPlaylistsCommand = new RelayCommand(_ => 
             {
                 _viewService.OpenPlaylists();
+                SyncSavedLevels();
                 RefreshHeartStates();
             });
-            AddToPlaylistCommand = new RelayCommand(async _ => 
+            AddToPlaylistCommand = new AsyncRelayCommand(async _ =>
             {
                 if (SelectedLevel != null)
                 {
@@ -222,7 +233,7 @@ namespace LbpArchiveToolkit.ViewModels
                     _viewService.ShowAddToPlaylistDialog(SelectedLevel);
                     RefreshHeartStates();
                 }
-            }, _ => SelectedLevel != null);
+            }, _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to load level details: {ex.Message}", "Error"));
             OpenDownloadsCommand = new RelayCommand(_ => _viewService.OpenDownloads());
             OpenLogViewerCommand = new RelayCommand(_ => _viewService.OpenLogViewer());
             OpenAboutCommand = new RelayCommand(_ => _viewService.OpenAbout());

@@ -14,6 +14,7 @@ namespace LbpArchiveToolkit.ViewModels
         bool HasContributorsTable { get; }
         bool HasObjectContributorsTable { get; }
         LbpArchiveToolkit.Services.DatabaseService DatabaseService { get; }
+        System.Net.Http.HttpClient HttpClient { get; }
         System.Collections.Generic.IReadOnlyDictionary<string, string> AvailableThemes { get; }
 
         void InitiateCreatorSearch(string npHandle);

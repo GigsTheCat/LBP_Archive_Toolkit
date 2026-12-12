@@ -18,7 +18,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (SetProperty(ref field, value))
                 {
-                    LoadSelectedLog();
+                    _ = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
                 }
             }
         } = 0;
@@ -36,12 +36,12 @@ namespace LbpArchiveToolkit.ViewModels
 
             OpenFolderCommand = new RelayCommand(ExecuteOpenFolder);
             CopyCommand = new RelayCommand(ExecuteCopy);
-            EraseCommand = new RelayCommand(ExecuteErase);
+            EraseCommand = new AsyncRelayCommand(ExecuteEraseAsync, onError: ex => _viewService.Alert($"Failed to erase file:\n{ex.Message}", "Error"));
 
-            LoadSelectedLog();
+            _ = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
         }
 
-        private async void LoadSelectedLog()
+        private async Task LoadSelectedLogAsync()
         {
             string fileName = SelectedLogIndex == 0 ? "debug_log.txt" : "crash_log.txt";
             string filePath = Path.Combine(_logFolder, fileName);
@@ -113,7 +113,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteErase(object? parameter)
+        private async Task ExecuteEraseAsync(object? parameter)
         {
             string logName = SelectedLogIndex == 0 ? "Debug Log" : "Crash Log";
             string fileName = SelectedLogIndex == 0 ? "debug_log.txt" : "crash_log.txt";
@@ -133,7 +133,7 @@ namespace LbpArchiveToolkit.ViewModels
                         }
                     });
 
-                    LoadSelectedLog();
+                    await LoadSelectedLogAsync();
                 }
                 catch (Exception ex)
                 {

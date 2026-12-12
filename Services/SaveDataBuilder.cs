@@ -42,20 +42,12 @@ namespace LbpArchiveToolkit.Services
             if (newIconHash != null && newIconBytes != null)
             {
                 hashes[Convert.ToHexStringLower(newIconHash)] = newIconBytes;
-                if (isPs4)
-                {
-                    string sceSysPath = Path.Combine(bkpDir, "sce_sys");
-                    Directory.CreateDirectory(sceSysPath);
-                    File.WriteAllBytes(Path.Combine(sceSysPath, "icon0.png"), newIconBytes);
-                }
-                else
-                {
-                    File.WriteAllBytes(Path.Combine(bkpDir, "ICON0.PNG"), newIconBytes);
-                }
             }
 
             string tempPackDir = Path.Combine(bkpDir, "temp_repack");
+            string tempBackupDir = Path.Combine(bkpDir, "temp_backup");
             if (Directory.Exists(tempPackDir)) { try { Directory.Delete(tempPackDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.Cleanup1", ex); } }
+            if (Directory.Exists(tempBackupDir)) { try { Directory.Delete(tempBackupDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.CleanupBackup1", ex); } }
             Directory.CreateDirectory(tempPackDir);
 
             try
@@ -63,24 +55,30 @@ namespace LbpArchiveToolkit.Services
                 Far4Archive.MakeSaveArchive(head, branchId, branchRev, newSltHash, hashes, tempPackDir, isPs4);
 
                 string bkpDirName = Path.GetFileName(bkpDir);
+                var filesToReplace = new List<(string sourceInTemp, string finalDest)>();
 
                 if (isPs4)
                 {
                     string sceSysPath = Path.Combine(bkpDir, "sce_sys");
                     Directory.CreateDirectory(sceSysPath);
-                    byte[] sfo = Ps4SaveFormatter.MakeSfo(newName, bkpDirName, npHandle, newDesc, GetTitleIdPs4(), Ps4SaveDataBlocks);
-                    File.WriteAllBytes(Path.Combine(sceSysPath, "param.sfo"), sfo);
 
-                    int chunkIndex = 0;
-                    while (File.Exists(Path.Combine(bkpDir, $"L{chunkIndex}"))) { File.Delete(Path.Combine(bkpDir, $"L{chunkIndex}")); chunkIndex++; }
-                    
-                    int oldChunkIndex = 0;
-                    while (File.Exists(Path.Combine(bkpDir, oldChunkIndex.ToString()))) { File.Delete(Path.Combine(bkpDir, oldChunkIndex.ToString())); oldChunkIndex++; }
+                    byte[] sfo = Ps4SaveFormatter.MakeSfo(newName, bkpDirName, npHandle, newDesc, GetTitleIdPs4(), Ps4SaveDataBlocks);
+                    string stagedSfo = Path.Combine(tempPackDir, "__staged_param.sfo");
+                    File.WriteAllBytes(stagedSfo, sfo);
+                    filesToReplace.Add((stagedSfo, Path.Combine(sceSysPath, "param.sfo")));
+
+                    if (newIconBytes != null)
+                    {
+                        string stagedIcon = Path.Combine(tempPackDir, "__staged_icon0.png");
+                        File.WriteAllBytes(stagedIcon, newIconBytes);
+                        filesToReplace.Add((stagedIcon, Path.Combine(sceSysPath, "icon0.png")));
+                    }
 
                     int tempChunkIndex = 0;
                     while (File.Exists(Path.Combine(tempPackDir, $"L{tempChunkIndex}")))
                     {
-                        File.Move(Path.Combine(tempPackDir, $"L{tempChunkIndex}"), Path.Combine(bkpDir, $"L{tempChunkIndex}"), overwrite: true);
+                        string chunkName = $"L{tempChunkIndex}";
+                        filesToReplace.Add((Path.Combine(tempPackDir, chunkName), Path.Combine(bkpDir, chunkName)));
                         tempChunkIndex++;
                     }
                 }
@@ -89,26 +87,87 @@ namespace LbpArchiveToolkit.Services
                     byte[] sfo = Ps3SaveFormatter.MakeSfo(newName, bkpDirName, npHandle, newDesc, gameVersion);
                     byte[] pfd = Ps3SaveFormatter.MakePfd((ulong)(gameVersion == 3 ? 4 : 3), sfo, bkpDir);
 
-                    int chunkIndex = 0;
-                    while (File.Exists(Path.Combine(bkpDir, chunkIndex.ToString()))) { File.Delete(Path.Combine(bkpDir, chunkIndex.ToString())); chunkIndex++; }
+                    string stagedSfo = Path.Combine(tempPackDir, "__staged_PARAM.SFO");
+                    string stagedPfd = Path.Combine(tempPackDir, "__staged_PARAM.PFD");
+                    File.WriteAllBytes(stagedSfo, sfo);
+                    File.WriteAllBytes(stagedPfd, pfd);
+                    filesToReplace.Add((stagedSfo, Path.Combine(bkpDir, "PARAM.SFO")));
+                    filesToReplace.Add((stagedPfd, Path.Combine(bkpDir, "PARAM.PFD")));
 
-                    int oldChunkIndex = 0;
-                    while (File.Exists(Path.Combine(bkpDir, $"L{oldChunkIndex}"))) { File.Delete(Path.Combine(bkpDir, $"L{oldChunkIndex}")); oldChunkIndex++; }
+                    if (newIconBytes != null)
+                    {
+                        string stagedIcon = Path.Combine(tempPackDir, "__staged_ICON0.PNG");
+                        File.WriteAllBytes(stagedIcon, newIconBytes);
+                        filesToReplace.Add((stagedIcon, Path.Combine(bkpDir, "ICON0.PNG")));
+                    }
 
                     int tempChunkIndex = 0;
                     while (File.Exists(Path.Combine(tempPackDir, tempChunkIndex.ToString())))
                     {
-                        File.Move(Path.Combine(tempPackDir, tempChunkIndex.ToString()), Path.Combine(bkpDir, tempChunkIndex.ToString()), overwrite: true);
+                        string chunkName = tempChunkIndex.ToString();
+                        filesToReplace.Add((Path.Combine(tempPackDir, chunkName), Path.Combine(bkpDir, chunkName)));
                         tempChunkIndex++;
                     }
+                }
 
-                    File.WriteAllBytes(Path.Combine(bkpDir, "PARAM.SFO"), sfo);
-                    File.WriteAllBytes(Path.Combine(bkpDir, "PARAM.PFD"), pfd);
+                // Collect all existing chunks and target files so we can roll back cleanly on failure
+                var oldPathsToBackup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (_, finalDest) in filesToReplace)
+                {
+                    if (File.Exists(finalDest)) oldPathsToBackup.Add(finalDest);
+                }
+
+                int oldPs3Chunk = 0;
+                while (File.Exists(Path.Combine(bkpDir, oldPs3Chunk.ToString())))
+                {
+                    oldPathsToBackup.Add(Path.Combine(bkpDir, oldPs3Chunk.ToString()));
+                    oldPs3Chunk++;
+                }
+
+                int oldPs4Chunk = 0;
+                while (File.Exists(Path.Combine(bkpDir, $"L{oldPs4Chunk}")))
+                {
+                    oldPathsToBackup.Add(Path.Combine(bkpDir, $"L{oldPs4Chunk}"));
+                    oldPs4Chunk++;
+                }
+
+                Directory.CreateDirectory(tempBackupDir);
+                var backedUpFiles = new List<(string originalPath, string backupPath)>();
+                var placedNewFiles = new List<string>();
+
+                try
+                {
+                    int backupIdx = 0;
+                    foreach (string oldPath in oldPathsToBackup)
+                    {
+                        string backupPath = Path.Combine(tempBackupDir, $"{backupIdx++}_{Path.GetFileName(oldPath)}");
+                        File.Move(oldPath, backupPath, overwrite: true);
+                        backedUpFiles.Add((oldPath, backupPath));
+                    }
+
+                    foreach (var (sourceInTemp, finalDest) in filesToReplace)
+                    {
+                        File.Move(sourceInTemp, finalDest, overwrite: true);
+                        placedNewFiles.Add(finalDest);
+                    }
+                }
+                catch
+                {
+                    foreach (string placed in placedNewFiles)
+                    {
+                        try { if (File.Exists(placed)) File.Delete(placed); } catch { }
+                    }
+                    foreach (var (originalPath, backupPath) in backedUpFiles)
+                    {
+                        try { if (File.Exists(backupPath)) File.Move(backupPath, originalPath, overwrite: true); } catch { }
+                    }
+                    throw;
                 }
             }
             finally
             {
                 try { if (Directory.Exists(tempPackDir)) Directory.Delete(tempPackDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.Cleanup2", ex); }
+                try { if (Directory.Exists(tempBackupDir)) Directory.Delete(tempBackupDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.CleanupBackup2", ex); }
             }
         }
 

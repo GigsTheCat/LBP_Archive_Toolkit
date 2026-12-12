@@ -5,11 +5,10 @@ namespace LbpArchiveToolkit
 {
     public partial class PlaylistsWindow : Window
     {
-        public PlaylistsWindow()
+        public PlaylistsWindow(IViewService viewService)
         {
             InitializeComponent();
-
-            var viewService = (IViewService)Application.Current.MainWindow;
+            LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(this, viewService);
             DataContext = new PlaylistsWindowViewModel(viewService);
 
             LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);

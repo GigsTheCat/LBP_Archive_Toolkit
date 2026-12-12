@@ -6,10 +6,9 @@ namespace LbpArchiveToolkit
 {
     public partial class MissingDatabaseDialog : Window
     {
-        public MissingDatabaseDialog()
+        public MissingDatabaseDialog(IViewService viewService)
         {
             InitializeComponent();
-            var viewService = (IViewService)Application.Current.MainWindow;
             var vm = new MissingDatabaseDialogViewModel(viewService);
             
             vm.RequestClose += (result) => { DialogResult = result; Close(); };

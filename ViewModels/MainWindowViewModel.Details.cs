@@ -10,7 +10,7 @@ namespace LbpArchiveToolkit.ViewModels
 {
     public partial class MainWindowViewModel
     {
-        private async void UpdateLevelDetails()
+        private async Task UpdateLevelDetailsAsync()
         {
             if (_detailsCts != null)
             {
@@ -147,6 +147,7 @@ namespace LbpArchiveToolkit.ViewModels
             else
             {
                 LevelTags.Clear();
+                IsToggleTagsButtonVisible = false;
             }
             
             IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
@@ -166,10 +167,13 @@ namespace LbpArchiveToolkit.ViewModels
                 if (users.Count > 0)
                 {
                     user = users[0];
-                    icon = await IconLoaderService.LoadIconSourceAsync(user.IconHash, SharedHttpClient, _viewService, CancellationToken.None);
+                    icon = await IconLoaderService.LoadIconSourceAsync(user.IconHash, _viewService.HttpClient, _viewService, CancellationToken.None);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogManager.Log("MainWindowViewModel.GetCreatorPreviewAsync", ex);
+            }
             return (user, icon);
         }
 
@@ -195,7 +199,7 @@ namespace LbpArchiveToolkit.ViewModels
             
             InvalidateCommands();
             
-            _ = LoadUserIconAsync(SelectedUser.IconHash, SelectedUser.NpHandle, currentRequestId);
+            _ = RunSafeAsync(() => LoadUserIconAsync(SelectedUser.IconHash, SelectedUser.NpHandle, currentRequestId), "MainWindowViewModel.LoadUserIconAsync");
         }
 
         private void ToggleTags()
@@ -208,7 +212,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ToggleLevelHeart()
+        private async Task ToggleLevelHeartAsync()
         {
             var level = SelectedLevel;
             if (level != null)
@@ -237,7 +241,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ToggleUserHeart(string? creator, bool fromContextMenu = false)
+        private async Task ToggleUserHeartAsync(string? creator, bool fromContextMenu = false)
         {
             if (string.IsNullOrEmpty(creator)) return;
             
@@ -259,7 +263,10 @@ namespace LbpArchiveToolkit.ViewModels
                         var results = await _dbService.SearchUsersAsync(creator, true, "1", false, CancellationToken.None);
                         user = results.FirstOrDefault(u => u.NpHandle.Equals(creator, StringComparison.OrdinalIgnoreCase));
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("MainWindowViewModel.ToggleUserHeartAsync", ex);
+                    }
                     
                     user ??= new UserItem { NpHandle = creator };
                 }
@@ -297,7 +304,7 @@ namespace LbpArchiveToolkit.ViewModels
             _iconCts = new CancellationTokenSource();
             var token = _iconCts.Token;
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, token);
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
             if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
             if (bmp != null) { 
@@ -321,7 +328,7 @@ namespace LbpArchiveToolkit.ViewModels
             _iconCts = new CancellationTokenSource();
             var token = _iconCts.Token;
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, SharedHttpClient, _viewService, token);
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
             if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
             if (bmp != null) { UserIconSource = bmp; UserIconStatusText = ""; }

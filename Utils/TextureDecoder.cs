@@ -309,9 +309,10 @@ namespace LbpArchiveToolkit.Utils
                     }
 
                     // Restore 16-bit blocks back to Little-Endian for the GPU (using Vector512 / Vector256)
+                    int validLength = Math.Min((int)totalDecompSize, finalData.Length);
                     if (format == FMT_DXT1 || format == FMT_DXT3 || format == FMT_DXT5)
                     {
-                        var span16 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(finalData.AsSpan(0, (int)totalDecompSize));
+                        var span16 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(finalData.AsSpan(0, validLength));
                         ref ushort spanRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span16);
                         int i = 0;
 
@@ -347,7 +348,7 @@ namespace LbpArchiveToolkit.Utils
 
                 if (width > 0 && height > 0)
                     {
-                        bgraData = DecodeFormatToBgra32(finalData, 0, (int)totalDecompSize, format, width, height);
+                        bgraData = DecodeFormatToBgra32(finalData, 0, Math.Min((int)totalDecompSize, finalData.Length), format, width, height);
                     }
                 }
                 finally
@@ -765,7 +766,7 @@ namespace LbpArchiveToolkit.Utils
             return n + 1;
         }
 
-        private static byte[] Unswizzle(byte[] data, byte format, int width, int height, int mipCount)
+        internal static byte[] Unswizzle(byte[] data, byte format, int width, int height, int mipCount)
         {
             int bytesPerBlock = 16;
             int blockWidth = 4;
@@ -848,7 +849,7 @@ namespace LbpArchiveToolkit.Utils
                             rowOffset |= (y >> minLog) << (2 * minLog);
                         }
 
-                        int localDestOffset = (y * blocksX) * bytesPerBlock;
+                        int localDestOffset = destOffset + (y * blocksX) * bytesPerBlock;
                         ReadOnlySpan<byte> localSrcSpan = data;
                         Span<byte> localDestSpan = unswizzled;
 

@@ -14,8 +14,10 @@ namespace LbpArchiveToolkit.Configuration
 
     public static class JsonFileHelper
     {
-        private static string GetFullPath(string fileName) =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit", fileName);
+        internal static string? BaseFolderOverride { get; set; }
+
+        internal static string GetFullPath(string fileName) =>
+            Path.Combine(BaseFolderOverride ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit"), fileName);
 
         public static List<T> LoadList<T>(string fileName)
         {

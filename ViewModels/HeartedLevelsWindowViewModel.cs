@@ -22,13 +22,13 @@ namespace LbpArchiveToolkit.ViewModels
         public LevelItem? SelectedLevel
         {
             get;
-            set { if (SetProperty(ref field, value)) { UpdateSelectionDetails(); InvalidateCommands(); } }
+            set { if (SetProperty(ref field, value)) { _ = RunSafeAsync(UpdateSelectionDetailsAsync, "HeartedLevelsWindowViewModel.UpdateSelectionDetailsAsync"); InvalidateCommands(); } }
         }
 
         private void InvalidateCommands()
         {
-            (RemoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ExtractCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (RemoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ExtractCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         public string StatusText { get; set => SetProperty(ref field, value); } = "Ready.";
@@ -50,7 +50,7 @@ namespace LbpArchiveToolkit.ViewModels
             _viewService = viewService;
 
             RemoveCommand = new RelayCommand(ExecuteRemove, CanExecuteAction);
-            ExtractCommand = new RelayCommand(ExecuteExtract, CanExecuteAction);
+            ExtractCommand = new AsyncRelayCommand(ExecuteExtractAsync, CanExecuteAction, ex => _viewService.Alert($"Extraction failed:\n{ex.Message}", "Error"));
 
             LoadHeartedLevels();
         }
@@ -74,7 +74,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void UpdateSelectionDetails()
+        private async Task UpdateSelectionDetailsAsync()
         {
             if (_isCleanedUp) return;
             var selected = SelectedLevel;
@@ -141,7 +141,7 @@ namespace LbpArchiveToolkit.ViewModels
 
             IconStatusText = "Loading Icon...";
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, MainWindow.SharedHttpClient, _viewService, token);
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
 
             if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
@@ -186,7 +186,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteExtract(object? parameter)
+        private async Task ExecuteExtractAsync(object? parameter)
         {
             if (parameter is IList items && items.Count > 0)
             {

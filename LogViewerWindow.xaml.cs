@@ -6,12 +6,9 @@ namespace LbpArchiveToolkit
 {
     public partial class LogViewerWindow : Window
     {
-        public LogViewerWindow()
+        public LogViewerWindow(IViewService viewService)
         {
             InitializeComponent();
-            
-            // Acquire App IViewService to inject into the viewmodel
-            var viewService = (IViewService)Application.Current.MainWindow;
             DataContext = new LogViewerWindowViewModel(viewService);
 
             LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);

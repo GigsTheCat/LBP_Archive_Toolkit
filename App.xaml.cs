@@ -13,14 +13,42 @@ namespace LbpArchiveToolkit;
 public partial class App : Application
 {
     private static Mutex? _instanceMutex;
+    private static bool _ownsMutex;
+
+    internal static bool TryAcquireSingleInstanceMutex(string mutexName, out Mutex? mutex)
+    {
+        mutex = new Mutex(true, mutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            mutex.Dispose();
+            mutex = null;
+            return false;
+        }
+        return true;
+    }
+
+    internal static void ReleaseSingleInstanceMutex(ref Mutex? mutex, ref bool ownsMutex)
+    {
+        if (mutex != null)
+        {
+            if (ownsMutex)
+            {
+                try { mutex.ReleaseMutex(); }
+                catch (ApplicationException) { }
+                ownsMutex = false;
+            }
+            mutex.Dispose();
+            mutex = null;
+        }
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         const string mutexName = @"Global\LbpArchiveToolkit_SingleInstanceMutex";
-        
-        _instanceMutex = new Mutex(true, mutexName, out bool createdNew);
 
-        if (!createdNew)
+        _ownsMutex = TryAcquireSingleInstanceMutex(mutexName, out _instanceMutex);
+
+        if (!_ownsMutex)
         {
             MessageBox.Show("Another instance of LBP Archive Toolkit is already running.", "App Already Running", MessageBoxButton.OK, MessageBoxImage.Information);
             Current.Shutdown();
@@ -33,12 +61,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        if (_instanceMutex != null)
-        {
-            _instanceMutex.ReleaseMutex();
-            _instanceMutex.Dispose();
-        }
-        
+        ReleaseSingleInstanceMutex(ref _instanceMutex, ref _ownsMutex);
+
         base.OnExit(e);
     }
 

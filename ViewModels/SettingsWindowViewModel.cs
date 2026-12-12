@@ -35,7 +35,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public string BackupDirectory { get; set => SetProperty(ref field, value); } = "";
         public string LocalArchivePath { get; set => SetProperty(ref field, value); } = "";
-        public string DownloadServer { get; set => SetProperty(ref field, value); } = "bonsai";
+        public string DownloadServer { get; set => SetProperty(ref field, value); } = "zaprit";
         public string MaxParallelDownloads { get; set => SetProperty(ref field, value); } = "10";
 
         public ObservableCollection<KeyValuePair<string, string>> AvailableThemes { get; } = new();
@@ -84,7 +84,7 @@ namespace LbpArchiveToolkit.ViewModels
             BrowseLocalArchiveCommand = new RelayCommand(_ => ExecuteBrowseLocalArchive());
             ForgetLevelsCommand = new RelayCommand(_ => ExecuteForgetLevels());
             ResetDefaultsCommand = new RelayCommand(_ => ExecuteResetDefaults());
-            SaveCommand = new RelayCommand(_ => ExecuteSave());
+            SaveCommand = new AsyncRelayCommand(_ => ExecuteSaveAsync(), onError: ex => _viewService.Alert($"Failed to save settings:\n{ex.Message}", "Error"));
             CancelCommand = new RelayCommand(_ => ExecuteCancel());
 
             LoadConfigToUI();
@@ -224,7 +224,10 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                 }
             }
-            catch { /* Ignore access denied exceptions if running without admin privileges */ }
+            catch (Exception ex)
+            {
+                LogManager.Log("SettingsWindowViewModel.ExecuteDetectRpcs3.RunningProcess", ex);
+            }
 
             // 2. Fallback Strategy: Scan common installation drives/folders (OS Agnostic)
             var basePaths = new List<string>();
@@ -240,7 +243,10 @@ namespace LbpArchiveToolkit.ViewModels
                     basePaths.Add(Path.Combine(d.RootDirectory.FullName, "Program Files (x86)"));
                 }
             } 
-            catch { /* Unix systems may throw here depending on mount perms */ }
+            catch (Exception ex)
+            {
+                LogManager.Log("SettingsWindowViewModel.ExecuteDetectRpcs3.EnumerateDrives", ex);
+            }
 
             string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             basePaths.Add(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
@@ -271,7 +277,10 @@ namespace LbpArchiveToolkit.ViewModels
                         }
                     }
                 }
-                catch { /* Ignore access denied exceptions on root drives */ }
+                catch (Exception ex)
+                {
+                    LogManager.Log($"SettingsWindowViewModel.ExecuteDetectRpcs3.ScanPath ({basePath})", ex);
+                }
             }
 
             _viewService.Alert("Could not automatically find an RPCS3 installation. Please browse manually.", "Not Found");
@@ -296,7 +305,10 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogManager.Log($"SettingsWindowViewModel.TrySetRpcs3BackupDir ({rpcs3Dir})", ex);
+            }
             return false;
         }
 
@@ -324,7 +336,7 @@ namespace LbpArchiveToolkit.ViewModels
                 DatabasePath = "dry.db";
                 BackupDirectory = "backups";
                 LocalArchivePath = "";
-                DownloadServer = "bonsai";
+                DownloadServer = "zaprit";
                 MaxParallelDownloads = "10";
                 ForceLbp3Backups = false;
                 ForceLbp3Ps4Backups = false;
@@ -337,7 +349,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteSave()
+        private async Task ExecuteSaveAsync()
         {
             if (!int.TryParse(MaxParallelDownloads, out int threads) || threads < 1 || threads > 10)
             {

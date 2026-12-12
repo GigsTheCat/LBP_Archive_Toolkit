@@ -40,15 +40,15 @@ namespace LbpArchiveToolkit.ViewModels
         public BackupItemViewModel? SelectedBackup
         {
             get;
-            set { if (SetProperty(ref field, value)) { UpdateSelectionDetails(); InvalidateCommands(); } }
+            set { if (SetProperty(ref field, value)) { _ = RunSafeAsync(UpdateSelectionDetailsAsync, "BackupManagerWindowViewModel.UpdateSelectionDetailsAsync"); InvalidateCommands(); } }
         }
 
         public void InvalidateCommands()
         {
-            (ViewTexturesCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (EditCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (DeleteCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (MoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ViewTexturesCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (EditCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (DeleteCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (MoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         public string StatusText { get; set => SetProperty(ref field, value); } = "Ready.";
@@ -74,18 +74,18 @@ namespace LbpArchiveToolkit.ViewModels
             _backupDir = ConfigManager.BackupDirectory;
 
             ViewTexturesCommand = new RelayCommand(ExecuteViewTextures, CanExecuteEdit);
-            EditCommand = new RelayCommand(ExecuteEdit, CanExecuteEdit);
+            EditCommand = new AsyncRelayCommand(ExecuteEditAsync, CanExecuteEdit, ex => _viewService.Alert($"Failed to update backup:\n{ex.Message}", "Error"));
             DeleteCommand = new RelayCommand(ExecuteDelete, CanExecuteMultipleAction);
             MoveCommand = new RelayCommand(ExecuteMove, CanExecuteMultipleAction);
             ChangeDirCommand = new RelayCommand(ExecuteChangeDir);
 
-            LoadBackups();
+            _ = RunSafeAsync(LoadBackupsAsync, "BackupManagerWindowViewModel.LoadBackupsAsync", showErrorAlert: true);
         }
 
         private bool CanExecuteEdit(object? parameter) => !_isBusy && parameter is IList items && items.Count == 1;
         private bool CanExecuteMultipleAction(object? parameter) => !_isBusy && parameter is IList items && items.Count > 0;
 
-        private async void LoadBackups()
+        private async Task LoadBackupsAsync()
         {
             BackupList.Clear();
 
@@ -166,7 +166,7 @@ namespace LbpArchiveToolkit.ViewModels
             };
         }
 
-        private async void UpdateSelectionDetails()
+        private async Task UpdateSelectionDetailsAsync()
         {
             if (_isCleanedUp) return;
             var selected = SelectedBackup;
@@ -215,7 +215,11 @@ namespace LbpArchiveToolkit.ViewModels
                             OnPropertyChanged(nameof(SelectedBackup)); // Triggers multi-converter UI refresh
                         }
                     }
-                    catch { }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("BackupManagerWindowViewModel.UpdateSelectionDetailsAsync", ex);
+                    }
                 }
             }
             else
@@ -251,7 +255,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteEdit(object? parameter)
+        private async Task ExecuteEditAsync(object? parameter)
         {
             if (SelectedBackup != null && SelectedBackup.FullPath != null)
             {
@@ -320,7 +324,7 @@ namespace LbpArchiveToolkit.ViewModels
                         backupToUpdate.IsShareable = newShareable;
                         
                         // Force UI refresh
-                        UpdateSelectionDetails();
+                        _ = RunSafeAsync(UpdateSelectionDetailsAsync, "BackupManagerWindowViewModel.ExecuteEditAsync.Refresh");
                         if (newIcon != null) LoadIconPreview(backupToUpdate.IconPath);
 
                         StatusText = "Level info updated successfully!";
@@ -337,7 +341,8 @@ namespace LbpArchiveToolkit.ViewModels
 
                         if (!string.IsNullOrEmpty(newIcon) && newIcon.Contains(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase))
                         {
-                            try { File.Delete(newIcon); } catch { }
+                            try { File.Delete(newIcon); }
+                            catch (Exception ex) { LogManager.Log("BackupManagerWindowViewModel.CleanupTempIcon", ex); }
                         }
                     }
                 }
@@ -358,6 +363,7 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     int fallbackIndex = selectedItems.Select(item => BackupList.IndexOf(item)).DefaultIfEmpty(-1).Min();
                     int deletedCount = 0;
+                    var deletedFolderNames = new List<string>();
 
                     SelectedBackup = null;
 
@@ -379,6 +385,7 @@ namespace LbpArchiveToolkit.ViewModels
                             }
 
                             BackupList.Remove(item);
+                            if (!string.IsNullOrEmpty(item.FolderName)) deletedFolderNames.Add(item.FolderName);
                             deletedCount++;
                         }
                         catch (Exception ex)
@@ -386,6 +393,8 @@ namespace LbpArchiveToolkit.ViewModels
                             _viewService.Alert($"Failed to delete {item.FolderName}.\nError: {ex.Message}", "Error");
                         }
                     }
+
+                    RemoveOrphanedSavedLevels(deletedFolderNames);
 
                     StatusText = $"Deleted {deletedCount} backup(s).";
 
@@ -409,6 +418,7 @@ namespace LbpArchiveToolkit.ViewModels
                 if (destDir != null)
                 {
                     int movedCount = 0;
+                    var movedFolderNames = new List<string>();
                     
                     SelectedBackup = null;
 
@@ -429,6 +439,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                                 MoveDirectoryRobust(sourcePath, destPath);
                                 BackupList.Remove(item);
+                                if (!string.IsNullOrEmpty(item.FolderName)) movedFolderNames.Add(item.FolderName);
                                 movedCount++;
                             }
                         }
@@ -437,6 +448,8 @@ namespace LbpArchiveToolkit.ViewModels
                             _viewService.Alert($"Failed to move {item.FolderName}.\nError: {ex.Message}", "Error");
                         }
                     }
+
+                    RemoveOrphanedSavedLevels(movedFolderNames);
 
                     StatusText = $"Moved {movedCount} backup(s).";
                     if (movedCount > 0) _viewService.Alert($"Successfully moved {movedCount} backup(s) to the new location.", "Move Successful");
@@ -462,7 +475,7 @@ namespace LbpArchiveToolkit.ViewModels
                 _backupDir = folder;
                 ConfigManager.BackupDirectory = _backupDir;
                 _ = ConfigManager.SaveConfigAsync();
-                LoadBackups();
+                _ = RunSafeAsync(LoadBackupsAsync, "BackupManagerWindowViewModel.ExecuteChangeDir", showErrorAlert: true);
             }
         }
 
@@ -487,6 +500,37 @@ namespace LbpArchiveToolkit.ViewModels
             Directory.CreateDirectory(destDir);
             foreach (string file in Directory.GetFiles(sourceDir)) File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)));
             foreach (string dir in Directory.GetDirectories(sourceDir)) CopyDirectoryRecursively(dir, Path.Combine(destDir, Path.GetFileName(dir)));
+        }
+
+        private void RemoveOrphanedSavedLevels(List<string> removedFolderNames)
+        {
+            if (removedFolderNames.Count == 0) return;
+
+            var candidateIds = new List<string>();
+            foreach (string folderName in removedFolderNames)
+            {
+                if (TryExtractLevelId(folderName, out long id))
+                {
+                    string idStr = id.ToString();
+                    bool stillPresent = BackupList.Any(b => TryExtractLevelId(b.FolderName, out long otherId) && otherId == id);
+                    if (!stillPresent)
+                    {
+                        candidateIds.Add(idStr);
+                    }
+                }
+            }
+
+            if (candidateIds.Count > 0)
+            {
+                SavedLevelsManager.RemoveIds(candidateIds);
+            }
+        }
+
+        private static bool TryExtractLevelId(string? folderName, out long levelId)
+        {
+            levelId = 0;
+            if (string.IsNullOrEmpty(folderName) || folderName.Length < 8) return false;
+            return long.TryParse(folderName.AsSpan(folderName.Length - 8), System.Globalization.NumberStyles.HexNumber, null, out levelId);
         }
 
         public void Cleanup()

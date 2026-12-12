@@ -7,10 +7,9 @@ namespace LbpArchiveToolkit
 {
     public partial class AddToPlaylistDialog : Window
     {
-        public AddToPlaylistDialog(LevelItem level)
+        public AddToPlaylistDialog(LevelItem level, ViewModels.IViewService viewService)
         {
             InitializeComponent();
-            var viewService = (ViewModels.IViewService)Application.Current.MainWindow;
             var vm = new AddToPlaylistDialogViewModel(level, viewService);
             vm.RequestClose += (result) => { DialogResult = result; Close(); };
             DataContext = vm;

@@ -67,11 +67,16 @@ jobs:
         Add-Content -Path $env:GITHUB_ENV -Value $formatted
         Add-Content -Path $env:GITHUB_ENV -Value $eof
 
+    - name: Run Tests
+      shell: pwsh
+      run: |
+        dotnet test LbpArchiveToolkit.Tests/LbpArchiveToolkit.Tests.csproj -c Release
+
     - name: Build and Publish the App
       shell: pwsh
       run: |
         # Use the extracted version for the publish command
-        dotnet publish -c Release -r win-x64 -o ./AppOutput /p:Version=${{ env.APP_VERSION }}
+        dotnet publish ./LbpArchiveToolkit.csproj -c Release -r win-x64 -o ./AppOutput /p:Version=${{ env.APP_VERSION }}
 
     - name: Zip the Output
       shell: pwsh

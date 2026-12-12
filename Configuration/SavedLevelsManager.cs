@@ -10,7 +10,7 @@ namespace LbpArchiveToolkit.Configuration
 
         public static void Load(List<string> legacyLevels)
         {
-            string path = Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit", FileName);
+            string path = JsonFileHelper.GetFullPath(FileName);
 
             if (File.Exists(path))
             {
@@ -36,6 +36,17 @@ namespace LbpArchiveToolkit.Configuration
             if (!Contains(id))
             {
                 SavedLevels.Add(id);
+                Save();
+            }
+        }
+
+        public static void RemoveIds(IEnumerable<string> ids)
+        {
+            var toRemove = ids.ToHashSet(StringComparer.Ordinal);
+            if (toRemove.Count == 0) return;
+
+            if (SavedLevels.RemoveAll(id => toRemove.Contains(id)) > 0)
+            {
                 Save();
             }
         }

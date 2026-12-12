@@ -12,7 +12,10 @@ namespace LbpArchiveToolkit.Services
 {
     public abstract record ExtractionResult
     {
-        public sealed record Success : ExtractionResult;
+        public sealed record Success(IReadOnlyList<string>? MissingAssetHashes = null) : ExtractionResult
+        {
+            public int MissingAssetCount => MissingAssetHashes?.Count ?? 0;
+        }
         public sealed record Error(string Message) : ExtractionResult;
     }
 
@@ -30,6 +33,7 @@ namespace LbpArchiveToolkit.Services
     public static class AssetDownloader
     {
         private static volatile Task _globalRateLimitTask = Task.CompletedTask;
+        private static CancellationTokenSource? _globalRateLimitCts;
         private static readonly System.Threading.Lock _rateLimitLock = new();
 
         private static TokenBucketRateLimiter? _rateLimiter;
@@ -42,7 +46,14 @@ namespace LbpArchiveToolkit.Services
         public static void CleanupLocalArchives()
         {
             _layoutCache.Clear();
-            _globalRateLimitTask = Task.CompletedTask;
+
+            lock (_rateLimitLock)
+            {
+                _globalRateLimitCts?.Cancel();
+                _globalRateLimitCts?.Dispose();
+                _globalRateLimitCts = null;
+                _globalRateLimitTask = Task.CompletedTask;
+            }
 
             lock (_limiterLock)
             {
@@ -214,7 +225,8 @@ namespace LbpArchiveToolkit.Services
                 await SaveDataBuilder.BuildAndWriteSaveDataAsync(lvl, slotInfo, sortedResources, backupDir, client, token).ConfigureAwait(false);
 
                 ctx.ReportProgress("Finished successfully!");
-                return new ExtractionResult.Success();
+                var missingHashes = ctx.GetMissingAssetHashes();
+                return new ExtractionResult.Success(missingHashes.Count > 0 ? missingHashes : null);
             }
             catch (OperationCanceledException) { return new ExtractionResult.Error("Extraction was cancelled."); }
             catch (Exception ex)
@@ -238,6 +250,7 @@ namespace LbpArchiveToolkit.Services
                         bool isLocal = ctx.Config.DownloadServer.ToLowerInvariant() == "local";
                         bool success = false;
                         byte[]? fileData = null;
+                        string? failReason = null;
 
                         if (isLocal)
                         {
@@ -245,12 +258,13 @@ namespace LbpArchiveToolkit.Services
                             {
                                 fileData = await ExtractLocalArchiveToMemoryAsync(currentHash, ctx.Config.LocalArchivePath, ctx.Token).ConfigureAwait(false);
                                 success = fileData != null;
+                                if (!success) failReason = "Missing from local archive";
                             }
                             catch (OperationCanceledException) { break; }
                         }
                         else
                         {
-                            (success, fileData) = await FetchFileWithRetriesAsync(currentHash, ctx).ConfigureAwait(false);
+                            (success, fileData, failReason) = await FetchFileWithRetriesAsync(currentHash, ctx).ConfigureAwait(false);
                         }
 
                         if (ctx.Token.IsCancellationRequested) break;
@@ -268,6 +282,10 @@ namespace LbpArchiveToolkit.Services
                                     ctx.QueueWriter.TryWrite(dep);
                                 }
                             }
+                        }
+                        else
+                        {
+                            ctx.AddMissingAsset(currentHash, failReason ?? "Unavailable");
                         }
                     }
                     catch (OperationCanceledException) { break; }
@@ -297,11 +315,42 @@ namespace LbpArchiveToolkit.Services
                 var connStringBuilder = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false };
                 using var conn = new SqliteConnection(connStringBuilder.ConnectionString);
                 conn.Open();
-                string q = "SELECT minPlayers, maxPlayers, levelType, shareable, initiallyLocked, background, isSubLevel, isAdventurePlanet, authorLabels, description, rootLevel, icon FROM slot WHERE id = @id";
+
+                // Older/alternate dry.db schemas may lack some of these columns, so resolve
+                // the actual schema and only select the columns that exist (missing ones
+                // become NULL literals, which the read guards below skip).
+                var schema = new DatabaseSchemaInfo();
+                schema.Resolve(conn);
+
+                string SafeCol(string col) => col == "NULL" ? "NULL" : col;
+                string q = "SELECT "
+                    + SafeCol(schema.ColMinPlayers) + ", "
+                    + SafeCol(schema.ColMaxPlayers) + ", "
+                    + SafeCol(schema.ColLevelType) + ", "
+                    + SafeCol(schema.ColShareable) + ", "
+                    + SafeCol(schema.ColInitiallyLocked) + ", "
+                    + SafeCol(schema.ColBackground) + ", "
+                    + SafeCol(schema.ColIsSubLevel) + ", "
+                    + SafeCol(schema.ColIsAdventurePlanet) + ", "
+                    + SafeCol(schema.ColLabels) + ", "
+                    + SafeCol(schema.ColDesc) + ", "
+                    + SafeCol(schema.ColHash) + ", "
+                    + SafeCol(schema.ColIcon)
+                    + " FROM slot WHERE id = @id";
                 using var cmd = new SqliteCommand(q, conn);
                 cmd.Parameters.AddWithValue("@id", levelId);
 
                 using var r = cmd.ExecuteReader();
+                string? ReadHashValue(int i)
+                {
+                    try
+                    {
+                        if (r.IsDBNull(i)) return null;
+                        return r.GetFieldType(i) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(i)) : r.GetString(i);
+                    }
+                    catch { return null; }
+                }
+
                 if (r.Read())
                 {
                     try { if (!r.IsDBNull(0)) slotInfo.MinPlayers = Convert.ToInt32(r.GetValue(0)); } catch { }
@@ -331,26 +380,20 @@ namespace LbpArchiveToolkit.Services
                             if (lvl != null && string.IsNullOrEmpty(lvl.Description)) lvl.Description = slotInfo.Description;
                         } 
                     } catch { }
-                    try
+
+                    string? rootHash = ReadHashValue(10);
+                    if (rootHash != null)
                     {
-                        if (!r.IsDBNull(10))
-                        {
-                            string rootHash = r.GetFieldType(10) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(10)) : r.GetString(10);
-                            slotInfo.RootLevelHash = rootHash;
-                            if (lvl != null) lvl.Hash = rootHash;
-                        }
+                        slotInfo.RootLevelHash = rootHash;
+                        if (lvl != null) lvl.Hash = rootHash;
                     }
-                    catch { }
-                    try
+
+                    string? iconHash = ReadHashValue(11);
+                    if (iconHash != null)
                     {
-                        if (!r.IsDBNull(11))
-                        {
-                            string iconHash = r.GetFieldType(11) == typeof(byte[]) ? Convert.ToHexStringLower(r.GetFieldValue<byte[]>(11)) : r.GetString(11);
-                            slotInfo.IconHash = iconHash;
-                            if (lvl != null) lvl.IconHash = iconHash;
-                        }
+                        slotInfo.IconHash = iconHash;
+                        if (lvl != null) lvl.IconHash = iconHash;
                     }
-                    catch { }
                 }
             }
             catch (Exception ex)
@@ -372,14 +415,15 @@ namespace LbpArchiveToolkit.Services
             };
         }
 
-        private static async ValueTask<(bool success, byte[]? data)> FetchFileWithRetriesAsync(string currentHash, DownloadContext ctx)
+        private static async ValueTask<(bool success, byte[]? data, string? failReason)> FetchFileWithRetriesAsync(string currentHash, DownloadContext ctx)
         {
             int maxRetries = 5;
             int currentTry = 0;
             bool success = false;
             byte[]? fileData = null;
+            string? terminalReason = null;
             string url = GetDownloadUrl(currentHash, ctx.Config.DownloadServer);
-            if (string.IsNullOrEmpty(url)) return (false, null);
+            if (string.IsNullOrEmpty(url)) return (false, null, "Invalid URL");
 
             while (!success && currentTry < maxRetries)
             {
@@ -389,18 +433,22 @@ namespace LbpArchiveToolkit.Services
                 if (!activeDelayTask.IsCompleted)
                 {
                     ctx.IncrementRetryingThreads();
-                    ctx.ReportProgress("Server Paused: Global rate limit active...");
-
                     try
                     {
-                        await activeDelayTask.ConfigureAwait(false);
+                        ctx.ReportProgress("Server Paused: Global rate limit active...");
+
+                        // Wait for the shared pause or this context's cancellation, whichever
+                        // comes first: the pause CTS has its own lifetime, so a cancelled thread
+                        // must not be left hanging until the pause window expires. WaitAsync
+                        // throws when ctx.Token fires, so no infinite delay task is left
+                        // registered on the context's CTS.
+                        await activeDelayTask.WaitAsync(ctx.Token).ConfigureAwait(false);
+                        if (ctx.Token.IsCancellationRequested) break;
+
+                        // Short stagger so released threads don't all hit the server at once.
                         await Task.Delay(Random.Shared.Next(50, 250), ctx.Token).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException)
-                    {
-                        // Only cancel this thread's operation if this context itself was explicitly cancelled
-                        if (ctx.Token.IsCancellationRequested) break;
-                    }
+                    catch (OperationCanceledException) { }
                     finally { ctx.DecrementRetryingThreads(); }
 
                     if (ctx.Token.IsCancellationRequested) break;
@@ -496,17 +544,38 @@ namespace LbpArchiveToolkit.Services
 
                         hitRateLimit = true;
 
+                        Task pauseTask;
                         lock (_rateLimitLock)
                         {
                             if (_globalRateLimitTask.IsCompleted)
                             {
-                                _globalRateLimitTask = Task.Delay(delayMs, ctx.Token);
+                                // The pause is global state shared across all concurrent extractions,
+                                // so it owns its own CTS; binding it to one run's token would let that
+                                // run's cancellation abort the pause for everyone else. It stays alive
+                                // until cleanup, so it is never disposed while others await it.
+                                _globalRateLimitCts?.Cancel();
+                                _globalRateLimitCts?.Dispose();
+                                _globalRateLimitCts = new CancellationTokenSource();
+                                _globalRateLimitTask = Task.Delay(delayMs, _globalRateLimitCts.Token);
                             }
+                            pauseTask = _globalRateLimitTask;
+                        }
+
+                        // We just armed the pause, or another request re-armed it while this
+                        // thread was waiting/downloading; either way, wait out the new window
+                        // so the pause is honored (the generic per-request retry delay below is
+                        // skipped for rate-limit hits). Cleanup cancels a pending pause under
+                        // this lock.
+                        if (pauseTask != activeDelayTask && !pauseTask.IsCompleted && !ctx.Token.IsCancellationRequested)
+                        {
+                            try { await pauseTask.WaitAsync(ctx.Token).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { }
                         }
                     }
                     else if (response.StatusCode == System.Net.HttpStatusCode.NotFound || response.StatusCode == System.Net.HttpStatusCode.Forbidden)
                     {
                         success = true;
+                        terminalReason = $"HTTP {(int)response.StatusCode}";
                     }
                     else
                     {
@@ -515,6 +584,11 @@ namespace LbpArchiveToolkit.Services
                 }
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex) { failReason = ex.InnerException?.Message ?? ex.Message; }
+
+                if (!success)
+                {
+                    terminalReason = failReason;
+                }
 
                 if (!success && currentTry < maxRetries && !ctx.Token.IsCancellationRequested && !hitRateLimit)
                 {
@@ -527,7 +601,7 @@ namespace LbpArchiveToolkit.Services
                 }
             }
 
-            return (success, fileData);
+            return (success, fileData, terminalReason);
         }
 
         private static int GetServerPacingDelay(string server)
@@ -559,6 +633,7 @@ namespace LbpArchiveToolkit.Services
 
             private readonly IProgress<(int processed, int total, string message)>? _progress;
             private readonly ConcurrentDictionary<string, byte> _downloadedHashes = new(StringComparer.Ordinal);
+            private readonly ConcurrentDictionary<string, string> _missingAssets = new(StringComparer.Ordinal);
 
             private int _totalDiscovered;
             private int _totalProcessed;
@@ -592,6 +667,19 @@ namespace LbpArchiveToolkit.Services
             public void AddResource(string hashStr, byte[] data)
             {
                 Resources[hashStr] = data;
+            }
+
+            public void AddMissingAsset(string hashStr, string reason)
+            {
+                _missingAssets.TryAdd(hashStr, reason);
+            }
+
+            public IReadOnlyList<string> GetMissingAssetHashes()
+            {
+                if (_missingAssets.IsEmpty) return Array.Empty<string>();
+                var list = new List<string>(_missingAssets.Keys);
+                list.Sort(StringComparer.Ordinal);
+                return list;
             }
 
             public void IncrementPending()

@@ -27,15 +27,37 @@ namespace LbpArchiveToolkit.Utils
             try
             {
                 byte[] fileBytes = File.ReadAllBytes(filePath);
-                var bmp = CenterWpfImageToBitmap(fileBytes, fileBytes.Length);
-                if (bmp == null) return Array.Empty<byte>();
+                return CreateIconFromBytes(fileBytes);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("WpfImageHelper.CreateIconFromImage", ex);
+                return Array.Empty<byte>();
+            }
+        }
+
+        public static byte[] CreateIconFromBytes(byte[] imageBytes)
+        {
+            if (imageBytes == null || imageBytes.Length == 0) return Array.Empty<byte>();
+
+            try
+            {
+                // Fast path for native LBP textures (GTF, DDS, TEX+DDS)
+                byte[] directPng = TextureDecoder.DecodeToPngCentered(imageBytes);
+                if (directPng.Length > 0) return directPng;
+
+                // Fallback for PNG/JPG and TEX-wrapped PNG/JPG via WIC/WPF
+                var (bmp, _, _) = DecodeToBitmapSourceCentered(imageBytes, imageBytes.Length, scaleAndCenter: true);
+                if (bmp == null || bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0) return Array.Empty<byte>();
 
                 int stride = bmp.PixelWidth * 4;
                 byte[] bgra = ArrayPool<byte>.Shared.Rent(bmp.PixelHeight * stride);
                 try
                 {
-                    var converted = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
-                    converted.CopyPixels(bgra, stride, 0);
+                    BitmapSource source = bmp.Format == PixelFormats.Bgra32
+                        ? bmp
+                        : new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+                    source.CopyPixels(bgra, stride, 0);
                     return TextureDecoder.EncodeBgraToPng(bgra, bmp.PixelWidth, bmp.PixelHeight);
                 }
                 finally
@@ -45,7 +67,7 @@ namespace LbpArchiveToolkit.Utils
             }
             catch (Exception ex)
             {
-                LogManager.Log("WpfImageHelper.CreateIconFromImage", ex);
+                LogManager.Log("WpfImageHelper.CreateIconFromBytes", ex);
                 return Array.Empty<byte>();
             }
         }

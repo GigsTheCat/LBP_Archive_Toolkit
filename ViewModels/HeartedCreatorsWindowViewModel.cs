@@ -23,16 +23,16 @@ namespace LbpArchiveToolkit.ViewModels
         public UserItem? SelectedUser
         {
             get;
-            set { if (SetProperty(ref field, value)) { UpdateSelectionDetails(); InvalidateCommands(); } }
+            set { if (SetProperty(ref field, value)) { _ = RunSafeAsync(UpdateSelectionDetailsAsync, "HeartedCreatorsWindowViewModel.UpdateSelectionDetailsAsync"); InvalidateCommands(); } }
         }
 
         private void InvalidateCommands()
         {
-            (RemoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserLevelsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserContributionsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (ViewUserObjectsCommand as RelayCommand)?.RaiseCanExecuteChanged();
-            (DownloadAllLevelsCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (RemoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserObjectsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (DownloadAllLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         public string StatusText { get; set => SetProperty(ref field, value); } = "Ready.";
@@ -61,7 +61,7 @@ namespace LbpArchiveToolkit.ViewModels
             ViewUserLevelsCommand = new RelayCommand(ExecuteViewUserLevels, CanExecuteAction);
             ViewUserContributionsCommand = new RelayCommand(ExecuteViewUserContributions, CanExecuteAction);
             ViewUserObjectsCommand = new RelayCommand(ExecuteViewUserObjects, CanExecuteAction);
-            DownloadAllLevelsCommand = new RelayCommand(ExecuteDownloadAllLevels, CanExecuteAction);
+            DownloadAllLevelsCommand = new AsyncRelayCommand(ExecuteDownloadAllLevelsAsync, CanExecuteAction, ex => _viewService.Alert($"Batch download failed:\n{ex.Message}", "Error"));
 
             IsViewContributionsVisible = _viewService.HasContributorsTable;
             IsViewObjectsVisible = _viewService.HasObjectContributorsTable;
@@ -88,7 +88,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void UpdateSelectionDetails()
+        private async Task UpdateSelectionDetailsAsync()
         {
             if (_isCleanedUp) return;
             var selected = SelectedUser;
@@ -135,7 +135,7 @@ namespace LbpArchiveToolkit.ViewModels
 
             IconStatusText = "Loading Icon...";
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, MainWindow.SharedHttpClient, _viewService, token);
+            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
 
             if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
 
@@ -207,7 +207,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteDownloadAllLevels(object? parameter)
+        private async Task ExecuteDownloadAllLevelsAsync(object? parameter)
         {
             if (SelectedUser != null)
             {

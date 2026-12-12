@@ -16,7 +16,9 @@ namespace LbpArchiveToolkit.Utils
             using var w = new BinaryWriter(ms);
 
             string mainTitle = "LittleBigPlanet\u21223 Level Backup";
-            string subTitle = displayName;
+            // Mirror PS3's format so Tooltips/Backup Manager can split the creator back out
+            // of the subtitle via the " by " separator.
+            string subTitle = $"{displayName} by {npHandle}";
 
             byte[] savedataBlocks = new byte[8];
             BitConverter.GetBytes((uint)saveDataBlocks).CopyTo(savedataBlocks, 0);

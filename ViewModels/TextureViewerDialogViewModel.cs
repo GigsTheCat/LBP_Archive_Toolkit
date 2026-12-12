@@ -38,13 +38,13 @@ namespace LbpArchiveToolkit.ViewModels
             Title = $"TEXTURES: {levelName.ToUpper()}";
 
             ExportCommand = new RelayCommand(ExecuteExport);
-            ExportAllCommand = new RelayCommand(ExecuteExportAll);
+            ExportAllCommand = new AsyncRelayCommand(ExecuteExportAllAsync, onError: ex => _viewService.Alert($"Export failed:\n{ex.Message}", "Error"));
             CloseCommand = new RelayCommand(_ => RequestClose?.Invoke());
 
-            LoadTexturesAsync();
+            _ = RunSafeAsync(LoadTexturesAsync, "TextureViewerDialogViewModel.LoadTexturesAsync", showErrorAlert: true);
         }
 
-        private async void LoadTexturesAsync()
+        private async Task LoadTexturesAsync()
         {
             try
             {
@@ -117,7 +117,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async void ExecuteExportAll(object? parameter)
+        private async Task ExecuteExportAllAsync(object? parameter)
         {
             if (Textures.Count == 0)
             {
@@ -147,8 +147,9 @@ namespace LbpArchiveToolkit.ViewModels
                                 exportedCount++;
                             }
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            LogManager.Log($"TextureViewerDialogViewModel.ExecuteExportAllAsync ({item.Hash})", ex);
                             failedCount++;
                         }
                     }
