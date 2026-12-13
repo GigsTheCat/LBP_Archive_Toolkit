@@ -123,6 +123,22 @@ public class SaveFormatterAndTextureTests : IDisposable
     }
 
     [Fact]
+    public void DecodeToBitmapSourceCentered_RawPng_NoScale_PreservesOriginalResolution()
+    {
+        // Regression test: PNG/JPG bytes decoded without scaling must keep their
+        // full resolution instead of being forced down to a 320px preview width.
+        const int w = 640;
+        const int h = 360;
+        byte[] bgra = new byte[w * h * 4];
+        byte[] png = TextureDecoder.EncodeBgraToPng(bgra, w, h);
+
+        var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(png, png.Length, scaleAndCenter: false);
+        Assert.NotNull(decoded);
+        Assert.Equal(w, outW);
+        Assert.Equal(h, outH);
+    }
+
+    [Fact]
     public void UpdateLevelInfo_UpdatesBackupAtomicallyAndPreservesContent()
     {
         string bkpDir = Path.Combine(_tempDir, "BCES01663LEVEL00000042");

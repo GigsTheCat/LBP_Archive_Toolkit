@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Security.Cryptography;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Utils;
@@ -129,5 +131,123 @@ public class SltbProcessorTests
 
         byte[] unchanged = SltbProcessor.ReplaceHash(source, unrelatedHash, newHash);
         Assert.Same(source, unchanged);
+    }
+
+    private static byte[] BuildBinaryResource(string magic3, uint head, ushort branchId, ushort branchRev, bool encrypt, int payloadSize = 24)
+    {
+        byte[] payload = new byte[Math.Max(12, payloadSize)];
+        BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(0, 4), head);
+        if (head >= LbpConstants.REV_DEPENDENCIES)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4, 4), (uint)payload.Length);
+            if (magic3 != "SMH" && head >= LbpConstants.REV_BRANCHES)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(8, 2), branchId);
+                BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(10, 2), branchRev);
+            }
+        }
+
+        if (!encrypt)
+        {
+            byte[] unencrypted = new byte[4 + payload.Length];
+            System.Text.Encoding.ASCII.GetBytes(magic3).CopyTo(unencrypted, 0);
+            unencrypted[3] = (byte)'b';
+            payload.CopyTo(unencrypted, 4);
+            return unencrypted;
+        }
+
+        byte[] encryptedPayload = (byte[])payload.Clone();
+        Far4Crypto.XxteaEncrypt(encryptedPayload, encryptedPayload.Length);
+
+        byte[] encrypted = new byte[8 + encryptedPayload.Length];
+        System.Text.Encoding.ASCII.GetBytes(magic3).CopyTo(encrypted, 0);
+        encrypted[3] = (byte)'e';
+        BinaryPrimitives.WriteUInt32BigEndian(encrypted.AsSpan(4, 4), (uint)encryptedPayload.Length);
+        encryptedPayload.CopyTo(encrypted, 8);
+        return encrypted;
+    }
+
+    [Theory]
+    [InlineData("LVL", false, LbpConstants.REV_LBP1_MAX, 0, 0, 24)]
+    [InlineData("LVL", false, LbpConstants.REV_LBP1_MAX, LbpConstants.BRANCH_LD_ID, LbpConstants.REV_LD_RESOURCES, 24)]
+    [InlineData("LVL", false, LbpConstants.HEAD_LBP3_BASE, 0x1234, 0x0056, 24)]
+    [InlineData("LVL", true, LbpConstants.REV_LBP1_MAX, 0, 0, 24)]
+    [InlineData("LVL", true, LbpConstants.REV_LBP1_MAX, LbpConstants.BRANCH_LD_ID, LbpConstants.REV_LD_RESOURCES, 64)]
+    [InlineData("LVL", true, LbpConstants.HEAD_LBP2_BETA_FALLBACK, 0x0001, 0x0002, 0x10004)]
+    [InlineData("ADC", true, LbpConstants.HEAD_LBP3_BASE, 0x4c44, 0x0009, 256)]
+    public void ParseResrcRevision_ParsesUnencryptedAndEncryptedHeaders(
+        string magic3, bool encrypt, uint expectedHead, ushort expectedBranchId, ushort expectedBranchRev, int payloadSize)
+    {
+        byte[] res = BuildBinaryResource(magic3, expectedHead, expectedBranchId, expectedBranchRev, encrypt, payloadSize);
+        byte[] snapshot = (byte[])res.Clone();
+
+        SltbProcessor.ParseResrcRevision(res, out uint head, out ushort branchId, out ushort branchRev);
+
+        Assert.Equal(expectedHead, head);
+        Assert.Equal(expectedBranchId, branchId);
+        Assert.Equal(expectedBranchRev, branchRev);
+        Assert.Equal(snapshot, res);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ParseResrcRevision_SkipsBranchForSmhResources(bool encrypt)
+    {
+        byte[] payload = new byte[24];
+        BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(0, 4), LbpConstants.HEAD_LBP3_BASE);
+        BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4, 4), 24);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(8, 2), 0x9999);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(10, 2), 0x8888);
+
+        byte[] res;
+        if (!encrypt)
+        {
+            res = new byte[4 + payload.Length];
+            "SMHb"u8.CopyTo(res);
+            payload.CopyTo(res, 4);
+        }
+        else
+        {
+            Far4Crypto.XxteaEncrypt(payload, payload.Length);
+            res = new byte[8 + payload.Length];
+            "SMHe"u8.CopyTo(res);
+            BinaryPrimitives.WriteUInt32BigEndian(res.AsSpan(4, 4), (uint)payload.Length);
+            payload.CopyTo(res, 8);
+        }
+
+        SltbProcessor.ParseResrcRevision(res, out uint head, out ushort branchId, out ushort branchRev);
+
+        Assert.Equal(LbpConstants.HEAD_LBP3_BASE, head);
+        Assert.Equal((ushort)0, branchId);
+        Assert.Equal((ushort)0, branchRev);
+    }
+
+    [Fact]
+    public void ParseResrcRevision_HandlesMalformedEncryptedDataSafely()
+    {
+        // Truncated header
+        SltbProcessor.ParseResrcRevision("LVLe\x00\x00"u8.ToArray(), out uint head, out ushort branchId, out ushort branchRev);
+        Assert.Equal(0u, head);
+        Assert.Equal((ushort)0, branchId);
+        Assert.Equal((ushort)0, branchRev);
+
+        // Declared encrypted size exceeds buffer length
+        byte[] truncatedPayload = new byte[16];
+        "LVLe"u8.CopyTo(truncatedPayload);
+        BinaryPrimitives.WriteUInt32BigEndian(truncatedPayload.AsSpan(4, 4), 1024);
+        SltbProcessor.ParseResrcRevision(truncatedPayload, out head, out branchId, out branchRev);
+        Assert.Equal(0u, head);
+        Assert.Equal((ushort)0, branchId);
+        Assert.Equal((ushort)0, branchRev);
+
+        // Declared encrypted size smaller than 4 bytes
+        byte[] tinyPayload = new byte[16];
+        "LVLe"u8.CopyTo(tinyPayload);
+        BinaryPrimitives.WriteUInt32BigEndian(tinyPayload.AsSpan(4, 4), 2);
+        SltbProcessor.ParseResrcRevision(tinyPayload, out head, out branchId, out branchRev);
+        Assert.Equal(0u, head);
+        Assert.Equal((ushort)0, branchId);
+        Assert.Equal((ushort)0, branchRev);
     }
 }

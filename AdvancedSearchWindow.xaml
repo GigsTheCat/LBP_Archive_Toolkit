@@ -517,13 +517,13 @@
                     <Border Grid.Row="2" Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" CornerRadius="0,0,15,15" Padding="20,15">
                         <Grid>
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
-                                <Button Content="SAVE PRESET" Command="{Binding SavePresetCommand}" Style="{StaticResource BtnSecondary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
-                                <Button Content="LOAD PRESET" Command="{Binding LoadPresetCommand}" Style="{StaticResource BtnSecondary}" Padding="10,6" FontSize="11"/>
+                                <Button Content="SAVE PRESET" Command="{Binding SavePresetCommand}" Style="{DynamicResource BtnSecondary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
+                                <Button Content="LOAD PRESET" Command="{Binding LoadPresetCommand}" Style="{DynamicResource BtnSecondary}" Padding="10,6" FontSize="11"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                <Button Content="CLEAR ALL" Command="{Binding ClearCommand}" Style="{StaticResource BtnSecondary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
-                                <Button Content="APPLY FILTERS" Command="{Binding ApplyCommand}" Style="{StaticResource BtnPrimary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
-                                <Button Content="APPLY &amp; SEARCH" Command="{Binding ApplyAndSearchCommand}" Style="{StaticResource BtnPrimary}" Padding="10,6" FontSize="11"/>
+                                <Button Content="CLEAR ALL" Command="{Binding ClearCommand}" Style="{DynamicResource BtnSecondary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
+                                <Button Content="APPLY FILTERS" Command="{Binding ApplyCommand}" Style="{DynamicResource BtnPrimary}" Padding="10,6" FontSize="11" Margin="0,0,8,0"/>
+                                <Button Content="APPLY &amp; SEARCH" Command="{Binding ApplyAndSearchCommand}" Style="{DynamicResource BtnPrimary}" Padding="10,6" FontSize="11"/>
                             </StackPanel>
                         </Grid>
                     </Border>

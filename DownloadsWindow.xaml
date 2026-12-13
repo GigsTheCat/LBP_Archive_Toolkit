@@ -49,7 +49,7 @@
                                 <TextBlock Text="Basic Database (2.5 GB)" Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="16"/>
                                 <TextBlock Text="Standard level data. No advanced search indices." Foreground="{DynamicResource FgPrimary}" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{StaticResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadBasicDbCommand}"/>
+                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{DynamicResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadBasicDbCommand}"/>
                         </Grid>
                     </Border>
 
@@ -64,7 +64,7 @@
                                 <TextBlock Text="Fast Database (5.5 GB)" Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="16"/>
                                 <TextBlock Text="Includes FTS5 (faster searching) + Level Contributors." Foreground="{DynamicResource FgPrimary}" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{StaticResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadFastDbCommand}"/>
+                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{DynamicResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadFastDbCommand}"/>
                         </Grid>
                     </Border>
 
@@ -79,7 +79,7 @@
                                 <TextBlock Text="Full Fast Database (15 GB)" Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="16"/>
                                 <TextBlock Text="Includes FTS5 + Level &amp; Object Contributors." Foreground="{DynamicResource FgPrimary}" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{StaticResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadFullFastDbCommand}"/>
+                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{DynamicResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadFullFastDbCommand}"/>
                         </Grid>
                     </Border>
 
@@ -94,7 +94,7 @@
                                 <TextBlock Text="Ultimate Database (20 GB)" Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="16"/>
                                 <TextBlock Text="Includes FTS5 + Level &amp; Object Contributors + Object Origins. All features available." Foreground="{DynamicResource FgPrimary}" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{StaticResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadUltimateDbCommand}"/>
+                            <Button Grid.Column="1" Content="DOWNLOAD" Style="{DynamicResource BtnExtract}" VerticalAlignment="Center" Command="{Binding DownloadUltimateDbCommand}"/>
                         </Grid>
                     </Border>
 

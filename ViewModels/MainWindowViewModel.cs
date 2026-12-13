@@ -71,6 +71,19 @@ namespace LbpArchiveToolkit.ViewModels
         private CancellationTokenSource? _iconCts;
         private CancellationTokenSource? _detailsCts;
         private long _currentIconRequestId = -1;
+        private bool _isExtracting;
+
+        public bool IsExtracting
+        {
+            get => _isExtracting;
+            private set
+            {
+                if (SetProperty(ref _isExtracting, value))
+                {
+                    InvalidateCommands();
+                }
+            }
+        }
 
         private readonly HashSet<long> _savedLevels = new();
         

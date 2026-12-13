@@ -120,9 +120,9 @@ namespace LbpArchiveToolkit.ViewModels
                     var list = items.Cast<LevelItem>().ToList();
                     if (list.Any()) await ExtractLevelsAsync(list);
                 }
-            }, _ => SelectedLevel != null, ex => _viewService.Alert($"Extraction failed: {ex.Message}", "Error"));
+            }, _ => !IsExtracting && SelectedLevel != null, ex => _viewService.Alert($"Extraction failed: {ex.Message}", "Error"));
 
-            BatchDownloadCommand = new AsyncRelayCommand(_ => BatchDownloadAsync(SelectedUser!), _ => SelectedUser != null, ex => _viewService.Alert($"Batch download failed: {ex.Message}", "Error"));
+            BatchDownloadCommand = new AsyncRelayCommand(_ => BatchDownloadAsync(SelectedUser!), _ => !IsExtracting && SelectedUser != null, ex => _viewService.Alert($"Batch download failed: {ex.Message}", "Error"));
             ToggleTagsCommand = new RelayCommand(_ => ToggleTags());
             HeartLevelCommand = new AsyncRelayCommand(_ => ToggleLevelHeartAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to update level heart: {ex.Message}", "Error"));
             

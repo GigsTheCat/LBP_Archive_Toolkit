@@ -13,29 +13,69 @@ namespace LbpArchiveToolkit
         public string? CroppedImagePath => _viewModel.CroppedImagePath;
 
         private readonly ImageCropDialogViewModel _viewModel;
+        private readonly string? _pendingImagePath;
         private Point _startPoint;
         private double _originX;
         private double _originY;
         private bool _isDragging = false;
         private bool _isInitializing = false;
 
-        public ImageCropDialog(string imagePath)
+        private ImageCropDialog()
         {
             InitializeComponent();
             _viewModel = new ImageCropDialogViewModel();
-            
+
             _viewModel.RequestClose += (result) => { DialogResult = result; Close(); };
-            
+
             DataContext = _viewModel;
-            LoadImage(imagePath);
+        }
+
+        public ImageCropDialog(string imagePath) : this()
+        {
+            _pendingImagePath = imagePath;
+            Loaded += ImageCropDialog_Loaded;
+        }
+
+        public ImageCropDialog(BitmapSource preloadedImage) : this()
+        {
+            ArgumentNullException.ThrowIfNull(preloadedImage);
+            ApplyLoadedImage(preloadedImage);
+        }
+
+        private void ImageCropDialog_Loaded(object sender, RoutedEventArgs e)
+        {
+            Loaded -= ImageCropDialog_Loaded;
+            if (_pendingImagePath != null)
+            {
+                LoadImage(_pendingImagePath);
+            }
         }
 
         private void LoadImage(string imagePath)
         {
-            _isInitializing = true;
             try
             {
                 var bmp = LbpArchiveToolkit.Utils.WpfImageHelper.LoadBitmapImage(imagePath);
+                ApplyLoadedImage(bmp);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("ImageCropDialog.LoadImage", ex);
+                CustomDialog.Show(this, $"Failed to load image for cropping:\n{ex.Message}", "Error");
+                Close();
+            }
+        }
+
+        private void ApplyLoadedImage(BitmapSource bmp)
+        {
+            if (bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0)
+            {
+                throw new InvalidDataException("Image has invalid dimensions.");
+            }
+
+            _isInitializing = true;
+            try
+            {
                 _viewModel.ImageSource = bmp;
 
                 double imgW = bmp.PixelWidth;
@@ -61,11 +101,6 @@ namespace LbpArchiveToolkit
 
                 scaleTransform.ScaleX = minScale;
                 scaleTransform.ScaleY = minScale;
-            }
-            catch (Exception ex)
-            {
-                CustomDialog.Show(this, $"Failed to load image for cropping:\n{ex.Message}", "Error");
-                Close();
             }
             finally
             {
@@ -142,6 +177,8 @@ namespace LbpArchiveToolkit
 
         private void BtnApply_Click(object sender, RoutedEventArgs e)
         {
+            if (_viewModel.ImageSource == null) return;
+
             try
             {
                 // UI rasterization is strictly a View responsibility

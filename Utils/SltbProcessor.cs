@@ -61,74 +61,86 @@ namespace LbpArchiveToolkit.Utils
 
     public static class SltbProcessor
     {
+        private static bool TryPrepareBinaryResource(byte[]? data, out byte[] workData, out int workLength, out int headOffset, out byte[]? rentedBuffer)
+        {
+            workData = data!;
+            workLength = data?.Length ?? 0;
+            headOffset = 4;
+            rentedBuffer = null;
+
+            if (data == null || data.Length < 8) return false;
+
+            byte method = data[3];
+            if (method == (byte)'e')
+            {
+                uint size = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(4, 4));
+                if (size < 4 || 8L + size > data.Length) return false;
+
+                rentedBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)size);
+                workData = rentedBuffer;
+                workLength = (int)size;
+                Array.Copy(data, 8, workData, 0, workLength);
+                Far4Crypto.XxteaDecrypt(workData, workLength);
+
+                headOffset = 0;
+                return true;
+            }
+
+            return method == (byte)'b';
+        }
+
         public static List<string> GetDependenciesFast(byte[] data)
         {
             var deps = new List<string>();
-            if (data.Length < 12) return deps;
+            if (data == null || data.Length < 12) return deps;
 
-            byte method = data[3];
-            byte[] workData = data;
             byte[]? rentedBuffer = null;
-            int headOffset = 4;
-            int tableOffsetPos = 8;
-
             try
             {
-                if (method == (byte)'e')
+                if (!TryPrepareBinaryResource(data, out byte[] workData, out int workLength, out int headOffset, out rentedBuffer))
+                    return deps;
+
+                int tableOffsetPos = headOffset + 4;
+                if (workLength < tableOffsetPos + 4) return deps;
+
+                uint head = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(headOffset, 4));
+                if (head >= LbpConstants.REV_DEPENDENCIES)
                 {
-                    uint size = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(4, 4));
-                    if (8L + size > data.Length) return deps;
-
-                    rentedBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)size);
-                    workData = rentedBuffer;
-                    Array.Copy(data, 8, workData, 0, (int)size);
-                    Far4Crypto.XxteaDecrypt(workData, (int)size);
-
-                    headOffset = 0;
-                    tableOffsetPos = 4;
-                }
-
-                if (method == (byte)'b' || method == (byte)'e')
-                {
-                    uint head = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(headOffset, 4));
-                    if (head >= LbpConstants.REV_DEPENDENCIES)
+                    uint tableOffset = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(tableOffsetPos, 4));
+                    if (tableOffset < workLength)
                     {
-                        uint tableOffset = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(tableOffsetPos, 4));
-                        if (tableOffset < workData.Length)
+                        int ptr = (int)tableOffset;
+                        if (ptr + 4 > workLength) return deps;
+
+                        uint count = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(ptr, 4));
+                        ptr += 4;
+
+                        long maxPossibleDeps = (workLength - ptr) / 4;
+                        uint safeCount = (uint)Math.Min(count, maxPossibleDeps);
+
+                        deps.Capacity = (int)safeCount;
+
+                        for (int i = 0; i < safeCount; i++)
                         {
-                            int ptr = (int)tableOffset;
-                            if (ptr + 4 > workData.Length) return deps;
+                            if (ptr >= workLength) break;
+                            byte flags = workData[ptr++];
 
-                            uint count = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(ptr, 4));
-                            ptr += 4;
-
-                            long maxPossibleDeps = (workData.Length - ptr) / 4;
-                            uint safeCount = (uint)Math.Min(count, maxPossibleDeps);
-
-                            deps.Capacity = (int)safeCount;
-
-                            for (int i = 0; i < safeCount; i++)
+                            if ((flags & 2) != 0)
                             {
-                                if (ptr >= workData.Length) break;
-                                byte flags = workData[ptr++];
-
-                                if ((flags & 2) != 0)
-                                {
-                                    if (ptr + 4 > workData.Length) break;
-                                    ptr += 4;
-                                }
-
-                                if ((flags & 1) != 0)
-                                {
-                                    if (ptr + 20 > workData.Length) break;
-                                    string hashStr = Convert.ToHexStringLower(workData[ptr..(ptr + 20)]);
-                                    deps.Add(hashStr);
-                                    ptr += 20;
-                                }
-
-                                if (ptr + 4 > workData.Length) break;
+                                if (ptr + 4 > workLength) break;
                                 ptr += 4;
                             }
+
+                            if ((flags & 1) != 0)
+                            {
+                                if (ptr + 20 > workLength) break;
+                                string hashStr = Convert.ToHexStringLower(workData.AsSpan(ptr, 20));
+                                deps.Add(hashStr);
+                                ptr += 20;
+                            }
+
+                            if (ptr + 4 > workLength) break;
+                            ptr += 4;
                         }
                     }
                 }
@@ -607,23 +619,29 @@ namespace LbpArchiveToolkit.Utils
         public static void ParseResrcRevision(byte[] rootLevelData, out uint head, out ushort branchId, out ushort branchRev)
         {
             head = 0; branchId = 0; branchRev = 0;
-            if (rootLevelData == null || rootLevelData.Length < 8) return;
+            byte[]? rentedBuffer = null;
 
-            byte method = rootLevelData[3];
-            if (method == 'b' || method == 'e')
+            try
             {
-                head = BinaryPrimitives.ReadUInt32BigEndian(rootLevelData[4..8]);
-                string resrcType = Encoding.ASCII.GetString(rootLevelData, 0, 3);
+                if (!TryPrepareBinaryResource(rootLevelData, out byte[] workData, out int workLength, out int headOffset, out rentedBuffer))
+                    return;
 
-                if (resrcType != "SMH" && head >= LbpConstants.REV_BRANCHES)
+                if (workLength < headOffset + 4) return;
+                head = BinaryPrimitives.ReadUInt32BigEndian(workData.AsSpan(headOffset, 4));
+
+                if (!rootLevelData.AsSpan(0, 3).SequenceEqual("SMH"u8) && head >= LbpConstants.REV_BRANCHES)
                 {
-                    int offset = head >= LbpConstants.REV_DEPENDENCIES ? 12 : 8;
-                    if (rootLevelData.Length >= offset + 4)
+                    int offset = headOffset + 4 + (head >= LbpConstants.REV_DEPENDENCIES ? 4 : 0);
+                    if (workLength >= offset + 4)
                     {
-                        branchId = BinaryPrimitives.ReadUInt16BigEndian(rootLevelData[offset..(offset + 2)]);
-                        branchRev = BinaryPrimitives.ReadUInt16BigEndian(rootLevelData[(offset + 2)..(offset + 4)]);
+                        branchId = BinaryPrimitives.ReadUInt16BigEndian(workData.AsSpan(offset, 2));
+                        branchRev = BinaryPrimitives.ReadUInt16BigEndian(workData.AsSpan(offset + 2, 2));
                     }
                 }
+            }
+            finally
+            {
+                if (rentedBuffer != null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBuffer);
             }
         }
 

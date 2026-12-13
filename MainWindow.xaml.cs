@@ -4,6 +4,7 @@ using LbpArchiveToolkit.ViewModels;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -226,14 +227,75 @@ namespace LbpArchiveToolkit
         #endregion
 
         #region IViewService Implementation
+        internal static Window ResolveOwnerWindow(Window fallbackOwner, IEnumerable<Window>? openWindows = null)
+        {
+            var windows = (openWindows ?? Application.Current?.Windows.OfType<Window>())
+                ?.Where(w => w != null && w.IsVisible && w is not ProgressWindow)
+                .ToList();
+
+            if (windows != null && windows.Count > 0)
+            {
+                var active = windows.LastOrDefault(w => w.IsActive);
+                if (active != null)
+                {
+                    return active;
+                }
+            }
+
+            var current = fallbackOwner;
+            while (current.OwnedWindows.Count > 0)
+            {
+                var owned = current.OwnedWindows
+                    .OfType<Window>()
+                    .LastOrDefault(w => w.IsVisible && w is not ProgressWindow);
+                if (owned == null) break;
+                current = owned;
+            }
+
+            if (current.IsVisible)
+            {
+                return current;
+            }
+
+            return windows?.LastOrDefault() ?? fallbackOwner;
+        }
+
+        internal sealed class OwnerModalityScope : IDisposable
+        {
+            private readonly Window? _owner;
+            private readonly bool _restoreOwnerEnabled;
+            private bool _disposed;
+
+            public OwnerModalityScope(Window? owner)
+            {
+                _owner = owner;
+                _restoreOwnerEnabled = owner?.IsEnabled ?? false;
+                if (_owner != null)
+                {
+                    _owner.IsEnabled = false;
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+
+                if (_owner != null && _restoreOwnerEnabled)
+                {
+                    _owner.IsEnabled = true;
+                }
+            }
+        }
+
         public bool ShowInputDialog(string message, string title, string defaultText, out string inputText)
         {
-            return CustomDialog.ShowInput(this, message, title, defaultText, out inputText);
+            return CustomDialog.ShowInput(ResolveOwnerWindow(this), message, title, defaultText, out inputText);
         }
 
         public bool ShowMissingDatabaseDialog()
         {
-            var dlg = new MissingDatabaseDialog(this) { Owner = this };
+            var dlg = new MissingDatabaseDialog(this) { Owner = ResolveOwnerWindow(this) };
             return dlg.ShowDialog() == true;
         }
 
@@ -241,7 +303,7 @@ namespace LbpArchiveToolkit
 
         public bool ShowSettingsDialog()
         {
-            return new SettingsWindow(this) { Owner = this }.ShowDialog() == true;
+            return new SettingsWindow(this) { Owner = ResolveOwnerWindow(this) }.ShowDialog() == true;
         }
 
         public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties)
@@ -255,22 +317,22 @@ namespace LbpArchiveToolkit
         public void OpenHeartedCreators() => new HeartedCreatorsWindow(this) { Owner = this }.ShowDialog();
         public void OpenPlaylists() => new PlaylistsWindow(this) { Owner = this }.ShowDialog();
         public void ShowAddToPlaylistDialog(LevelItem level) => new AddToPlaylistDialog(level, this) { Owner = this }.ShowDialog();
-        public void OpenDownloads() => new DownloadsWindow(this) { Owner = this }.ShowDialog();
+        public void OpenDownloads() => new DownloadsWindow(this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
         public void OpenLogViewer() => new LogViewerWindow(this) { Owner = this }.ShowDialog();
         public void OpenAbout() => new AboutWindow() { Owner = this }.ShowDialog();
 
-        private class ProgressDialogAdapter : IProgressDialog
+        private sealed class ProgressDialogAdapter : IProgressDialog
         {
             private readonly ProgressWindow _window;
-            private readonly Window? _owner;
+            private readonly OwnerModalityScope _ownerScope;
+            private bool _disposed;
             public System.Threading.CancellationToken Token => _window.CancellationTokenSource.Token;
 
             public ProgressDialogAdapter(Window? owner, string title)
             {
-                _owner = owner;
                 _window = new ProgressWindow { Owner = owner, Title = title };
                 _window.Show();
-                if (_owner != null) _owner.IsEnabled = false;
+                _ownerScope = new OwnerModalityScope(owner);
             }
 
             public void UpdateProgress(int current, int max, string mainMessage, string subMessage)
@@ -280,21 +342,24 @@ namespace LbpArchiveToolkit
 
             public void Dispose()
             {
+                if (_disposed) return;
+                _disposed = true;
+
+                _ownerScope.Dispose();
                 _window.Close();
-                if (_owner != null) _owner.IsEnabled = true;
             }
         }
 
-        public IProgressDialog ShowProgressWindow(string title) => new ProgressDialogAdapter(this, title);
+        public IProgressDialog ShowProgressWindow(string title) => new ProgressDialogAdapter(ResolveOwnerWindow(this), title);
 
-        public bool Confirm(string message, string title) => CustomDialog.Show(this, message, title, true);
+        public bool Confirm(string message, string title) => CustomDialog.Show(ResolveOwnerWindow(this), message, title, true);
 
         public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked)
         {
-            return CustomDialog.ShowWithCheckbox(this, message, title, checkboxText, out isChecked, true);
+            return CustomDialog.ShowWithCheckbox(ResolveOwnerWindow(this), message, title, checkboxText, out isChecked, true);
         }
 
-        public void Alert(string message, string title) => CustomDialog.Show(this, message, title, false);
+        public void Alert(string message, string title) => CustomDialog.Show(ResolveOwnerWindow(this), message, title, false);
 
         public async void ShowToast(string message, string targetElementName)
         {
@@ -460,37 +525,58 @@ namespace LbpArchiveToolkit
         public string? ShowOpenFileDialog(string filter, string title)
         {
             var dlg = new Microsoft.Win32.OpenFileDialog { Filter = filter, Title = title };
-            return dlg.ShowDialog() == true ? dlg.FileName : null;
+            return dlg.ShowDialog(ResolveOwnerWindow(this)) == true ? dlg.FileName : null;
         }
 
         public string? ShowSaveFileDialog(string filter, string title, string defaultFileName)
         {
             var dlg = new Microsoft.Win32.SaveFileDialog { Filter = filter, Title = title, FileName = defaultFileName };
-            return dlg.ShowDialog() == true ? dlg.FileName : null;
+            return dlg.ShowDialog(ResolveOwnerWindow(this)) == true ? dlg.FileName : null;
         }
 
         public string? ShowOpenFolderDialog(string title)
         {
             var dlg = new Microsoft.Win32.OpenFolderDialog { Title = title };
-            return dlg.ShowDialog() == true ? dlg.FolderName : null;
+            return dlg.ShowDialog(ResolveOwnerWindow(this)) == true ? dlg.FolderName : null;
         }
 
         public string? ShowImageCropDialog(string imagePath)
         {
-            var dlg = new ImageCropDialog(imagePath) { Owner = this };
+            return ShowImageCropDialog(ResolveOwnerWindow(this), imagePath);
+        }
+
+        internal static string? ShowImageCropDialog(
+            Window owner,
+            string imagePath,
+            Action<Window, string, string>? showError = null)
+        {
+            System.Windows.Media.Imaging.BitmapImage bmp;
+            try
+            {
+                bmp = LbpArchiveToolkit.Utils.WpfImageHelper.LoadBitmapImage(imagePath);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("MainWindow.ShowImageCropDialog", ex);
+                (showError ?? ((errorOwner, message, title) => CustomDialog.Show(errorOwner, message, title)))
+                    (owner, $"Failed to load image for cropping:\n{ex.Message}", "Error");
+                return null;
+            }
+
+            var dlg = new ImageCropDialog(bmp) { Owner = owner };
             return dlg.ShowDialog() == true ? dlg.CroppedImagePath : null;
         }
 
         public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
         {
-            var dlg = new EditInfoDialog(currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable, this) { Owner = this };
+            var dlg = new EditInfoDialog(currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable, this) { Owner = ResolveOwnerWindow(this) };
             bool success = dlg.ShowDialog() == true;
             return (success, dlg.LevelName, dlg.Description, dlg.NewIconPath, dlg.IsLocked, dlg.IsSubLevel, dlg.IsShareable);
         }
 
         public void ShowTextureViewerDialog(string backupPath, string levelName)
         {
-            var dlg = new TextureViewerDialog(backupPath, levelName, this) { Owner = this };
+            var dlg = new TextureViewerDialog(backupPath, levelName, this) { Owner = ResolveOwnerWindow(this) };
             dlg.ShowDialog();
         }
 

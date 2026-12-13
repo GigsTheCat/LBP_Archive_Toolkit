@@ -17,6 +17,24 @@ namespace LbpArchiveToolkit.ViewModels
         private async Task SearchAsync()
         {
             string keyword = SearchText?.Trim() ?? "";
+
+            if (IsLevelSearch)
+            {
+                if (SearchTypeIndex == 4)
+                {
+                    if (string.IsNullOrWhiteSpace(keyword) || !long.TryParse(keyword, out _))
+                    {
+                        _viewService.Alert("Level ID search requires a numeric Level ID.\n\nEnter a valid numeric Level ID, or switch to a different search mode.", "Invalid Level ID");
+                        return;
+                    }
+                }
+                else if (SearchTypeIndex == 5 && string.IsNullOrWhiteSpace(keyword))
+                {
+                    _viewService.Alert("Level Hash search requires a Level Hash.\n\nEnter a Level Hash, or switch to a different search mode.", "Invalid Level Hash");
+                    return;
+                }
+            }
+
             bool hasAdvancedFilters = _advancedCriteria.HasActiveFilters;
 
             if (string.IsNullOrWhiteSpace(keyword) && LimitIndex == 4 && !hasAdvancedFilters)
@@ -664,7 +682,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task ExtractLevelsAsync(IList<LevelItem> levels)
+        private async Task ExtractLevelsCoreAsync(IList<LevelItem> levels)
         {
             await LevelExtractionService.ExtractLevelsAsync(levels.ToList(), _viewService, lvl =>
             {
@@ -676,30 +694,53 @@ namespace LbpArchiveToolkit.ViewModels
             StatusText = "Batch extraction finished.";
         }
 
+        private async Task ExtractLevelsAsync(IList<LevelItem> levels)
+        {
+            if (IsExtracting) return;
+            IsExtracting = true;
+            try
+            {
+                await ExtractLevelsCoreAsync(levels);
+            }
+            finally
+            {
+                IsExtracting = false;
+            }
+        }
+
         public async Task BatchDownloadAsync(UserItem selectedUser)
         {
+            if (IsExtracting) return;
             if (_viewService.Confirm($"Are you sure you want to download all {selectedUser.TotalLevels} levels by {selectedUser.NpHandle}?\nThis may take a while.", "Confirm Batch Download"))
             {
-                StatusText = $"Fetching levels for {selectedUser.NpHandle}...";
-                var creatorLevels = new List<LevelItem>();
-                var progressReporter = new Progress<string>(status => StatusText = status);
-
-                await Task.Run(async () =>
+                IsExtracting = true;
+                try
                 {
-                    await foreach (var lvl in _dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", _savedLevels.ToHashSet(), HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(), PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet(), new AdvancedSearchCriteria(), progressReporter).ConfigureAwait(false))
-                        creatorLevels.Add(lvl);
-                });
+                    StatusText = $"Fetching levels for {selectedUser.NpHandle}...";
+                    var creatorLevels = new List<LevelItem>();
+                    var progressReporter = new Progress<string>(status => StatusText = status);
 
-                var strictlyCreatorLevels = creatorLevels.Where(l => l.Creator != null && l.Creator.Equals(selectedUser.NpHandle, StringComparison.OrdinalIgnoreCase)).ToList();
+                    await Task.Run(async () =>
+                    {
+                        await foreach (var lvl in _dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", _savedLevels.ToHashSet(), HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(), PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet(), new AdvancedSearchCriteria(), progressReporter).ConfigureAwait(false))
+                            creatorLevels.Add(lvl);
+                    });
 
-                if (!strictlyCreatorLevels.Any())
-                {
-                    _viewService.Alert("Could not find any levels for this creator.", "Notice");
-                    StatusText = "No levels found.";
-                    return;
+                    var strictlyCreatorLevels = creatorLevels.Where(l => l.Creator != null && l.Creator.Equals(selectedUser.NpHandle, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                    if (!strictlyCreatorLevels.Any())
+                    {
+                        _viewService.Alert("Could not find any levels for this creator.", "Notice");
+                        StatusText = "No levels found.";
+                        return;
+                    }
+
+                    await ExtractLevelsCoreAsync(strictlyCreatorLevels);
                 }
-
-                await ExtractLevelsAsync(strictlyCreatorLevels);
+                finally
+                {
+                    IsExtracting = false;
+                }
             }
         }
     }

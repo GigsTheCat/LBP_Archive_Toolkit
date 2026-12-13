@@ -180,19 +180,25 @@ namespace LbpArchiveToolkit.Services
             if (!isRootGuid && resources.ContainsKey(rootHashStr))
             {
                 SltbProcessor.ParseResrcRevision(resources[rootHashStr], out head, out branchId, out branchRev);
-                
-                // Auto-detect the true game version based on the root level's revision
-                uint version = head & 0xFFFF;
-                uint subversion = (head >> 16) & 0xFFFF;
-                int actualGameVersion = subversion != 0 ? 3 : (version >= LbpConstants.REV_ARCADE ? 2 : 1);
-                
-                // If the file itself says it belongs to a newer game than the DB thought, upgrade the slot version
-                if (actualGameVersion > slotInfo.GameVersion)
+                if (head != 0)
                 {
-                    slotInfo.GameVersion = actualGameVersion;
+                    // Auto-detect the true game version based on the root level's revision
+                    uint version = head & 0xFFFF;
+                    uint subversion = (head >> 16) & 0xFFFF;
+                    int actualGameVersion = subversion != 0 ? 3 : (version >= LbpConstants.REV_ARCADE ? 2 : 1);
+                    
+                    // If the file itself says it belongs to a newer game than the DB thought, upgrade the slot version
+                    if (actualGameVersion > slotInfo.GameVersion)
+                    {
+                        slotInfo.GameVersion = actualGameVersion;
+                    }
                 }
             }
-            else head = (uint)(slotInfo.GameVersion == 3 ? LbpConstants.HEAD_LBP3_BASE : (slotInfo.GameVersion == 2 ? LbpConstants.HEAD_LBP2_BETA_FALLBACK : LbpConstants.REV_LBP1_MAX));
+
+            if (head == 0)
+            {
+                head = (uint)(slotInfo.GameVersion == 3 ? LbpConstants.HEAD_LBP3_BASE : (slotInfo.GameVersion == 2 ? LbpConstants.HEAD_LBP2_BETA_FALLBACK : LbpConstants.REV_LBP1_MAX));
+            }
 
             if (ConfigManager.ForceLbp3Ps4Backups) { slotInfo.GameVersion = 3; head = LbpConstants.HEAD_LBP3_PS4_BASE; branchId = 0; branchRev = 0; }
             else if (ConfigManager.ForceLbp3Backups) { slotInfo.GameVersion = 3; head = LbpConstants.HEAD_LBP3_BASE; branchId = 0; branchRev = 0; }

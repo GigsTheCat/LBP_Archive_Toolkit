@@ -17,6 +17,7 @@ namespace LbpArchiveToolkit.ViewModels
     public class PlaylistsWindowViewModel : ViewModelBase
     {
         private readonly IViewService _viewService;
+        private readonly Func<List<LevelItem>, IViewService, Action<LevelItem>?, string?, bool, bool, Task> _extractLevelsAsync;
 
         public BulkObservableCollection<Playlist> Playlists { get; } = new();
 
@@ -46,9 +47,11 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void InvalidateCommands()
         {
+            (CreateCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (RenameCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (DeleteCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ExportCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ImportCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (DownloadAllCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ZipAllCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (RemoveLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
@@ -59,6 +62,19 @@ namespace LbpArchiveToolkit.ViewModels
         private CancellationTokenSource? _importCts;
         private long _currentIconRequestId = -1;
         private bool _isCleanedUp;
+        private bool _isExtracting;
+
+        public bool IsExtracting
+        {
+            get => _isExtracting;
+            private set
+            {
+                if (SetProperty(ref _isExtracting, value))
+                {
+                    InvalidateCommands();
+                }
+            }
+        }
 
         public string LevelTitle { get; set => SetProperty(ref field, value); } = "";
         public string LevelCreator { get; set => SetProperty(ref field, value); } = "";
@@ -78,17 +94,26 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand RemoveLevelCommand { get; }
         public ICommand ExtractLevelCommand { get; }
 
-        public PlaylistsWindowViewModel(IViewService viewService) : base(viewService)
+        public PlaylistsWindowViewModel(IViewService viewService)
+            : this(viewService, null)
+        {
+        }
+
+        internal PlaylistsWindowViewModel(
+            IViewService viewService,
+            Func<List<LevelItem>, IViewService, Action<LevelItem>?, string?, bool, bool, Task>? extractLevelsAsync)
+            : base(viewService)
         {
             _viewService = viewService;
+            _extractLevelsAsync = extractLevelsAsync ?? LevelExtractionService.ExtractLevelsAsync;
 
-            CreateCommand = new RelayCommand(_ => ExecuteCreate());
-            RenameCommand = new RelayCommand(_ => ExecuteRename(), _ => SelectedPlaylist != null);
-            DeleteCommand = new RelayCommand(_ => ExecuteDelete(), _ => SelectedPlaylist != null);
+            CreateCommand = new RelayCommand(_ => ExecuteCreate(), _ => !IsExtracting);
+            RenameCommand = new RelayCommand(_ => ExecuteRename(), _ => !IsExtracting && SelectedPlaylist != null);
+            DeleteCommand = new RelayCommand(_ => ExecuteDelete(), _ => !IsExtracting && SelectedPlaylist != null);
             ExportCommand = new RelayCommand(_ => ExecuteExport(), _ => SelectedPlaylist != null);
-            ImportCommand = new AsyncRelayCommand(_ => ExecuteImportAsync(), onError: ex => _viewService.Alert($"Failed to import playlist:\n{ex.Message}", "Error"));
-            DownloadAllCommand = new AsyncRelayCommand(_ => ExecuteDownloadAllAsync(), _ => SelectedPlaylist != null && SelectedPlaylist.Levels.Count > 0, ex => _viewService.Alert($"Download failed:\n{ex.Message}", "Error"));
-            ZipAllCommand = new AsyncRelayCommand(_ => ExecuteZipAllAsync(), _ => SelectedPlaylist != null && SelectedPlaylist.Levels.Count > 0, ex => _viewService.Alert($"Zip failed:\n{ex.Message}", "Error"));
+            ImportCommand = new AsyncRelayCommand(_ => ExecuteImportAsync(), _ => !IsExtracting, onError: ex => _viewService.Alert($"Failed to import playlist:\n{ex.Message}", "Error"));
+            DownloadAllCommand = new AsyncRelayCommand(_ => ExecuteDownloadAllAsync(), _ => !IsExtracting && SelectedPlaylist != null && SelectedPlaylist.Levels.Count > 0, ex => _viewService.Alert($"Download failed:\n{ex.Message}", "Error"));
+            ZipAllCommand = new AsyncRelayCommand(_ => ExecuteZipAllAsync(), _ => !IsExtracting && SelectedPlaylist != null && SelectedPlaylist.Levels.Count > 0, ex => _viewService.Alert($"Zip failed:\n{ex.Message}", "Error"));
             RemoveLevelCommand = new RelayCommand(ExecuteRemoveLevel, CanExecuteRemoveLevel);
             ExtractLevelCommand = new AsyncRelayCommand(ExecuteExtractLevelAsync, CanExecuteRemoveLevel, ex => _viewService.Alert($"Extraction failed:\n{ex.Message}", "Error"));
 
@@ -358,65 +383,88 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ExecuteDownloadAllAsync()
         {
+            if (IsExtracting) return;
             if (SelectedPlaylist != null && SelectedPlaylist.Levels.Any())
             {
-                if (_viewService.Confirm($"Download all {SelectedPlaylist.Levels.Count} levels in '{SelectedPlaylist.Name}' to your backups folder?", "Download All"))
+                var playlistName = SelectedPlaylist.Name;
+                var levelsToExtract = SelectedPlaylist.Levels.ToList();
+                IsExtracting = true;
+                try
                 {
-                    await LevelExtractionService.ExtractLevelsAsync(SelectedPlaylist.Levels.ToList(), _viewService);
+                    if (_viewService.Confirm($"Download all {levelsToExtract.Count} levels in '{playlistName}' to your backups folder?", "Download All"))
+                    {
+                        await _extractLevelsAsync(levelsToExtract, _viewService, null, null, true, false);
+                    }
+                }
+                finally
+                {
+                    IsExtracting = false;
                 }
             }
         }
 
         private async Task ExecuteZipAllAsync()
         {
+            if (IsExtracting) return;
             if (SelectedPlaylist != null && SelectedPlaylist.Levels.Any())
             {
-                string? fileName = _viewService.ShowSaveFileDialog("ZIP Archive (*.zip)|*.zip", "Download and Zip Playlist", SelectedPlaylist.Name + ".zip");
-
-                if (fileName != null)
+                var playlistName = SelectedPlaylist.Name;
+                var levelsToExtract = SelectedPlaylist.Levels.ToList();
+                IsExtracting = true;
+                try
                 {
-                    string tempDir = Path.Combine(Path.GetTempPath(), "LbpArchiveToolkit_Zip_" + Guid.NewGuid().ToString("N"));
-                    Directory.CreateDirectory(tempDir);
+                    string? fileName = _viewService.ShowSaveFileDialog("ZIP Archive (*.zip)|*.zip", "Download and Zip Playlist", playlistName + ".zip");
 
-                    try
+                    if (fileName != null)
                     {
-                        await LevelExtractionService.ExtractLevelsAsync(SelectedPlaylist.Levels.ToList(), _viewService, null, tempDir, trackAsSaved: false, suppressCompletionPrompt: true);
+                        string tempDir = Path.Combine(Path.GetTempPath(), "LbpArchiveToolkit_Zip_" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(tempDir);
 
-                        int packedCount = Directory.GetDirectories(tempDir).Length;
-                        if (packedCount > 0)
+                        try
                         {
-                            await Task.Run(() =>
+                            await _extractLevelsAsync(levelsToExtract, _viewService, null, tempDir, false, true);
+
+                            int packedCount = Directory.GetDirectories(tempDir).Length;
+                            if (packedCount > 0)
                             {
-                                if (File.Exists(fileName)) File.Delete(fileName);
-                                ZipFile.CreateFromDirectory(tempDir, fileName, CompressionLevel.Optimal, false);
-                            });
-                            _viewService.Alert($"Successfully downloaded and zipped {packedCount} levels.", "Zip Complete");
+                                await Task.Run(() =>
+                                {
+                                    if (File.Exists(fileName)) File.Delete(fileName);
+                                    ZipFile.CreateFromDirectory(tempDir, fileName, CompressionLevel.Optimal, false);
+                                });
+                                _viewService.Alert($"Successfully downloaded and zipped {packedCount} levels.", "Zip Complete");
+                            }
+                            else
+                            {
+                                _viewService.Alert("No levels were downloaded successfully.", "Zip Failed");
+                            }
                         }
-                        else
+                        catch (Exception ex)
                         {
-                            _viewService.Alert("No levels were downloaded successfully.", "Zip Failed");
+                            _viewService.Alert($"An error occurred during zipping: {ex.Message}", "Error");
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        _viewService.Alert($"An error occurred during zipping: {ex.Message}", "Error");
-                    }
-                    finally
-                    {
-                        if (Directory.Exists(tempDir))
+                        finally
                         {
-                            try { Directory.Delete(tempDir, true); }
-                            catch (Exception ex) { LogManager.Log("PlaylistsWindowViewModel.ExecuteZipAllAsync.Cleanup", ex); }
+                            if (Directory.Exists(tempDir))
+                            {
+                                try { Directory.Delete(tempDir, true); }
+                                catch (Exception ex) { LogManager.Log("PlaylistsWindowViewModel.ExecuteZipAllAsync.Cleanup", ex); }
+                            }
                         }
                     }
+                }
+                finally
+                {
+                    IsExtracting = false;
                 }
             }
         }
 
-        private bool CanExecuteRemoveLevel(object? parameter) => parameter is IList items && items.Count > 0;
+        private bool CanExecuteRemoveLevel(object? parameter) => !IsExtracting && parameter is IList items && items.Count > 0;
 
         private void ExecuteRemoveLevel(object? parameter)
         {
+            if (IsExtracting) return;
             if (SelectedPlaylist != null && parameter is IList items && items.Count > 0)
             {
                 var selectedItems = items.Cast<LevelItem>().ToList();
@@ -441,10 +489,19 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ExecuteExtractLevelAsync(object? parameter)
         {
+            if (IsExtracting) return;
             if (parameter is IList items && items.Count > 0)
             {
                 var selectedItems = items.Cast<LevelItem>().ToList();
-                await LevelExtractionService.ExtractLevelsAsync(selectedItems, _viewService);
+                IsExtracting = true;
+                try
+                {
+                    await _extractLevelsAsync(selectedItems, _viewService, null, null, true, false);
+                }
+                finally
+                {
+                    IsExtracting = false;
+                }
             }
         }
 

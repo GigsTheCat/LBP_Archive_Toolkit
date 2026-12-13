@@ -101,46 +101,146 @@ public static class LogManager
 {
     private static readonly string AppDataFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit");
     private static readonly string LogPath = Path.Combine(AppDataFolder, "debug_log.txt");
-    private static readonly Channel<string> _logChannel = Channel.CreateUnbounded<string>();
-
-    static LogManager()
-    {
-        Task.Run(ProcessLogQueueAsync);
-    }
-
-    private static async Task ProcessLogQueueAsync()
-    {
-        try
-        {
-            Directory.CreateDirectory(AppDataFolder);
-            
-            using var fs = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, useAsync: true);
-            using var writer = new StreamWriter(fs, System.Text.Encoding.UTF8, 4096, leaveOpen: true) { AutoFlush = true };
-
-            await foreach (var message in _logChannel.Reader.ReadAllAsync())
-            {
-                try
-                {
-                    if (fs.Length > 5 * 1024 * 1024)
-                    {
-                        fs.SetLength(0);
-                    }
-                    await writer.WriteAsync(message);
-                }
-                catch { }
-            }
-        }
-        catch { }
-    }
+    private static readonly LogQueueProcessor _processor = new(LogPath);
 
     public static void Log(string context, Exception ex)
     {
         try
         {
             string logMessage = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ERROR in {context}: {ex.GetType().Name} - {ex.Message}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}{Environment.NewLine}";
-            _logChannel.Writer.TryWrite(logMessage);
+            _processor.Enqueue(logMessage);
         }
         catch { }
     }
 
+    internal static Task ClearDebugLogAsync() => _processor.ClearAsync();
+
+    internal sealed class LogQueueProcessor : IAsyncDisposable
+    {
+        private readonly record struct LogWorkItem(string? Message, TaskCompletionSource? Completion, bool Truncate = false);
+
+        private readonly string _logPath;
+        private readonly long _maxLogBytes;
+        private readonly Channel<LogWorkItem> _channel = Channel.CreateUnbounded<LogWorkItem>(new UnboundedChannelOptions { SingleReader = true });
+        private readonly Task _processorTask;
+
+        public LogQueueProcessor(string logPath, long maxLogBytes = 5 * 1024 * 1024)
+        {
+            _logPath = logPath;
+            _maxLogBytes = maxLogBytes;
+            _processorTask = Task.Run(ProcessLogQueueAsync);
+        }
+
+        public void Enqueue(string message)
+        {
+            _channel.Writer.TryWrite(new LogWorkItem(message, null));
+        }
+
+        public Task FlushAsync() => SendControlAsync(truncate: false);
+
+        public async Task ClearAsync()
+        {
+            if (await SendControlAsync(truncate: true))
+            {
+                return;
+            }
+
+            if (File.Exists(_logPath))
+            {
+                using var fs = new FileStream(_logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+            }
+        }
+
+        private async Task<bool> SendControlAsync(bool truncate)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_channel.Writer.TryWrite(new LogWorkItem(null, tcs, truncate)))
+            {
+                await Task.WhenAny(tcs.Task, _processorTask);
+                if (tcs.Task.IsCompleted)
+                {
+                    await tcs.Task;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private async Task ProcessLogQueueAsync()
+        {
+            try
+            {
+                string? directory = Path.GetDirectoryName(_logPath);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                // Opened read/write with an explicit seek to the end: FileMode.Append pairs only with
+                // write-only access and forbids truncation, which SetLength requires for rotation.
+                using var fs = new FileStream(_logPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite, 4096, useAsync: true);
+                fs.Seek(0, SeekOrigin.End);
+                using var writer = new StreamWriter(fs, System.Text.Encoding.UTF8, 4096, leaveOpen: true) { AutoFlush = true };
+
+                await foreach (var item in _channel.Reader.ReadAllAsync())
+                {
+                    if (item.Completion is { } controlTcs)
+                    {
+                        try
+                        {
+                            await writer.FlushAsync();
+                            fs.Flush(flushToDisk: true);
+                            if (item.Truncate)
+                            {
+                                fs.SetLength(0);
+                                fs.Seek(0, SeekOrigin.Begin);
+                            }
+                            controlTcs.TrySetResult();
+                        }
+                        catch (Exception ex)
+                        {
+                            controlTcs.TrySetException(ex);
+                        }
+                        continue;
+                    }
+
+                    if (item.Message is null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        // Re-sync position if the file was truncated or modified externally (e.g. FileMode.Create)
+                        // so the next write does not leave leading NUL bytes at the old offset.
+                        long currentLength = fs.Length;
+                        if (fs.Position != currentLength)
+                        {
+                            fs.Seek(0, SeekOrigin.End);
+                        }
+
+                        if (currentLength > _maxLogBytes)
+                        {
+                            // Flush buffered data before truncating, then rewind so subsequent writes start at 0.
+                            await writer.FlushAsync();
+                            fs.Flush(flushToDisk: true);
+                            fs.SetLength(0);
+                            fs.Seek(0, SeekOrigin.Begin);
+                            await writer.WriteAsync($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] --- log rotated (size limit reached) ---{Environment.NewLine}");
+                        }
+                        await writer.WriteAsync(item.Message);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _channel.Writer.TryComplete();
+            await _processorTask;
+        }
+    }
 }

@@ -13,9 +13,23 @@ namespace LbpArchiveToolkit.ViewModels
     public class HeartedLevelsWindowViewModel : ViewModelBase
     {
         private readonly IViewService _viewService;
+        private readonly Func<List<LevelItem>, IViewService, Action<LevelItem>?, string?, bool, bool, Task> _extractLevelsAsync;
         private CancellationTokenSource? _iconCts;
         private long _currentIconRequestId = -1;
         private bool _isCleanedUp;
+        private bool _isExtracting;
+
+        public bool IsExtracting
+        {
+            get => _isExtracting;
+            private set
+            {
+                if (SetProperty(ref _isExtracting, value))
+                {
+                    InvalidateCommands();
+                }
+            }
+        }
 
         public BulkObservableCollection<LevelItem> HeartedList { get; } = new();
 
@@ -45,9 +59,18 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand RemoveCommand { get; }
         public ICommand ExtractCommand { get; }
 
-        public HeartedLevelsWindowViewModel(IViewService viewService) : base(viewService)
+        public HeartedLevelsWindowViewModel(IViewService viewService)
+            : this(viewService, null)
+        {
+        }
+
+        internal HeartedLevelsWindowViewModel(
+            IViewService viewService,
+            Func<List<LevelItem>, IViewService, Action<LevelItem>?, string?, bool, bool, Task>? extractLevelsAsync)
+            : base(viewService)
         {
             _viewService = viewService;
+            _extractLevelsAsync = extractLevelsAsync ?? LevelExtractionService.ExtractLevelsAsync;
 
             RemoveCommand = new RelayCommand(ExecuteRemove, CanExecuteAction);
             ExtractCommand = new AsyncRelayCommand(ExecuteExtractAsync, CanExecuteAction, ex => _viewService.Alert($"Extraction failed:\n{ex.Message}", "Error"));
@@ -57,7 +80,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private bool CanExecuteAction(object? parameter)
         {
-            return parameter is IList items && items.Count > 0;
+            return !IsExtracting && parameter is IList items && items.Count > 0;
         }
 
         private void LoadHeartedLevels()
@@ -188,16 +211,28 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ExecuteExtractAsync(object? parameter)
         {
+            if (IsExtracting) return;
+
             if (parameter is IList items && items.Count > 0)
             {
                 var selectedItems = items.Cast<LevelItem>().ToList();
-                
-                await LevelExtractionService.ExtractLevelsAsync(selectedItems, _viewService, lvl =>
+                IsExtracting = true;
+                try
                 {
-                    lvl.Saved = "✓";
-                });
+                    await _extractLevelsAsync(selectedItems, _viewService, lvl =>
+                    {
+                        lvl.Saved = "✓";
+                    }, null, true, false);
 
-                StatusText = "Extraction finished.";
+                    if (!_isCleanedUp)
+                    {
+                        StatusText = "Extraction finished.";
+                    }
+                }
+                finally
+                {
+                    IsExtracting = false;
+                }
             }
         }
 

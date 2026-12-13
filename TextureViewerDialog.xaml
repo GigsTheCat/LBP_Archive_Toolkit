@@ -75,7 +75,7 @@
             </Border>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="EXPORT ALL..." Command="{Binding ExportAllCommand}" Style="{StaticResource BtnPrimary}"/>
+                <Button Content="EXPORT ALL..." Command="{Binding ExportAllCommand}" Style="{DynamicResource BtnPrimary}"/>
                 <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnSecondary}"/>
             </StackPanel>
         </Grid>

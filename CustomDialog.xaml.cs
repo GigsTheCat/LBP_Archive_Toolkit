@@ -34,9 +34,22 @@ namespace LbpArchiveToolkit
             }
         }
 
+        private static IViewService? ResolveViewService(Window? owner)
+        {
+            while (owner != null)
+            {
+                if (owner is IViewService viewService)
+                {
+                    return viewService;
+                }
+                owner = owner.Owner;
+            }
+            return null;
+        }
+
         public static bool Show(Window owner, string message, string title, bool isYesNo = false)
         {
-            var dialog = new CustomDialog(message, title, isYesNo, viewService: owner as IViewService ?? owner?.Owner as IViewService)
+            var dialog = new CustomDialog(message, title, isYesNo, viewService: ResolveViewService(owner))
             {
                 Owner = owner
             };
@@ -45,7 +58,7 @@ namespace LbpArchiveToolkit
 
         public static bool ShowWithCheckbox(Window owner, string message, string title, string checkboxText, out bool isChecked, bool isYesNo = false)
         {
-            var dialog = new CustomDialog(message, title, isYesNo, checkboxText, viewService: owner as IViewService ?? owner?.Owner as IViewService)
+            var dialog = new CustomDialog(message, title, isYesNo, checkboxText, viewService: ResolveViewService(owner))
             {
                 Owner = owner
             };
@@ -56,7 +69,7 @@ namespace LbpArchiveToolkit
 
         public static bool ShowInput(Window owner, string message, string title, string defaultText, out string inputText)
         {
-            var dialog = new CustomDialog(message, title, isYesNo: true, checkboxText: null, isInput: true, defaultInput: defaultText, viewService: owner as IViewService ?? owner?.Owner as IViewService)
+            var dialog = new CustomDialog(message, title, isYesNo: true, checkboxText: null, isInput: true, defaultInput: defaultText, viewService: ResolveViewService(owner))
             {
                 Owner = owner
             };

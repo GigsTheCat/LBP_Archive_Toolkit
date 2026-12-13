@@ -19,6 +19,10 @@ namespace LbpArchiveToolkit.Utils
                 bmp.EndInit();
             }
             bmp.Freeze();
+            if (bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0)
+            {
+                throw new InvalidDataException("Image has invalid dimensions.");
+            }
             return bmp;
         }
 
@@ -83,7 +87,7 @@ namespace LbpArchiveToolkit.Utils
             if (w == 0 || h == 0)
             {
                 int len = pixels != null ? pixels.Length : dataLength;
-                var bmp = scaleAndCenter ? CenterWpfImageToBitmap(pixels ?? resourceData, len) : LoadWpfImageRaw(pixels ?? resourceData, len, true);
+                var bmp = scaleAndCenter ? CenterWpfImageToBitmap(pixels ?? resourceData, len) : LoadWpfImageRaw(pixels ?? resourceData, len);
                 return (bmp, bmp?.PixelWidth ?? 0, bmp?.PixelHeight ?? 0);
             }
 
@@ -106,7 +110,7 @@ namespace LbpArchiveToolkit.Utils
             return bitmap;
         }
 
-        private static BitmapSource? LoadWpfImageRaw(byte[] imageData, int length, bool limitSize = false)
+        private static BitmapSource? LoadWpfImageRaw(byte[] imageData, int length)
         {
             try
             {
@@ -115,7 +119,6 @@ namespace LbpArchiveToolkit.Utils
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
                 bitmap.StreamSource = ms;
-                if (limitSize) bitmap.DecodePixelWidth = 320;
                 bitmap.EndInit();
                 bitmap.Freeze();
                 return bitmap;

@@ -187,12 +187,12 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <!-- BINDINGS: Converted Click handlers to Commands -->
-                        <Button Grid.Column="0" Content="OPEN LOGS FOLDER" Style="{StaticResource BtnSecondary}" Width="160" Command="{Binding OpenFolderCommand}"/>
+                        <Button Grid.Column="0" Content="OPEN LOGS FOLDER" Style="{DynamicResource BtnSecondary}" Width="160" Command="{Binding OpenFolderCommand}"/>
                         <StackPanel Grid.Column="2" Orientation="Horizontal">
-                            <Button Content="COPY LOG" Style="{StaticResource BtnPrimary}" Width="110" Margin="0,0,12,0" Command="{Binding CopyCommand}"/>
-                            <Button Content="ERASE LOG" Style="{StaticResource BtnErase}" Width="110" Margin="0,0,12,0" Command="{Binding EraseCommand}"/>
+                            <Button Content="COPY LOG" Style="{DynamicResource BtnPrimary}" Width="110" Margin="0,0,12,0" Command="{Binding CopyCommand}"/>
+                            <Button Content="ERASE LOG" Style="{DynamicResource BtnErase}" Width="110" Margin="0,0,12,0" Command="{Binding EraseCommand}"/>
                             <!-- Close is left as a Click because Window closing is strictly a UI View responsibility -->
-                            <Button Content="CLOSE" Style="{StaticResource BtnSecondary}" Width="100" Click="BtnClose_Click"/>
+                            <Button Content="CLOSE" Style="{DynamicResource BtnSecondary}" Width="100" Click="BtnClose_Click"/>
                         </StackPanel>
                     </Grid>
                 </Grid>

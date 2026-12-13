@@ -10,6 +10,7 @@ namespace LbpArchiveToolkit.ViewModels
     {
         private readonly IViewService _viewService;
         private readonly string _logFolder;
+        private readonly Func<Task>? _clearDebugLogAsync;
 
         public int SelectedLogIndex
         {
@@ -29,10 +30,16 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand CopyCommand { get; }
         public ICommand EraseCommand { get; }
 
-        public LogViewerWindowViewModel(IViewService viewService) : base(viewService)
+        public LogViewerWindowViewModel(IViewService viewService)
+            : this(viewService, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit"), () => LogManager.ClearDebugLogAsync())
+        {
+        }
+
+        internal LogViewerWindowViewModel(IViewService viewService, string logFolder, Func<Task>? clearDebugLogAsync = null) : base(viewService)
         {
             _viewService = viewService;
-            _logFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit");
+            _logFolder = logFolder;
+            _clearDebugLogAsync = clearDebugLogAsync;
 
             OpenFolderCommand = new RelayCommand(ExecuteOpenFolder);
             CopyCommand = new RelayCommand(ExecuteCopy);
@@ -124,14 +131,24 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 try
                 {
-                    await Task.Run(() =>
+                    if (SelectedLogIndex == 0 && _clearDebugLogAsync != null)
                     {
                         if (File.Exists(filePath))
                         {
-                            // Truncates the file to 0 bytes safely instead of deleting to bypass occasional thread handles locks
-                            using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                            await _clearDebugLogAsync();
                         }
-                    });
+                    }
+                    else
+                    {
+                        await Task.Run(() =>
+                        {
+                            if (File.Exists(filePath))
+                            {
+                                // Truncates the file to 0 bytes safely instead of deleting to bypass occasional thread handles locks
+                                using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                            }
+                        });
+                    }
 
                     await LoadSelectedLogAsync();
                 }

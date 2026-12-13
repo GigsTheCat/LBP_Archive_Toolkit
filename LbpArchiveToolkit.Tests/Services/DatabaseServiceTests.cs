@@ -224,6 +224,49 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchLevelsAsync_IdSearch_DoesNotFallBackToTextSearch()
+    {
+        using var db = new DatabaseService(_dbPath);
+
+        // Valid numeric ID search returns the matching level.
+        var idResults = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            "2", exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "100",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+            new AdvancedSearchCriteria(), searchById: true))
+        {
+            idResults.Add(lvl);
+        }
+        Assert.Single(idResults);
+        Assert.Equal(2, idResults[0].Id);
+
+        // Non-numeric input in Level ID mode must not fall back to a normal search.
+        var invalidResults = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            "Bionic", exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "100",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+            new AdvancedSearchCriteria(), searchById: true))
+        {
+            invalidResults.Add(lvl);
+        }
+        Assert.Empty(invalidResults);
+
+        // Blank input in Level ID mode matches nothing instead of loading every level.
+        var blankResults = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            "", exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "100",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+            new AdvancedSearchCriteria(), searchById: true))
+        {
+            blankResults.Add(lvl);
+        }
+        Assert.Empty(blankResults);
+    }
+
+    [Fact]
     public async Task UserContributorAndAutocompleteQueries_ReturnExpectedData()
     {
         using var db = new DatabaseService(_dbPath);

@@ -80,14 +80,19 @@ namespace LbpArchiveToolkit.Services
             string? genreFilter,
             string? limitFilter,
             AdvancedSearchCriteria advanced,
-            bool isIdSearch,
-            long searchIdVal,
+            bool searchById,
             bool isHashSearch,
             bool searchContributions,
             bool searchObjects,
             bool randomSingle)
         {
             bool hasKeyword = !string.IsNullOrWhiteSpace(keyword);
+
+            // Resolve the Level ID once; an unparseable or blank value makes the whole search match nothing
+            // instead of silently falling back to a normal text search.
+            long searchIdVal = 0;
+            bool isIdSearch = searchById;
+            bool idSearchValid = searchById && hasKeyword && long.TryParse(keyword.Trim(), out searchIdVal);
 
             (long reqL0, long reqL1) = BuildLabelBitmask(advanced.RequiredLabels);
             (long reqT0, long reqT1) = BuildTagBitmask(advanced.RequiredTags);
@@ -99,8 +104,8 @@ namespace LbpArchiveToolkit.Services
 
             bool hasTagsFilter = advanced.RequiredLabels.Count > 0 || advanced.RequiredTags.Count > 0 || advanced.IsTeamPick;
             bool useFtsForTags = hasTagsFilter && schema.HasTagsFtsTable && !hasKeyword;
-            bool searchContribsActive = searchContributions && hasKeyword && !isIdSearch && !isHashSearch;
-            bool searchObjectsActive = searchObjects && hasKeyword && !isIdSearch && !isHashSearch;
+            bool searchContribsActive = searchContributions && hasKeyword && !idSearchValid && !isHashSearch;
+            bool searchObjectsActive = searchObjects && hasKeyword && !idSearchValid && !isHashSearch;
             bool isFtsContext = (schema.HasFtsTable && ((hasKeyword && !isIdSearch && !isHashSearch) || useFtsForTags)) || searchContribsActive || searchObjectsActive;
             string pfx = isFtsContext ? "s." : "";
             string SafeCol(string col) => col == "NULL" ? "NULL" : $"{pfx}{col}";
@@ -112,7 +117,7 @@ namespace LbpArchiveToolkit.Services
             {
                 queryBuilder.Append("s ");
 
-                if (hasKeyword && !searchContribsActive && !searchObjectsActive)
+                if (hasKeyword && !isIdSearch && !searchContribsActive && !searchObjectsActive)
                     queryBuilder.Append("INNER JOIN slot_fts f ON s.id = f.id ");
 
                 if (useFtsForTags)
@@ -120,15 +125,22 @@ namespace LbpArchiveToolkit.Services
 
                 queryBuilder.Append("WHERE 1=1 ");
 
-                if (hasKeyword)
+                if (isIdSearch)
                 {
-                    queryBuilder.Append("AND ");
-                    if (isIdSearch)
+                    if (idSearchValid)
                     {
-                        queryBuilder.Append("s.id = @searchIdVal ");
+                        queryBuilder.Append("AND s.id = @searchIdVal ");
                         parameters.Add(new SqliteParameter("@searchIdVal", searchIdVal));
                     }
-                    else if (isHashSearch && schema.ColHash != "NULL")
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
+                }
+                else if (hasKeyword)
+                {
+                    queryBuilder.Append("AND ");
+                    if (isHashSearch && schema.ColHash != "NULL")
                     {
                         AppendHashCondition(queryBuilder, parameters, schema.ColHash, "s.", keyword);
                     }
@@ -181,8 +193,15 @@ namespace LbpArchiveToolkit.Services
                 queryBuilder.Append("WHERE 1=1 ");
                 if (isIdSearch)
                 {
-                    queryBuilder.Append($"AND {pfx}id = @searchIdVal ");
-                    parameters.Add(new SqliteParameter("@searchIdVal", searchIdVal));
+                    if (idSearchValid)
+                    {
+                        queryBuilder.Append($"AND {pfx}id = @searchIdVal ");
+                        parameters.Add(new SqliteParameter("@searchIdVal", searchIdVal));
+                    }
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
                 }
                 else if (isHashSearch && schema.ColHash != "NULL")
                 {

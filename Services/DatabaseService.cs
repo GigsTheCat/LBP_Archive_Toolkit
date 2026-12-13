@@ -135,10 +135,7 @@ namespace LbpArchiveToolkit.Services
                 await _connManager.EnsureRamDbLoadedAsync(progress, token).ConfigureAwait(false);
             }
 
-            bool hasKeyword = !string.IsNullOrWhiteSpace(keyword);
-            long searchIdVal = 0;
-            bool isIdSearch = searchById && hasKeyword && long.TryParse(keyword.Trim(), out searchIdVal);
-            bool isHashSearch = searchByHash && hasKeyword;
+            bool isHashSearch = searchByHash && !string.IsNullOrWhiteSpace(keyword);
 
             if (isHashSearch && Schema.ColHash != "NULL" && !Schema.HasHashIndex)
             {
@@ -149,7 +146,7 @@ namespace LbpArchiveToolkit.Services
 
             var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
                 Schema, keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter,
-                advanced, isIdSearch, searchIdVal, isHashSearch,
+                advanced, searchById, isHashSearch,
                 searchContributions, searchObjects, randomSingle);
 
             using var cmd = new SqliteCommand(plan.Sql, conn);

@@ -232,4 +232,71 @@ public class AssetDownloaderTests : IDisposable
 
         Assert.IsType<ExtractionResult.Error>(result);
     }
+
+    [Fact]
+    public async Task BuildAndWriteSaveDataAsync_PreservesRevisionAndGameVersionForEncryptedRootLevel()
+    {
+        // Payload length >= 0x10000 intentionally has a non-zero upper 16 bits in bytes 4..8 ("LVLe" + size)
+        // which previously tricked ParseResrcRevision into reading size as an LBP3 head.
+        const uint expectedHead = LbpConstants.REV_LBP1_MAX;
+        const ushort expectedBranchId = LbpConstants.BRANCH_LD_ID;
+        const ushort expectedBranchRev = LbpConstants.REV_LD_RESOURCES;
+
+        byte[] plaintext = new byte[0x10004];
+        BinaryPrimitives.WriteUInt32BigEndian(plaintext.AsSpan(0, 4), expectedHead);
+        BinaryPrimitives.WriteUInt32BigEndian(plaintext.AsSpan(4, 4), (uint)plaintext.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(plaintext.AsSpan(8, 2), expectedBranchId);
+        BinaryPrimitives.WriteUInt16BigEndian(plaintext.AsSpan(10, 2), expectedBranchRev);
+        Far4Crypto.XxteaEncrypt(plaintext, plaintext.Length);
+
+        byte[] encryptedRoot = new byte[8 + plaintext.Length];
+        "LVLe"u8.CopyTo(encryptedRoot);
+        BinaryPrimitives.WriteUInt32BigEndian(encryptedRoot.AsSpan(4, 4), (uint)plaintext.Length);
+        plaintext.CopyTo(encryptedRoot, 8);
+
+        string rootHash = Convert.ToHexStringLower(SHA1.HashData(encryptedRoot));
+        var resources = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [rootHash] = encryptedRoot
+        };
+
+        var lvl = new LevelItem
+        {
+            Id = 0x1A2B,
+            LevelName = "Encrypted Root Test",
+            Creator = "Tester",
+            Description = "Desc",
+            Game = "LBP1",
+            Hash = rootHash
+        };
+
+        var slotInfo = new SlotInfo
+        {
+            NpHandle = "Tester",
+            Name = "Encrypted Root Test",
+            Description = "Desc",
+            RootLevelHash = rootHash,
+            GameVersion = 1
+        };
+
+        using var client = new HttpClient(new StubHttpMessageHandler(new Dictionary<string, (HttpStatusCode, byte[]?)>()));
+        await SaveDataBuilder.BuildAndWriteSaveDataAsync(lvl, slotInfo, resources, _backupDir, client, CancellationToken.None);
+
+        Assert.Equal(1, slotInfo.GameVersion);
+
+        string[] createdDirs = Directory.GetDirectories(_backupDir);
+        string bkpDir = Assert.Single(createdDirs);
+        Assert.Contains("BCES00141LEVEL00001A2B", Path.GetFileName(bkpDir), StringComparison.Ordinal);
+
+        var (farHead, farBranchId, farBranchRev, sltHash, hashes) = Far4Archive.ReadSaveArchive(bkpDir);
+        Assert.Equal(expectedHead, farHead);
+        Assert.Equal(expectedBranchId, farBranchId);
+        Assert.Equal(expectedBranchRev, farBranchRev);
+
+        byte[] sltData = hashes[Convert.ToHexStringLower(sltHash)];
+        SltbProcessor.ParseResrcRevision(sltData, out uint sltHead, out ushort sltBranchId, out ushort sltBranchRev);
+        Assert.Equal(expectedHead, sltHead);
+        Assert.Equal(expectedBranchId, sltBranchId);
+        Assert.Equal(expectedBranchRev, sltBranchRev);
+    }
 }
