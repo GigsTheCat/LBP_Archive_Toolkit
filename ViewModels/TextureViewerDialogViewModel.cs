@@ -25,6 +25,18 @@ namespace LbpArchiveToolkit.ViewModels
         public string Title { get; set => SetProperty(ref field, value); }
         public string StatusText { get; set => SetProperty(ref field, value); } = "Loading archive...";
 
+        public bool IsLoading
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    ((IRaiseCanExecuteCommand)ExportAllCommand).RaiseCanExecuteChanged();
+                }
+            }
+        } = true;
+
         public ICommand ExportCommand { get; }
         public ICommand ExportAllCommand { get; }
         public ICommand CloseCommand { get; }
@@ -38,7 +50,7 @@ namespace LbpArchiveToolkit.ViewModels
             Title = $"TEXTURES: {levelName.ToUpper()}";
 
             ExportCommand = new RelayCommand(ExecuteExport);
-            ExportAllCommand = new AsyncRelayCommand(ExecuteExportAllAsync, onError: ex => _viewService.Alert($"Export failed:\n{ex.Message}", "Error"));
+            ExportAllCommand = new AsyncRelayCommand(ExecuteExportAllAsync, canExecute: _ => !IsLoading, onError: ex => _viewService.Alert($"Export failed:\n{ex.Message}", "Error"));
             CloseCommand = new RelayCommand(_ => RequestClose?.Invoke());
 
             _ = RunSafeAsync(LoadTexturesAsync, "TextureViewerDialogViewModel.LoadTexturesAsync", showErrorAlert: true);
@@ -91,6 +103,10 @@ namespace LbpArchiveToolkit.ViewModels
                 StatusText = "Failed to load textures.";
                 _viewService.Alert(ex.Message, "Error");
             }
+            finally
+            {
+                IsLoading = false;
+            }
         }
 
         private void ExecuteExport(object? parameter)
@@ -129,6 +145,10 @@ namespace LbpArchiveToolkit.ViewModels
 
             if (targetDir != null)
             {
+                // Snapshot on the UI thread to avoid racing with LoadTexturesAsync
+                // mutating the ObservableCollection while the background loop enumerates it.
+                var itemsToExport = Textures.ToList();
+
                 int exportedCount = 0;
                 int failedCount = 0;
 
@@ -136,7 +156,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                 await Task.Run(() =>
                 {
-                    foreach (var item in Textures)
+                    foreach (var item in itemsToExport)
                     {
                         try
                         {

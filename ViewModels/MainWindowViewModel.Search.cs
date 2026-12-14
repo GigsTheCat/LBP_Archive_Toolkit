@@ -227,9 +227,11 @@ namespace LbpArchiveToolkit.ViewModels
                     // Use a candidate pool limit (minimum 500 for good random variety, or the user's limit if larger)
                     string candidateLimit = (limitFilter == "100" || limitFilter == "200") ? "500" : limitFilter;
 
+                    var (savedIds, heartedIds, playlistLevelIds) = SnapshotLevelIdSets();
+
                     await Task.Run(async () =>
                     {
-                        await foreach (var lvl in _dbService.SearchLevelsAsync(keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, candidateLimit, _savedLevels.ToHashSet(), HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(), PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet(), _advancedCriteria, progressReporter, SearchTypeIndex == 2, SearchTypeIndex == 3, SearchTypeIndex == 4, SearchTypeIndex == 5, true, searchToken).ConfigureAwait(false))
+                        await foreach (var lvl in _dbService.SearchLevelsAsync(keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, candidateLimit, savedIds, heartedIds, playlistLevelIds, _advancedCriteria, progressReporter, SearchTypeIndex == 2, SearchTypeIndex == 3, SearchTypeIndex == 4, SearchTypeIndex == 5, true, searchToken).ConfigureAwait(false))
                         {
                             candidates.Add(lvl);
                         }
@@ -328,6 +330,18 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
+        /// <summary>
+        /// Snapshots saved/hearted/playlist level IDs. Must be called on the UI thread
+        /// before entering Task.Run: the underlying HashSet/List instances are mutated by
+        /// UI actions and are not safe to enumerate from a background thread.
+        /// </summary>
+        private (HashSet<long> Saved, HashSet<long> Hearted, HashSet<long> PlaylistLevels) SnapshotLevelIdSets()
+        {
+            return (_savedLevels.ToHashSet(),
+                    HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(),
+                    PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet());
+        }
+
         private async Task PerformLevelSearchAsync(string keyword, bool exact, bool searchDesc, int gameFilter, string? genreFilter, string? limitFilter, AdvancedSearchCriteria criteria, CancellationToken token, string statusPrefix, bool searchContributions, bool searchObjects, bool searchById, bool searchByHash)
         {
             int count = 0;
@@ -339,13 +353,15 @@ namespace LbpArchiveToolkit.ViewModels
                 if (!token.IsCancellationRequested) StatusText = status;
             });
 
+            var (savedIds, heartedIds, playlistLevelIds) = SnapshotLevelIdSets();
+
             await Task.Run(async () =>
             {
                 var buffer = new List<LevelItem>();
                 bool isAllLimit = limitFilter == "All";
                 var allResults = isAllLimit ? new List<LevelItem>() : null;
 
-                await foreach (var lvl in _dbService.SearchLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter, _savedLevels.ToHashSet(), HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(), PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet(), criteria, progressReporter, searchContributions, searchObjects, searchById, searchByHash, false, token).ConfigureAwait(false))
+                await foreach (var lvl in _dbService.SearchLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter, savedIds, heartedIds, playlistLevelIds, criteria, progressReporter, searchContributions, searchObjects, searchById, searchByHash, false, token).ConfigureAwait(false))
                 {
                     if (isAllLimit)
                     {
@@ -719,10 +735,11 @@ namespace LbpArchiveToolkit.ViewModels
                     StatusText = $"Fetching levels for {selectedUser.NpHandle}...";
                     var creatorLevels = new List<LevelItem>();
                     var progressReporter = new Progress<string>(status => StatusText = status);
+                    var (savedIds, heartedIds, playlistLevelIds) = SnapshotLevelIdSets();
 
                     await Task.Run(async () =>
                     {
-                        await foreach (var lvl in _dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", _savedLevels.ToHashSet(), HeartedLevelsManager.HeartedLevels.Select(x => x.Id).ToHashSet(), PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet(), new AdvancedSearchCriteria(), progressReporter).ConfigureAwait(false))
+                        await foreach (var lvl in _dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", savedIds, heartedIds, playlistLevelIds, new AdvancedSearchCriteria(), progressReporter).ConfigureAwait(false))
                             creatorLevels.Add(lvl);
                     });
 

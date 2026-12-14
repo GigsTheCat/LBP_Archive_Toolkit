@@ -158,11 +158,17 @@ public class LogViewerAndLogManagerTests
             var viewService = new StubViewService { ConfirmResult = true };
             var vm = new LogViewerWindowViewModel(viewService, tempDir, processor.ClearAsync);
 
+            // Wait for the constructor's initial load before erasing so the test is deterministic.
+            await vm.CurrentLoadTask;
+            Assert.Contains("initial error message", vm.LogText);
+            Assert.True(vm.CopyCommand.CanExecute(null));
+
             var eraseCmd = (AsyncRelayCommand)vm.EraseCommand;
             await eraseCmd.ExecuteAsync(null);
 
             Assert.Empty(viewService.Alerts);
             Assert.Equal("File is currently empty.", vm.LogText);
+            Assert.False(vm.CopyCommand.CanExecute(null));
             Assert.Equal(0, new FileInfo(debugLogPath).Length);
 
             processor.Enqueue("post-erase error message\n");
@@ -181,9 +187,150 @@ public class LogViewerAndLogManagerTests
             // Verify crash log erase still truncates crash_log.txt directly
             await File.WriteAllTextAsync(crashLogPath, "fatal crash");
             vm.SelectedLogIndex = 1;
+            await vm.CurrentLoadTask;
+            Assert.Equal("fatal crash", vm.LogText);
+            Assert.True(vm.CopyCommand.CanExecute(null));
             await eraseCmd.ExecuteAsync(null);
             Assert.Equal(0, new FileInfo(crashLogPath).Length);
             Assert.Equal("File is currently empty.", vm.LogText);
+            Assert.False(vm.CopyCommand.CanExecute(null));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LogQueueProcessor_DisposeAsync_FlushesQueuedMessages()
+    {
+        string tempDir = CreateTempDir();
+        string logPath = Path.Combine(tempDir, "debug_log.txt");
+
+        try
+        {
+            await using (var processor = new LogManager.LogQueueProcessor(logPath))
+            {
+                processor.Enqueue("queued one\n");
+                processor.Enqueue("queued two\n");
+                // No FlushAsync: DisposeAsync must still drain the channel.
+            }
+
+            string content = await File.ReadAllTextAsync(logPath);
+            Assert.Contains("queued one\n", content);
+            Assert.Contains("queued two\n", content);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LogViewerWindowViewModel_EraseWhileInitialLoadPending_DoesNotRestorePreEraseText()
+    {
+        string tempDir = CreateTempDir();
+        string debugLogPath = Path.Combine(tempDir, "debug_log.txt");
+
+        try
+        {
+            await File.WriteAllTextAsync(debugLogPath, "pre-erase contents");
+
+            var viewService = new StubViewService { ConfirmResult = true };
+            var vm = new LogViewerWindowViewModel(viewService, tempDir);
+
+            var eraseCmd = (AsyncRelayCommand)vm.EraseCommand;
+            // Erase immediately; do NOT await the constructor's load first. The superseded
+            // load must be cancelled and prevented from overwriting LogText afterwards.
+            await eraseCmd.ExecuteAsync(null);
+
+            await vm.CurrentLoadTask;
+
+            Assert.Equal("File is currently empty.", vm.LogText);
+            Assert.Equal(0, new FileInfo(debugLogPath).Length);
+            Assert.False(vm.CopyCommand.CanExecute(null));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LogViewerWindowViewModel_RapidSelectionSwitch_DoesNotDisplayStaleLog()
+    {
+        string tempDir = CreateTempDir();
+
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "debug_log.txt"), "debug contents");
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "crash_log.txt"), "crash contents");
+
+            var viewService = new StubViewService();
+            var vm = new LogViewerWindowViewModel(viewService, tempDir);
+
+            // Switch selections rapidly; superseded loads must not overwrite the final result.
+            vm.SelectedLogIndex = 1;
+            vm.SelectedLogIndex = 0;
+            vm.SelectedLogIndex = 1;
+            vm.SelectedLogIndex = 0;
+
+            await vm.CurrentLoadTask;
+            await Task.Delay(50);
+
+            Assert.Equal("debug contents", vm.LogText);
+            Assert.True(vm.CopyCommand.CanExecute(null));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LogViewerWindowViewModel_CopyCommand_DisabledForPlaceholderAndErrorStates()
+    {
+        string tempDir = CreateTempDir();
+
+        try
+        {
+            // Missing file: placeholder status, Copy disabled.
+            var viewService = new StubViewService();
+            var vm = new LogViewerWindowViewModel(viewService, tempDir);
+            await vm.CurrentLoadTask;
+
+            Assert.Equal("No entries have been recorded yet.", vm.LogText);
+            Assert.False(vm.HasLogContent);
+            Assert.False(vm.CopyCommand.CanExecute(null));
+            vm.Cleanup();
+
+            // Empty file: placeholder status, Copy disabled.
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "debug_log.txt"), "");
+            var vm2 = new LogViewerWindowViewModel(viewService, tempDir);
+            await vm2.CurrentLoadTask;
+
+            Assert.Equal("File is currently empty.", vm2.LogText);
+            Assert.False(vm2.CopyCommand.CanExecute(null));
+
+            // With real content, Copy is enabled.
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "debug_log.txt"), "real log lines");
+            var vm3 = new LogViewerWindowViewModel(viewService, tempDir);
+            await vm3.CurrentLoadTask;
+
+            Assert.Equal("real log lines", vm3.LogText);
+            Assert.True(vm3.CopyCommand.CanExecute(null));
         }
         finally
         {

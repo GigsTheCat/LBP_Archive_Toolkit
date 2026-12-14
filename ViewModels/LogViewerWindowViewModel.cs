@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 
@@ -12,6 +13,11 @@ namespace LbpArchiveToolkit.ViewModels
         private readonly string _logFolder;
         private readonly Func<Task>? _clearDebugLogAsync;
 
+        private readonly object _loadSync = new();
+        private CancellationTokenSource? _loadCts;
+        private long _loadGeneration;
+        private bool _isCleanedUp;
+
         public int SelectedLogIndex
         {
             get;
@@ -19,12 +25,29 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (SetProperty(ref field, value))
                 {
-                    _ = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
+                    StartLoadSelectedLogAsync();
                 }
             }
         } = 0;
 
         public string LogText { get; set => SetProperty(ref field, value); } = "Reading log file...";
+
+        public bool HasLogContent
+        {
+            get;
+            private set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    (CopyCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The active (or most recent) background load so callers and tests can await it.
+        /// </summary>
+        internal Task CurrentLoadTask { get; private set; } = Task.CompletedTask;
 
         public ICommand OpenFolderCommand { get; }
         public ICommand CopyCommand { get; }
@@ -42,26 +65,68 @@ namespace LbpArchiveToolkit.ViewModels
             _clearDebugLogAsync = clearDebugLogAsync;
 
             OpenFolderCommand = new RelayCommand(ExecuteOpenFolder);
-            CopyCommand = new RelayCommand(ExecuteCopy);
+            CopyCommand = new RelayCommand(ExecuteCopy, _ => HasLogContent);
             EraseCommand = new AsyncRelayCommand(ExecuteEraseAsync, onError: ex => _viewService.Alert($"Failed to erase file:\n{ex.Message}", "Error"));
 
-            _ = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
+            StartLoadSelectedLogAsync();
+        }
+
+        /// <summary>
+        /// Cancels any in-flight load and blocks superseded loads from updating LogText.
+        /// </summary>
+        public void Cleanup()
+        {
+            _isCleanedUp = true;
+            lock (_loadSync)
+            {
+                try { _loadCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        private Task StartLoadSelectedLogAsync()
+        {
+            var task = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
+            CurrentLoadTask = task;
+            return task;
         }
 
         private async Task LoadSelectedLogAsync()
         {
-            string fileName = SelectedLogIndex == 0 ? "debug_log.txt" : "crash_log.txt";
+            if (_isCleanedUp)
+            {
+                return;
+            }
+
+            int targetIndex = SelectedLogIndex;
+            long generation = Interlocked.Increment(ref _loadGeneration);
+
+            CancellationTokenSource cts;
+            lock (_loadSync)
+            {
+                var prev = _loadCts;
+                cts = new CancellationTokenSource();
+                _loadCts = cts;
+                prev?.Cancel();
+            }
+
+            string fileName = targetIndex == 0 ? "debug_log.txt" : "crash_log.txt";
             string filePath = Path.Combine(_logFolder, fileName);
 
-            LogText = "Reading log file...";
-
+            (bool hasContent, string text) result;
             try
             {
-                string logText = await Task.Run(() =>
+                HasLogContent = false;
+                (CopyCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+                LogText = "Reading log file...";
+
+                result = await Task.Run(() =>
                 {
+                    cts.Token.ThrowIfCancellationRequested();
+
                     if (!File.Exists(filePath))
                     {
-                        return "No entries have been recorded yet.";
+                        return (false, "No entries have been recorded yet.");
                     }
 
                     try
@@ -69,20 +134,38 @@ namespace LbpArchiveToolkit.ViewModels
                         // Opens the stream safely allowing other active threads to write without triggering crash errors
                         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                         using var sr = new StreamReader(fs, Encoding.UTF8);
-                        return sr.ReadToEnd();
+                        return (true, sr.ReadToEnd());
                     }
                     catch (Exception ex)
                     {
-                        return $"Failed to read file:\n{ex.Message}";
+                        return (false, $"Failed to read file:\n{ex.Message}");
                     }
-                });
-
-                LogText = string.IsNullOrWhiteSpace(logText) ? "File is currently empty." : logText;
+                }, cts.Token);
             }
-            catch (Exception ex)
+            catch (OperationCanceledException)
             {
-                LogText = $"An error occurred: {ex.Message}";
+                // Superseded by a newer load or shut down; do not overwrite LogText.
+                return;
             }
+            finally
+            {
+                lock (_loadSync)
+                {
+                    if (ReferenceEquals(_loadCts, cts))
+                    {
+                        _loadCts = null;
+                    }
+                }
+                cts.Dispose();
+            }
+
+            if (_isCleanedUp || generation != Volatile.Read(ref _loadGeneration) || SelectedLogIndex != targetIndex)
+            {
+                return;
+            }
+
+            HasLogContent = result.hasContent && !string.IsNullOrWhiteSpace(result.text);
+            LogText = result.hasContent && string.IsNullOrWhiteSpace(result.text) ? "File is currently empty." : result.text;
         }
 
         private void ExecuteOpenFolder(object? parameter)
@@ -106,13 +189,15 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void ExecuteCopy(object? parameter)
         {
+            if (!HasLogContent || string.IsNullOrEmpty(LogText))
+            {
+                return;
+            }
+
             try
             {
-                if (!string.IsNullOrEmpty(LogText))
-                {
-                    _viewService.SetClipboardText(LogText);
-                    _viewService.Alert("Log contents copied to clipboard.", "Success");
-                }
+                _viewService.SetClipboardText(LogText);
+                _viewService.Alert("Log contents copied to clipboard.", "Success");
             }
             catch (Exception ex)
             {
@@ -122,8 +207,9 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ExecuteEraseAsync(object? parameter)
         {
-            string logName = SelectedLogIndex == 0 ? "Debug Log" : "Crash Log";
-            string fileName = SelectedLogIndex == 0 ? "debug_log.txt" : "crash_log.txt";
+            int targetIndex = SelectedLogIndex;
+            string logName = targetIndex == 0 ? "Debug Log" : "Crash Log";
+            string fileName = targetIndex == 0 ? "debug_log.txt" : "crash_log.txt";
             string filePath = Path.Combine(_logFolder, fileName);
 
             bool confirm = _viewService.Confirm($"Are you sure you want to erase the {logName}? This action cannot be undone.", "Erase Log File");
@@ -131,7 +217,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 try
                 {
-                    if (SelectedLogIndex == 0 && _clearDebugLogAsync != null)
+                    if (targetIndex == 0 && _clearDebugLogAsync != null)
                     {
                         if (File.Exists(filePath))
                         {
@@ -150,7 +236,13 @@ namespace LbpArchiveToolkit.ViewModels
                         });
                     }
 
-                    await LoadSelectedLogAsync();
+                    if (_isCleanedUp)
+                    {
+                        return;
+                    }
+
+                    // Cancels/supersedes any load still in flight so it cannot restore pre-erase contents.
+                    await StartLoadSelectedLogAsync();
                 }
                 catch (Exception ex)
                 {

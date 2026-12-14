@@ -63,6 +63,8 @@ public partial class App : Application
     {
         ReleaseSingleInstanceMutex(ref _instanceMutex, ref _ownsMutex);
 
+        LogManager.Shutdown();
+
         base.OnExit(e);
     }
 
@@ -101,19 +103,37 @@ public static class LogManager
 {
     private static readonly string AppDataFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit");
     private static readonly string LogPath = Path.Combine(AppDataFolder, "debug_log.txt");
-    private static readonly LogQueueProcessor _processor = new(LogPath);
+    // Lazily created so shutting down without logging anything never touches the log file or a processor task.
+    private static readonly Lazy<LogQueueProcessor> _processor = new(() => new LogQueueProcessor(LogPath));
 
     public static void Log(string context, Exception ex)
     {
         try
         {
             string logMessage = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ERROR in {context}: {ex.GetType().Name} - {ex.Message}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}{Environment.NewLine}";
-            _processor.Enqueue(logMessage);
+            _processor.Value.Enqueue(logMessage);
         }
         catch { }
     }
 
-    internal static Task ClearDebugLogAsync() => _processor.ClearAsync();
+    /// <summary>
+    /// Flushes and disposes the log processor so entries enqueued just before exit are not lost.
+    /// </summary>
+    internal static void Shutdown()
+    {
+        if (!_processor.IsValueCreated)
+        {
+            return;
+        }
+
+        try
+        {
+            _processor.Value.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+        }
+        catch { }
+    }
+
+    internal static Task ClearDebugLogAsync() => _processor.Value.ClearAsync();
 
     internal sealed class LogQueueProcessor : IAsyncDisposable
     {

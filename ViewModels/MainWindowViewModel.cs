@@ -353,17 +353,22 @@ namespace LbpArchiveToolkit.ViewModels
                     return ids;
                 });
 
-                bool needsUpdate = false;
-                foreach (var id in discoveredIds)
+                // Post mutations back to the UI thread: LoadDataAsync's continuation is not
+                // marshaled, and _savedLevels/SavedLevelsManager are shared with UI-thread callers.
+                await _viewService.InvokeOnUIThreadAsync(() =>
                 {
-                    _savedLevels.Add(id);
-                    if (!SavedLevelsManager.Contains(id.ToString()))
+                    bool needsUpdate = false;
+                    foreach (var id in discoveredIds)
                     {
-                        SavedLevelsManager.SavedLevels.Add(id.ToString());
-                        needsUpdate = true;
+                        _savedLevels.Add(id);
+                        if (!SavedLevelsManager.Contains(id.ToString()))
+                        {
+                            SavedLevelsManager.SavedLevels.Add(id.ToString());
+                            needsUpdate = true;
+                        }
                     }
-                }
-                if (needsUpdate) SavedLevelsManager.Save();
+                    if (needsUpdate) SavedLevelsManager.Save();
+                });
             }
 
             if (isStartup && ConfigManager.LastSearch != null)
