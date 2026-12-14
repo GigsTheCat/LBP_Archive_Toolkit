@@ -58,7 +58,7 @@ namespace LbpArchiveToolkit.ViewModels
         }
     }
 
-    public partial class MainWindowViewModel : ViewModelBase
+    public partial class MainWindowViewModel : ViewModelBase, IDisposable
     {
         private readonly IViewService _viewService;
         private DatabaseService _dbService;
@@ -72,6 +72,66 @@ namespace LbpArchiveToolkit.ViewModels
         private CancellationTokenSource? _detailsCts;
         private long _currentIconRequestId = -1;
         private bool _isExtracting;
+
+        // Set once teardown begins (SaveState(isShuttingDown: true)) so in-flight/detail operations
+        // cannot start new background DB work against the service that is about to be disposed.
+        private volatile bool _isShuttingDown = false;
+
+        // CTS lifecycle helpers: callers cancel the previous CTS when replacing it, but never
+        // dispose it. The owning operation disposes its own CTS in its finally block, only after
+        // every await that observes its token has finished. Disposing a CTS while an unwinding
+        // background task still touches its token throws ObjectDisposedException inside
+        // CancellationTokenSource.CreateLinkedTokenSource (e.g. DatabaseConnectionManager).
+        // ReplaceCts/ReleaseCts/CancelCts and the protecting lock are inherited from ViewModelBase
+        // and shared with the child window ViewModels.
+
+        private Task[] SnapshotActiveDbTasks()
+        {
+            lock (CtsLock) return _activeDbTasks.ToArray();
+        }
+
+        private void CancelAllCts()
+        {
+            CancelCts(ref _searchCts);
+            CancelCts(ref _iconCts);
+            CancelCts(ref _detailsCts);
+            CancelCts(ref _autocompleteCts);
+            CancelCts(ref _batchDownloadCts);
+        }
+
+        // Registers an in-flight background DB operation. The returned completion callback must be
+        // invoked from the operation's finally block, after its last code that could touch the
+        // DatabaseService, so RefreshDatabaseService/SaveState can safely dispose the old service.
+        // Every overlapping operation is tracked independently; completion order doesn't matter.
+        private Action BeginDbTracking()
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (CtsLock) _activeDbTasks.Add(tcs.Task);
+            return () =>
+            {
+                lock (CtsLock) _activeDbTasks.Remove(tcs.Task);
+                tcs.TrySetResult();
+            };
+        }
+
+        private void DisposeDbServiceWhenIdle(DatabaseService oldDb, Task[] pendingTasks)
+        {
+            _ = DisposeDatabaseWhenIdleAsync(oldDb, pendingTasks);
+        }
+
+        private static async Task DisposeDatabaseWhenIdleAsync(DatabaseService db, Task[] pendingTasks)
+        {
+            try
+            {
+                if (pendingTasks.Length > 0)
+                    await Task.WhenAll(pendingTasks).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Superseded/cancelled operations are expected here; dispose regardless.
+            }
+            db.Dispose();
+        }
 
         public bool IsExtracting
         {
@@ -116,43 +176,58 @@ namespace LbpArchiveToolkit.ViewModels
         public bool IsAutocompleteOpen { get; set => SetProperty(ref field, value); }
 
         private CancellationTokenSource? _autocompleteCts;
-        private readonly List<DatabaseService.AutoCompleteResult> _suggestionBuffer = new(10);
 
-        private async Task TriggerAutocompleteAsync(string query)
+        internal async Task TriggerAutocompleteAsync(string query)
         {
-            if (_isApplyingState || !ConfigManager.EnableAutocomplete) return;
-
-            if (_autocompleteCts != null)
+            if (_isApplyingState || _isShuttingDown || !ConfigManager.EnableAutocomplete)
             {
-                _autocompleteCts.Cancel();
-                _autocompleteCts.Dispose();
-                _autocompleteCts = null;
+                CancelCts(ref _autocompleteCts);
+                return;
             }
-            
+
             IsAutocompleteOpen = false;
 
-            if (string.IsNullOrWhiteSpace(query) || query.Length < 2) return;
+            if (string.IsNullOrWhiteSpace(query) || query.Length < 2)
+            {
+                CancelCts(ref _autocompleteCts);
+                return;
+            }
             
             // Only trigger autocomplete for standard Level (0) and Creator (1) searches
-            if (SearchTypeIndex != 0 && SearchTypeIndex != 1) return;
+            if (SearchTypeIndex != 0 && SearchTypeIndex != 1)
+            {
+                CancelCts(ref _autocompleteCts);
+                return;
+            }
 
-            _autocompleteCts = new CancellationTokenSource();
-            var token = _autocompleteCts.Token;
+            var acCts = ReplaceCts(ref _autocompleteCts);
+            var dbService = _dbService;
+            // Capture UI state before crossing onto the thread pool.
+            bool isUserSearch = SearchTypeIndex == 1;
+            // Track this run so RefreshDatabaseService/SaveState never dispose the DatabaseService
+            // while a request is still unwinding.
+            var completeAutocompleteTracking = BeginDbTracking();
 
             try
             {
-                await Task.Delay(300, token).ConfigureAwait(false); // Debounce to prevent rapid-fire queries
+                var token = acCts.Token; // Debounce to prevent rapid-fire queries
+                await Task.Delay(300, token).ConfigureAwait(false);
+
+                // Per-invocation buffer so overlapping invocations can't race on shared state.
+                var suggestionBuffer = new List<DatabaseService.AutoCompleteResult>(10);
+                await dbService.GetAutocompleteSuggestionsAsync(query, isUserSearch, suggestionBuffer, token).ConfigureAwait(false);
                 
-                await _dbService.GetAutocompleteSuggestionsAsync(query, SearchTypeIndex == 1, _suggestionBuffer, token).ConfigureAwait(false);
-                
-                if (!token.IsCancellationRequested && _suggestionBuffer.Count > 0)
+                if (!token.IsCancellationRequested && suggestionBuffer.Count > 0)
                 {
-                    _viewService.InvokeOnUIThread(() =>
+                    // Async dispatch: a synchronous Dispatcher.Invoke here would stall this
+                    // background continuation while the UI thread waits on other shutdown work.
+                    await _viewService.InvokeOnUIThreadAsync(() =>
                     {
+                        if (token.IsCancellationRequested) return;
                         // Object Pooling: Update existing items instead of clearing/re-adding
-                        for (int i = 0; i < _suggestionBuffer.Count; i++)
+                        for (int i = 0; i < suggestionBuffer.Count; i++)
                         {
-                            var result = _suggestionBuffer[i];
+                            var result = suggestionBuffer[i];
                             if (i < AutocompleteSuggestions.Count)
                             {
                                 var existingItem = AutocompleteSuggestions[i];
@@ -172,7 +247,7 @@ namespace LbpArchiveToolkit.ViewModels
                         }
 
                         // Trim excess pooled items if the new result size is smaller
-                        while (AutocompleteSuggestions.Count > _suggestionBuffer.Count)
+                        while (AutocompleteSuggestions.Count > suggestionBuffer.Count)
                         {
                             AutocompleteSuggestions.RemoveAt(AutocompleteSuggestions.Count - 1);
                         }
@@ -182,9 +257,17 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             }
             catch (OperationCanceledException) { }
+            // TOCTOU guard: the DB file may be deleted between GetAutocompleteSuggestionsAsync's
+            // File.Exists check and OpenConnectionAsync; exit cleanly without logging noise.
+            catch (FileNotFoundException) { }
             catch (Exception ex)
             {
                 LogManager.Log("MainWindowViewModel.TriggerAutocompleteAsync", ex);
+            }
+            finally
+            {
+                ReleaseCts(ref _autocompleteCts, acCts);
+                completeAutocompleteTracking();
             }
         }
 
@@ -280,6 +363,14 @@ namespace LbpArchiveToolkit.ViewModels
 
         private bool _showingLbp1Tags = false;
 
+        // In-flight background DB operations. Used by RefreshDatabaseService/SaveState to defer
+        // disposing the DatabaseService until no query can observe it anymore. A set (not single
+        // slots per operation kind) so a superseded operation finishing first cannot clobber the
+        // tracking of one that is still running.
+        private readonly HashSet<Task> _activeDbTasks = new();
+
+        private CancellationTokenSource? _batchDownloadCts;
+
         // User Details Properties
         public UserItem? SelectedUser
         {
@@ -315,10 +406,16 @@ namespace LbpArchiveToolkit.ViewModels
         private AdvancedSearchCriteria _advancedCriteria = new();
         private bool _isApplyingState = false;
 
-        public MainWindowViewModel(IViewService viewService) : base(viewService)
+        public MainWindowViewModel(IViewService viewService) : this(viewService, ConfigManager.DatabasePath)
+        {
+        }
+
+        // Test seam: allows regression tests to point the view model at a temporary database
+        // without mutating the global ConfigManager.DatabasePath.
+        internal MainWindowViewModel(IViewService viewService, string dbPath) : base(viewService)
         {
             _viewService = viewService;
-            _dbService = new DatabaseService(ConfigManager.DatabasePath);
+            _dbService = new DatabaseService(dbPath);
 
             InitializeCommands();
         }
@@ -375,12 +472,11 @@ namespace LbpArchiveToolkit.ViewModels
                 _ = RunSafeAsync(() => ApplySearchStateAsync(ConfigManager.LastSearch), "MainWindowViewModel.ApplySearchStateAsync");
         }
 
-        public void SaveState()
+        public void SaveState(bool isShuttingDown = false)
         {
-            if (_searchCts != null) { _searchCts.Cancel(); _searchCts.Dispose(); _searchCts = null; }
-            if (_iconCts != null) { _iconCts.Cancel(); _iconCts.Dispose(); _iconCts = null; }
-            if (_detailsCts != null) { _detailsCts.Cancel(); _detailsCts.Dispose(); _detailsCts = null; }
-            if (_autocompleteCts != null) { _autocompleteCts.Cancel(); _autocompleteCts.Dispose(); _autocompleteCts = null; }
+            // Cancel in-flight operations without disposing their CTSs; each owning operation
+            // disposes its own CTS as it unwinds.
+            CancelAllCts();
 
             if (_currentSearch != null)
             {
@@ -393,21 +489,105 @@ namespace LbpArchiveToolkit.ViewModels
             }
 
             ConfigManager.SaveConfig();
-            _dbService.Dispose();
+
+            if (isShuttingDown)
+            {
+                // Teardown: keep the current service and only defer its disposal. Allocating a
+                // replacement connection just to drop it at process exit would be wasted work.
+                _isShuttingDown = true;
+                DisposeDbServiceWhenIdle(_dbService, SnapshotActiveDbTasks());
+                return;
+            }
+
+            var dbToDispose = _dbService;
+            _dbService = new DatabaseService(ConfigManager.DatabasePath);
+
+            // Defer disposal until a still-unwinding search/detail fetch has stopped using the
+            // old DatabaseService, so connections are not torn down under an active query.
+            DisposeDbServiceWhenIdle(dbToDispose, SnapshotActiveDbTasks());
         }
 
         public void RefreshDatabaseService()
         {
-            _dbService.Dispose();
+            if (_isShuttingDown) return; // no new DB work once teardown has begun
+
+            // Invalidate any in-flight search/detail/autocomplete results and stop them touching
+            // the database connection.
+            CancelCts(ref _searchCts);
+            CancelCts(ref _detailsCts);
+            CancelCts(ref _autocompleteCts);
+            _searchGeneration++;
+            Interlocked.Increment(ref _currentIconRequestId);
+            IsSearching = false;
+            IsProgressVisible = false;
+            IsProgressIndeterminate = false;
+
+            var oldDb = _dbService;
+            var pendingTasks = SnapshotActiveDbTasks();
             _dbService = new DatabaseService(ConfigManager.DatabasePath);
+            DisposeDbServiceWhenIdle(oldDb, pendingTasks);
+
             foreach (var item in ResultsList) item.IsObjectOrigin = null;
             if (SelectedLevel != null) _ = RunSafeAsync(UpdateLevelDetailsAsync, "MainWindowViewModel.RefreshDatabaseService.UpdateLevelDetailsAsync");
             OnPropertyChanged(nameof(IsContributorsVisible));
             OnPropertyChanged(nameof(IsObjectContributorsVisible));
             OnPropertyChanged(nameof(HasCompletionData));
+            OnPropertyChanged(nameof(HasCommunityLabels));
+            OnPropertyChanged(nameof(HasExtendedSlotProperties));
             OnPropertyChanged(nameof(LevelCreatorText));
             OnPropertyChanged(nameof(LevelStatsText));
             _ = LoadDataAsync();
+        }
+
+        public void Dispose()
+        {
+            _isShuttingDown = true;
+            CancelAllCts();
+
+            var pendingTasks = SnapshotActiveDbTasks();
+            if (pendingTasks.Length > 0 && IsOnDispatcherThread())
+            {
+                // Never block the UI thread here: tracked operations may be posted to the UI
+                // dispatcher (e.g. search/autocomplete result marshaling), so a synchronous
+                // .Wait() would deadlock until the timeout while those callbacks can't run.
+                DisposeDbServiceWhenIdle(_dbService, pendingTasks);
+                return;
+            }
+
+            // Cancelled operations only unwind after their next token checkpoint, so give them a
+            // bounded chance to finish before disposing the connection. This keeps a direct
+            // Dispose() (without a prior SaveState()/RefreshDatabaseService()) from tearing the
+            // database down under a still-unwinding query.
+            if (pendingTasks.Length > 0)
+            {
+                try { Task.WhenAll(pendingTasks).Wait(TimeSpan.FromSeconds(10)); }
+                catch { /* cancelled or timed out; dispose anyway */ }
+            }
+
+            _dbService.Dispose();
+        }
+
+        // True when disposing on a WPF dispatcher thread (where a blocking Wait can deadlock
+        // pending dispatcher callbacks). DispatcherSynchronizationContext lives in
+        // PresentationFramework, so the type is resolved reflectively to keep this check safe
+        // in non-WPF contexts.
+        private static bool IsOnDispatcherThread()
+        {
+            if (System.Threading.SynchronizationContext.Current
+                is System.Windows.Threading.DispatcherSynchronizationContext)
+                return true;
+
+            var app = System.Windows.Application.Current;
+            if (app != null)
+            {
+                try
+                {
+                    return System.Windows.Threading.Dispatcher.CurrentDispatcher.CheckAccess();
+                }
+                catch (Exception) { return false; }
+            }
+
+            return false;
         }
 
         public void RefreshHeartStates()

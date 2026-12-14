@@ -149,17 +149,13 @@ namespace LbpArchiveToolkit.ViewModels
                 IconScale = selected.IsSubLevel ? 0.85 : 1.0;
 
                 long expectedRequestId = Interlocked.Increment(ref _currentIconRequestId);
-                if (_iconCts != null)
-                {
-                    _iconCts.Cancel();
-                    _iconCts.Dispose();
-                }
-                _iconCts = new CancellationTokenSource();
 
-                await LoadIconAsync(selected.IconHash, _iconCts.Token, expectedRequestId, selected.IsLocked);
+                await LoadIconAsync(selected.IconHash, expectedRequestId, selected.IsLocked);
             }
             else
             {
+                // Cancel any in-flight icon fetch without disposing it; the owning call disposes its own CTS.
+                CancelCts(ref _iconCts);
                 LevelTitle = "";
                 LevelCreator = "";
                 LevelDescription = "";
@@ -170,21 +166,43 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task LoadIconAsync(string? hash, CancellationToken token, long expectedRequestId, bool isLocked)
+        private async Task LoadIconAsync(string? hash, long expectedRequestId, bool isLocked)
         {
             IconSource = null;
 
             if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
             {
+                // No icon for this selection; stop any in-flight fetch from a previously selected level.
+                // Cancel-only: the owning call disposes its own CTS as it unwinds.
+                CancelCts(ref _iconCts);
                 IconStatusText = "No Icon Available";
                 return;
             }
 
             IconStatusText = "Loading Icon...";
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+            // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
+            var iconCts = ReplaceCts(ref _iconCts);
+            var token = iconCts.Token;
+            bool isCancelled = false;
+            object? bmp;
 
-            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
+            try
+            {
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+                isCancelled = token.IsCancellationRequested;
+            }
+            catch (OperationCanceledException)
+            {
+                isCancelled = true;
+                return;
+            }
+            finally
+            {
+                ReleaseCts(ref _iconCts, iconCts);
+            }
+
+            if (_isCleanedUp || _currentIconRequestId != expectedRequestId || isCancelled) return;
 
             if (bmp != null)
             {
@@ -328,45 +346,53 @@ namespace LbpArchiveToolkit.ViewModels
                     
                     if (_isCleanedUp) return;
 
-                    _importCts?.Cancel();
-                    _importCts?.Dispose();
-                    _importCts = new CancellationTokenSource();
-                    var token = _importCts.Token;
+                    // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
+                    var importCts = ReplaceCts(ref _importCts);
+                    var token = importCts.Token;
+                    bool isCancelled = false;
 
-                    var newPlaylist = new Playlist { Id = Guid.NewGuid().ToString(), Name = name };
-                    var dbService = _viewService.DatabaseService;
-
-                    var ids = new List<long>(count);
-                    for (int i = 0; i < count; i++)
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        ids.Add(reader.Read7BitEncodedInt64());
-                    }
+                        var newPlaylist = new Playlist { Id = Guid.NewGuid().ToString(), Name = name };
+                        var dbService = _viewService.DatabaseService;
 
-                    var levelMap = await dbService.GetLevelsByIdsAsync(ids, token);
-                    var fetchedLevels = new List<LevelItem>(ids.Count);
-                    foreach (long id in ids)
-                    {
-                        if (levelMap.TryGetValue(id, out var lvl))
+                        var ids = new List<long>(count);
+                        for (int i = 0; i < count; i++)
                         {
-                            fetchedLevels.Add(lvl);
+                            token.ThrowIfCancellationRequested();
+                            ids.Add(reader.Read7BitEncodedInt64());
                         }
+
+                        var levelMap = await dbService.GetLevelsByIdsAsync(ids, token);
+                        var fetchedLevels = new List<LevelItem>(ids.Count);
+                        foreach (long id in ids)
+                        {
+                            if (levelMap.TryGetValue(id, out var lvl))
+                            {
+                                fetchedLevels.Add(lvl);
+                            }
+                        }
+
+                        isCancelled = token.IsCancellationRequested;
+                        if (_isCleanedUp || isCancelled) return;
+
+                        if (fetchedLevels.Count == 0)
+                        {
+                            _viewService.Alert("No valid levels could be found in the database for this share code.", "Import Failed");
+                            return;
+                        }
+
+                        newPlaylist.Levels.AddRange(fetchedLevels);
+                        PlaylistsManager.AddPlaylist(newPlaylist);
+                        Playlists.Add(newPlaylist);
+                        SelectedPlaylist = newPlaylist;
+
+                        _viewService.Alert($"Successfully imported playlist '{newPlaylist.Name}' with {fetchedLevels.Count} level(s)!", "Success");
                     }
-
-                    if (_isCleanedUp || token.IsCancellationRequested) return;
-
-                    if (fetchedLevels.Count == 0)
+                    finally
                     {
-                        _viewService.Alert("No valid levels could be found in the database for this share code.", "Import Failed");
-                        return;
+                        ReleaseCts(ref _importCts, importCts);
                     }
-
-                    newPlaylist.Levels.AddRange(fetchedLevels);
-                    PlaylistsManager.AddPlaylist(newPlaylist);
-                    Playlists.Add(newPlaylist);
-                    SelectedPlaylist = newPlaylist;
-                    
-                    _viewService.Alert($"Successfully imported playlist '{newPlaylist.Name}' with {fetchedLevels.Count} level(s)!", "Success");
                 }
                 catch (OperationCanceledException)
                 {
@@ -508,18 +534,9 @@ namespace LbpArchiveToolkit.ViewModels
         public void Cleanup()
         {
             _isCleanedUp = true;
-            if (_iconCts != null)
-            {
-                _iconCts.Cancel();
-                _iconCts.Dispose();
-                _iconCts = null;
-            }
-            if (_importCts != null)
-            {
-                _importCts.Cancel();
-                _importCts.Dispose();
-                _importCts = null;
-            }
+            // Cancel-only: the owning operations dispose their own CTSs as they unwind.
+            CancelCts(ref _iconCts);
+            CancelCts(ref _importCts);
         }
     }
 }

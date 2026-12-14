@@ -107,6 +107,12 @@ namespace LbpArchiveToolkit.Services
                 }
             }
 
+            // Prevent SQLite from silently opening an anonymous temp database on an empty
+            // Data Source= string or failing with a generic SqliteException (Error 14) when the
+            // database file is missing or deleted mid-session.
+            if (string.IsNullOrWhiteSpace(_dbPath) || !File.Exists(_dbPath))
+                throw new FileNotFoundException($"Could not find '{_dbPath}'");
+
             conn = new SqliteConnection(_readOnlyConnString);
             try
             {
@@ -130,12 +136,19 @@ namespace LbpArchiveToolkit.Services
                 if (_keepAliveMemConn != null && Volatile.Read(ref _disposed) == 0) return;
             }
 
+            // Check before touching _disposeCts so an already-cancelled caller can bail out
+            // early without registering a callback on this CTS.
+            token.ThrowIfCancellationRequested();
+
             Interlocked.Increment(ref _ramLoadUsers);
             try
             {
                 if (Volatile.Read(ref _disposed) != 0)
                     throw new OperationCanceledException(token);
 
+                // Defensive: bail out before CreateLinkedTokenSource registers a callback on the
+                // caller's token. (CreateLinkedTokenSource throws ObjectDisposedException if the
+                // caller CTS was disposed while this call was being entered.)
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
                 var linkedToken = linkedCts.Token;
 

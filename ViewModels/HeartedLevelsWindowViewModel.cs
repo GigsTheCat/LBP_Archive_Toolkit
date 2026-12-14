@@ -129,17 +129,13 @@ namespace LbpArchiveToolkit.ViewModels
                 IconScale = selected.IsSubLevel ? 0.85 : 1.0;
 
                 long expectedRequestId = Interlocked.Increment(ref _currentIconRequestId);
-                if (_iconCts != null)
-                {
-                    _iconCts.Cancel();
-                    _iconCts.Dispose();
-                }
-                _iconCts = new CancellationTokenSource();
 
-                await LoadIconAsync(selected.IconHash, _iconCts.Token, expectedRequestId, selected.IsLocked);
+                await LoadIconAsync(selected.IconHash, expectedRequestId, selected.IsLocked);
             }
             else
             {
+                // Cancel any in-flight icon fetch without disposing it; the owning call disposes its own CTS.
+                CancelCts(ref _iconCts);
                 LevelTitle = "";
                 LevelDescription = "";
                 LevelCreator = "";
@@ -152,21 +148,43 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task LoadIconAsync(string? hash, CancellationToken token, long expectedRequestId, bool isLocked)
+        private async Task LoadIconAsync(string? hash, long expectedRequestId, bool isLocked)
         {
             IconSource = null;
 
             if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
             {
+                // No icon for this selection; stop any in-flight fetch from a previously selected level.
+                // Cancel-only: the owning call disposes its own CTS as it unwinds.
+                CancelCts(ref _iconCts);
                 IconStatusText = "No Icon Available";
                 return;
             }
 
             IconStatusText = "Loading Icon...";
 
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+            // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
+            var iconCts = ReplaceCts(ref _iconCts);
+            var token = iconCts.Token;
+            bool isCancelled = false;
+            object? bmp;
 
-            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
+            try
+            {
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+                isCancelled = token.IsCancellationRequested;
+            }
+            catch (OperationCanceledException)
+            {
+                isCancelled = true;
+                return;
+            }
+            finally
+            {
+                ReleaseCts(ref _iconCts, iconCts);
+            }
+
+            if (_isCleanedUp || _currentIconRequestId != expectedRequestId || isCancelled) return;
 
             if (bmp != null)
             {
@@ -239,12 +257,8 @@ namespace LbpArchiveToolkit.ViewModels
         public void Cleanup()
         {
             _isCleanedUp = true;
-            if (_iconCts != null)
-            {
-                _iconCts.Cancel();
-                _iconCts.Dispose();
-                _iconCts = null;
-            }
+            // Cancel-only: the owning operation disposes its own CTS as it unwinds.
+            CancelCts(ref _iconCts);
         }
     }
 }

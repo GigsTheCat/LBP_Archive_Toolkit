@@ -267,6 +267,35 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchUsersAsync_ExactMatch_ReturnsOnlyExactHandle()
+    {
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            // Impostors that would win a LIKE '%keyword%' exact lookup because of their heartCount.
+            cmd.CommandText = """
+                INSERT INTO user VALUES ('xCreatorBeta', '01020304', 9000, 0, 0, 0);
+                INSERT INTO user VALUES ('CreatorBetaFan', '01020304', 9500, 0, 0, 0);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var db = new DatabaseService(_dbPath);
+
+        var exact = await db.SearchUsersAsync("CreatorBeta", exact: true, "1");
+        var user = Assert.Single(exact);
+        Assert.Equal("CreatorBeta", user.NpHandle);
+
+        // Exact matching is case-insensitive.
+        var caseInsensitive = await db.SearchUsersAsync("creatorBETA", exact: true, "1");
+        Assert.Equal("CreatorBeta", Assert.Single(caseInsensitive).NpHandle);
+
+        // Non-existent handles return nothing instead of substring matches.
+        Assert.Empty(await db.SearchUsersAsync("no_such_handle", exact: true, "1"));
+    }
+
+    [Fact]
     public async Task UserContributorAndAutocompleteQueries_ReturnExpectedData()
     {
         using var db = new DatabaseService(_dbPath);
@@ -290,5 +319,33 @@ public class DatabaseServiceTests : IDisposable
         await db.GetAutocompleteSuggestionsAsync("Bion", isUserSearch: false, suggestions);
         Assert.Single(suggestions);
         Assert.Equal("1", suggestions[0].QueryText);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetAutocompleteSuggestionsAsync_MissingOrEmptyDatabase_ReturnsEmptyWithoutThrowing(bool isUserSearch)
+    {
+        // Nonexistent database file must return silently instead of throwing.
+        using (var db = new DatabaseService(Path.Combine(_tempDir, "missing.db")))
+        {
+            var buffer = new List<DatabaseService.AutoCompleteResult>
+            {
+                new("stale suggestion", "stale", isUserSearch ? 1 : 4)
+            };
+            await db.GetAutocompleteSuggestionsAsync("Bio", isUserSearch, buffer);
+            Assert.Empty(buffer);
+        }
+
+        // Empty-path configuration must also return silently.
+        using (var db = new DatabaseService(""))
+        {
+            var buffer = new List<DatabaseService.AutoCompleteResult>
+            {
+                new("stale suggestion", "stale", isUserSearch ? 1 : 4)
+            };
+            await db.GetAutocompleteSuggestionsAsync("Bio", isUserSearch, buffer);
+            Assert.Empty(buffer);
+        }
     }
 }

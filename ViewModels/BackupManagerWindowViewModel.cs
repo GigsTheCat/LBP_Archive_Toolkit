@@ -49,6 +49,7 @@ namespace LbpArchiveToolkit.ViewModels
             (EditCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (DeleteCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (MoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ChangeDirCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         public string StatusText { get; set => SetProperty(ref field, value); } = "Ready.";
@@ -75,9 +76,9 @@ namespace LbpArchiveToolkit.ViewModels
 
             ViewTexturesCommand = new RelayCommand(ExecuteViewTextures, CanExecuteEdit);
             EditCommand = new AsyncRelayCommand(ExecuteEditAsync, CanExecuteEdit, ex => _viewService.Alert($"Failed to update backup:\n{ex.Message}", "Error"));
-            DeleteCommand = new RelayCommand(ExecuteDelete, CanExecuteMultipleAction);
-            MoveCommand = new RelayCommand(ExecuteMove, CanExecuteMultipleAction);
-            ChangeDirCommand = new RelayCommand(ExecuteChangeDir);
+            DeleteCommand = new AsyncRelayCommand(ExecuteDeleteAsync, CanExecuteMultipleAction, ex => _viewService.Alert($"Failed to delete backup(s):\n{ex.Message}", "Error"));
+            MoveCommand = new AsyncRelayCommand(ExecuteMoveAsync, CanExecuteMultipleAction, ex => _viewService.Alert($"Failed to move backup(s):\n{ex.Message}", "Error"));
+            ChangeDirCommand = new RelayCommand(ExecuteChangeDir, _ => !_isBusy);
 
             _ = RunSafeAsync(LoadBackupsAsync, "BackupManagerWindowViewModel.LoadBackupsAsync", showErrorAlert: true);
         }
@@ -181,13 +182,10 @@ namespace LbpArchiveToolkit.ViewModels
 
                 if (!selected.IsLocked.HasValue)
                 {
-                    if (_sltCts != null)
-                    {
-                        _sltCts.Cancel();
-                        _sltCts.Dispose();
-                    }
-                    _sltCts = new CancellationTokenSource();
-                    var token = _sltCts.Token;
+                    // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
+                    var sltCts = ReplaceCts(ref _sltCts);
+                    var token = sltCts.Token;
+                    bool isCancelled = false;
 
                     try
                     {
@@ -204,7 +202,8 @@ namespace LbpArchiveToolkit.ViewModels
                             }
                         }, token);
 
-                        if (!token.IsCancellationRequested)
+                        isCancelled = token.IsCancellationRequested;
+                        if (!isCancelled && !_isCleanedUp && SelectedBackup == selected)
                         {
                             selected.IsLocked = isLocked;
                             selected.IsSubLevel = isSubLevel;
@@ -215,15 +214,21 @@ namespace LbpArchiveToolkit.ViewModels
                             OnPropertyChanged(nameof(SelectedBackup)); // Triggers multi-converter UI refresh
                         }
                     }
-                    catch (OperationCanceledException) { }
+                    catch (OperationCanceledException) { isCancelled = true; }
                     catch (Exception ex)
                     {
                         LogManager.Log("BackupManagerWindowViewModel.UpdateSelectionDetailsAsync", ex);
+                    }
+                    finally
+                    {
+                        ReleaseCts(ref _sltCts, sltCts);
                     }
                 }
             }
             else
             {
+                // Cancel any in-flight SLT read without disposing it; the owning call disposes its own CTS.
+                CancelCts(ref _sltCts);
                 LevelTitle = "";
                 LevelDescription = "";
                 IconSource = null;
@@ -349,8 +354,9 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private void ExecuteDelete(object? parameter)
+        private async Task ExecuteDeleteAsync(object? parameter)
         {
+            if (_isBusy) return;
             if (parameter is IList items && items.Count > 0)
             {
                 var selectedItems = items.Cast<BackupItemViewModel>().ToList();
@@ -359,38 +365,67 @@ namespace LbpArchiveToolkit.ViewModels
                     $"Are you sure you want to permanently delete {selectedItems.Count} backup(s)?",
                     "Confirm Deletion");
 
-                if (isConfirmed)
+                if (!isConfirmed) return;
+
+                int fallbackIndex = selectedItems.Select(item => BackupList.IndexOf(item)).DefaultIfEmpty(-1).Min();
+                string backupRoot = _backupDir;
+
+                _isBusy = true;
+                InvalidateCommands();
+                SelectedBackup = null;
+                StatusText = $"Deleting {selectedItems.Count} backup(s)...";
+
+                try
                 {
-                    int fallbackIndex = selectedItems.Select(item => BackupList.IndexOf(item)).DefaultIfEmpty(-1).Min();
+                    // File I/O runs off the UI thread so deleting large backups never freezes the window.
+                    // Collect outcomes here; only touch the UI/collections after awaiting.
+                    var results = await Task.Run(() =>
+                    {
+                        var itemResults = new List<(BackupItemViewModel Item, bool Success, string? FolderName, string? ErrorMessage)>();
+
+                        string resolvedBackupDir = Path.GetFullPath(backupRoot);
+                        string separator = Path.DirectorySeparatorChar.ToString();
+                        if (!resolvedBackupDir.EndsWith(separator)) resolvedBackupDir += separator;
+
+                        foreach (var item in selectedItems)
+                        {
+                            try
+                            {
+                                if (item.FullPath != null)
+                                {
+                                    string resolvedPath = Path.GetFullPath(item.FullPath);
+                                    if (!resolvedPath.StartsWith(resolvedBackupDir, StringComparison.OrdinalIgnoreCase))
+                                        throw new InvalidOperationException("Path traversal detected.");
+
+                                    Directory.Delete(resolvedPath, true);
+                                }
+
+                                itemResults.Add((item, true, item.FolderName, null));
+                            }
+                            catch (Exception ex)
+                            {
+                                itemResults.Add((item, false, item.FolderName, ex.Message));
+                            }
+                        }
+
+                        return itemResults;
+                    });
+
+                    if (_isCleanedUp) return;
+
                     int deletedCount = 0;
                     var deletedFolderNames = new List<string>();
-
-                    SelectedBackup = null;
-
-                    foreach (var item in selectedItems)
+                    foreach (var (item, success, folderName, errorMessage) in results)
                     {
-                        try
+                        if (success)
                         {
-                            if (item.FullPath != null)
-                            {
-                                string resolvedPath = Path.GetFullPath(item.FullPath);
-                                string resolvedBackupDir = Path.GetFullPath(_backupDir);
-                                string separator = Path.DirectorySeparatorChar.ToString();
-
-                                if (!resolvedBackupDir.EndsWith(separator)) resolvedBackupDir += separator;
-                                if (!resolvedPath.StartsWith(resolvedBackupDir, StringComparison.OrdinalIgnoreCase))
-                                    throw new InvalidOperationException("Path traversal detected.");
-
-                                Directory.Delete(resolvedPath, true);
-                            }
-
                             BackupList.Remove(item);
-                            if (!string.IsNullOrEmpty(item.FolderName)) deletedFolderNames.Add(item.FolderName);
+                            if (!string.IsNullOrEmpty(folderName)) deletedFolderNames.Add(folderName);
                             deletedCount++;
                         }
-                        catch (Exception ex)
+                        else
                         {
-                            _viewService.Alert($"Failed to delete {item.FolderName}.\nError: {ex.Message}", "Error");
+                            _viewService.Alert($"Failed to delete {item.FolderName}.\nError: {errorMessage}", "Error");
                         }
                     }
 
@@ -405,47 +440,85 @@ namespace LbpArchiveToolkit.ViewModels
                         SelectedBackup = BackupList[fallbackIndex];
                     }
                 }
+                finally
+                {
+                    _isBusy = false;
+                    InvalidateCommands();
+                }
             }
         }
 
-        private void ExecuteMove(object? parameter)
+        private async Task ExecuteMoveAsync(object? parameter)
         {
+            if (_isBusy) return;
             if (parameter is IList items && items.Count > 0)
             {
                 var selectedItems = items.Cast<BackupItemViewModel>().ToList();
                 string? destDir = _viewService.ShowOpenFolderDialog("Select Destination Folder");
 
-                if (destDir != null)
+                if (destDir == null) return;
+
+                _isBusy = true;
+                InvalidateCommands();
+                SelectedBackup = null;
+                StatusText = $"Moving {selectedItems.Count} backup(s)...";
+
+                try
                 {
+                    // Move/copy I/O runs off the UI thread so moving large backups across drives
+                    // never freezes the window. Collect outcomes here; only touch the UI/collections
+                    // after awaiting.
+                    var results = await Task.Run(() =>
+                    {
+                        var itemResults = new List<(BackupItemViewModel Item, MoveOutcome Outcome, string? ErrorMessage)>();
+
+                        foreach (var item in selectedItems)
+                        {
+                            try
+                            {
+                                if (item.FullPath != null)
+                                {
+                                    string sourcePath = item.FullPath;
+                                    string destPath = Path.Combine(destDir, item.FolderName ?? Path.GetFileName(sourcePath));
+
+                                    if (Directory.Exists(destPath))
+                                    {
+                                        itemResults.Add((item, MoveOutcome.SkippedExisting, null));
+                                        continue;
+                                    }
+
+                                    MoveDirectoryRobust(sourcePath, destPath);
+                                    itemResults.Add((item, MoveOutcome.Moved, null));
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                itemResults.Add((item, MoveOutcome.Error, ex.Message));
+                            }
+                        }
+
+                        return itemResults;
+                    });
+
+                    if (_isCleanedUp) return;
+
                     int movedCount = 0;
                     var movedFolderNames = new List<string>();
-                    
-                    SelectedBackup = null;
-
-                    foreach (var item in selectedItems)
+                    foreach (var (item, outcome, errorMessage) in results)
                     {
-                        try
+                        switch (outcome)
                         {
-                            if (item.FullPath != null)
-                            {
-                                string sourcePath = item.FullPath;
-                                string destPath = Path.Combine(destDir, item.FolderName ?? Path.GetFileName(sourcePath));
-
-                                if (Directory.Exists(destPath))
-                                {
-                                    _viewService.Alert($"Destination already contains a folder named {item.FolderName}.", "Skip");
-                                    continue;
-                                }
-
-                                MoveDirectoryRobust(sourcePath, destPath);
+                            case MoveOutcome.Moved:
                                 BackupList.Remove(item);
                                 if (!string.IsNullOrEmpty(item.FolderName)) movedFolderNames.Add(item.FolderName);
                                 movedCount++;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _viewService.Alert($"Failed to move {item.FolderName}.\nError: {ex.Message}", "Error");
+                                break;
+                            case MoveOutcome.SkippedExisting:
+                                _viewService.Alert($"Destination already contains a folder named {item.FolderName}.", "Skip");
+                                break;
+                            default:
+                                _viewService.Alert($"Failed to move {item.FolderName}.\nError: {errorMessage}", "Error");
+                                break;
                         }
                     }
 
@@ -455,8 +528,15 @@ namespace LbpArchiveToolkit.ViewModels
                     if (movedCount > 0) _viewService.Alert($"Successfully moved {movedCount} backup(s) to the new location.", "Move Successful");
                     if (BackupList.Any()) SelectedBackup = BackupList[0];
                 }
+                finally
+                {
+                    _isBusy = false;
+                    InvalidateCommands();
+                }
             }
         }
+
+        private enum MoveOutcome { Moved, SkippedExisting, Error }
 
         private void ExecuteViewTextures(object? parameter)
         {
@@ -536,12 +616,8 @@ namespace LbpArchiveToolkit.ViewModels
         public void Cleanup()
         {
             _isCleanedUp = true;
-            if (_sltCts != null)
-            {
-                _sltCts.Cancel();
-                _sltCts.Dispose();
-                _sltCts = null;
-            }
+            // Cancel-only: the owning operation disposes its own CTS as it unwinds.
+            CancelCts(ref _sltCts);
         }
 
     }

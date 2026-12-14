@@ -12,15 +12,20 @@ namespace LbpArchiveToolkit.ViewModels
     {
         private async Task UpdateLevelDetailsAsync()
         {
-            if (_detailsCts != null)
+            CancellationTokenSource? detailsCts = null;
+            Action? completeDetailsTracking = null;
+
+            // Ensures a finally-block early return still releases the CTS/tracking slot exactly once.
+            void ReleaseDetailsResources()
             {
-                _detailsCts.Cancel();
-                _detailsCts.Dispose();
-                _detailsCts = null;
+                if (detailsCts != null) { ReleaseCts(ref _detailsCts, detailsCts); detailsCts = null; }
+                if (completeDetailsTracking != null) { completeDetailsTracking(); completeDetailsTracking = null; }
             }
 
             if (SelectedLevel == null)
             {
+                // Cancel any in-flight fetch without disposing it; the owning call disposes it.
+                CancelCts(ref _detailsCts);
                 IsMmPickVisible = false;
                 IsLevelHeartOverlayVisible = false;
                 IsIconLockVisible = false;
@@ -49,16 +54,21 @@ namespace LbpArchiveToolkit.ViewModels
 
             if (currentLevel.Hash == null || currentLevel.Description == null || !currentLevel.IsObjectOrigin.HasValue)
             {
-                _detailsCts = new CancellationTokenSource();
-                var detailsToken = _detailsCts.Token;
+                if (_isShuttingDown) return; // teardown: do not start new DB work
+
+                detailsCts = ReplaceCts(ref _detailsCts);
+                var detailsDbService = _dbService;
+                completeDetailsTracking = BeginDbTracking();
+                var detailsToken = detailsCts.Token;
 
                 try
                 {
                     await Task.Delay(50, detailsToken);
-                    await _dbService.FetchLevelDetailsAsync(currentLevel, detailsToken, includeObjectOrigin: true);
+                    await detailsDbService.FetchLevelDetailsAsync(currentLevel, detailsToken, includeObjectOrigin: true);
                 }
                 catch (OperationCanceledException)
                 {
+                    ReleaseDetailsResources();
                     return;
                 }
                 catch (Exception ex)
@@ -66,9 +76,21 @@ namespace LbpArchiveToolkit.ViewModels
                     LogManager.Log("MainWindowViewModel.UpdateLevelDetails", ex);
                     currentLevel.Description ??= "Failed to load level details.";
                 }
+                finally
+                {
+                    ReleaseDetailsResources();
+                }
+            }
+            else
+            {
+                // Details are already cached for this level; stop any in-flight fetch from a
+                // previously selected level early instead of letting it run to completion.
+                // Cancel-only: the owning call disposes its own CTS as it unwinds.
+                CancelCts(ref _detailsCts);
             }
 
             if (SelectedLevel != currentLevel) return;
+            ReleaseDetailsResources();
 
             OnPropertyChanged(nameof(SelectedLevelDescription));
             OnPropertyChanged(nameof(SelectedLevel));
@@ -293,19 +315,33 @@ namespace LbpArchiveToolkit.ViewModels
         private async Task LoadIconAsync(string? hash, long expectedRequestId)
         {
             LevelIconSource = null;
-            if (string.IsNullOrEmpty(hash) || hash.Length <= 8) { IconStatusText = "No Icon Available"; return; }
+            if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
+            {
+                // No icon for this level; stop any in-flight icon fetch from a previously
+                // selected level. Cancel-only: the owning call disposes its own CTS as it unwinds.
+                CancelCts(ref _iconCts);
+                IconStatusText = "No Icon Available";
+                return;
+            }
 
             IconStatusText = "Loading Icon...";
-            if (_iconCts != null)
+            var iconCts = ReplaceCts(ref _iconCts);
+            var completeIconTracking = BeginDbTracking();
+            object? bmp;
+            try
             {
-                _iconCts.Cancel();
-                _iconCts.Dispose();
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, iconCts.Token);
             }
-            _iconCts = new CancellationTokenSource();
-            var token = _iconCts.Token;
-
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
-            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                ReleaseCts(ref _iconCts, iconCts);
+                completeIconTracking();
+            }
+            if (_currentIconRequestId != expectedRequestId || iconCts.IsCancellationRequested) return;
 
             if (bmp != null) { 
                 LevelIconSource = bmp;
@@ -320,16 +356,23 @@ namespace LbpArchiveToolkit.ViewModels
             if (string.IsNullOrEmpty(hash) || hash.Length <= 8) { UserIconStatusText = "No Icon Available"; return; }
 
             UserIconStatusText = "Loading Icon...";
-            if (_iconCts != null)
+            var iconCts = ReplaceCts(ref _iconCts);
+            var completeIconTracking = BeginDbTracking();
+            object? bmp;
+            try
             {
-                _iconCts.Cancel();
-                _iconCts.Dispose();
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, iconCts.Token);
             }
-            _iconCts = new CancellationTokenSource();
-            var token = _iconCts.Token;
-
-            var bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
-            if (_currentIconRequestId != expectedRequestId || token.IsCancellationRequested) return;
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                ReleaseCts(ref _iconCts, iconCts);
+                completeIconTracking();
+            }
+            if (_currentIconRequestId != expectedRequestId || iconCts.IsCancellationRequested) return;
 
             if (bmp != null) { UserIconSource = bmp; UserIconStatusText = ""; }
             else UserIconStatusText = "Icon offline\nor missing.";
@@ -337,35 +380,61 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task ShowContributorsAsync()
         {
-            if (SelectedLevel != null)
+            // Snapshot before any await: the selected level can change (or be cleared) while the
+            // queries run, which must not redirect the fetches or null out the dialog data.
+            var level = SelectedLevel;
+            if (level == null) return;
+
+            var dbService = _dbService;
+            var completeTracking = BeginDbTracking();
+            try
             {
-                try
-                {
-                    var contributors = await _dbService.GetContributorsAsync(SelectedLevel.Id);
-                    var objectContributors = await _dbService.GetObjectContributorsAsync(SelectedLevel.Id);
-                    var objectOrigins = await _dbService.GetObjectOriginsAsync(SelectedLevel.Id);
-                    _viewService.ShowContributorsDialog(contributors, objectContributors, objectOrigins, SelectedLevel.Creator ?? "Unknown", InitiateUserSearch, InitiateLevelSearch);
-                }
-                catch (Exception ex)
-                {
-                    _viewService.Alert($"Error fetching contributors: {ex.Message}", "Error");
-                }
+                var contributors = await dbService.GetContributorsAsync(level.Id);
+                var objectContributors = await dbService.GetObjectContributorsAsync(level.Id);
+                var objectOrigins = await dbService.GetObjectOriginsAsync(level.Id);
+
+                // Avoid popping a stale modal dialog if the user switched/cleared levels or the
+                // window is closing while the queries were in flight.
+                if (_isShuttingDown || SelectedLevel != level) return;
+
+                _viewService.ShowContributorsDialog(contributors, objectContributors, objectOrigins, level.Creator ?? "Unknown", InitiateUserSearch, InitiateLevelSearch);
+            }
+            catch (Exception ex)
+            {
+                _viewService.Alert($"Error fetching contributors: {ex.Message}", "Error");
+            }
+            finally
+            {
+                completeTracking();
             }
         }
 
         private async Task ShowObjectUsagesAsync()
         {
-            if (SelectedLevel != null && SelectedLevel.IsObjectOrigin == true)
+            // Snapshot before the await so a mid-flight selection change cannot null out or
+            // redirect the query/dialog data.
+            var level = SelectedLevel;
+            if (level == null || level.IsObjectOrigin != true) return;
+
+            var dbService = _dbService;
+            var completeTracking = BeginDbTracking();
+            try
             {
-                try
-                {
-                    var levels = await _dbService.GetLevelsUsingObjectsFromAsync(SelectedLevel.Id);
-                    _viewService.ShowObjectUsagesDialog(levels, SelectedLevel.LevelName ?? "Unknown", InitiateLevelSearch);
-                }
-                catch (Exception ex)
-                {
-                    _viewService.Alert($"Error fetching object usages: {ex.Message}", "Error");
-                }
+                var levels = await dbService.GetLevelsUsingObjectsFromAsync(level.Id);
+
+                // Avoid popping a stale modal dialog if the user switched/cleared levels or the
+                // window is closing while the query was in flight.
+                if (_isShuttingDown || SelectedLevel != level) return;
+
+                _viewService.ShowObjectUsagesDialog(levels, level.LevelName ?? "Unknown", InitiateLevelSearch);
+            }
+            catch (Exception ex)
+            {
+                _viewService.Alert($"Error fetching object usages: {ex.Message}", "Error");
+            }
+            finally
+            {
+                completeTracking();
             }
         }
 

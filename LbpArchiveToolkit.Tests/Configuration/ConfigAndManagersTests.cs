@@ -6,6 +6,9 @@ using Xunit;
 
 namespace LbpArchiveToolkit.Tests.Configuration;
 
+// Mutates global ConfigManager state, so it must not run in parallel with other
+// tests that read or write ConfigManager properties (e.g. LoadDbIntoRam).
+[Collection("ConfigManager")]
 public class ConfigAndManagersTests : IDisposable
 {
     private readonly string _tempAppData;

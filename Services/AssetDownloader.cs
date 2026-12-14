@@ -312,7 +312,17 @@ namespace LbpArchiveToolkit.Services
         {
             try
             {
-                var connStringBuilder = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false };
+                // Guard against a missing path: ReadOnly mode would fail the open, but an
+                // explicit check also avoids the error and any chance of creating an empty db file.
+                if (string.IsNullOrEmpty(dbPath) || !File.Exists(dbPath))
+                {
+                    LbpArchiveToolkit.LogManager.Log("AssetDownloader.PopulateSlotInfoFromDatabase", new FileNotFoundException("Database file not found.", dbPath));
+                    return;
+                }
+
+                // ReadOnly prevents SQLite from creating an empty 0-byte database if dbPath
+                // doesn't exist, and allows reading databases on read-only media.
+                var connStringBuilder = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false, Mode = SqliteOpenMode.ReadOnly };
                 using var conn = new SqliteConnection(connStringBuilder.ConnectionString);
                 conn.Open();
 

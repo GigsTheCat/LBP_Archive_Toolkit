@@ -569,7 +569,17 @@ namespace LbpArchiveToolkit.Services
 
             var words = keyword.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             var safeWords = new List<string>(words.Length);
-            foreach (var w in words) safeWords.Add($"\"{SanitizeFts(w)}\"*");
+            foreach (var w in words)
+            {
+                // Skip tokens that sanitize away to nothing; an empty term would make
+                // the whole AND match zero rows even when other tokens are valid.
+                string sanitized = SanitizeFts(w);
+                if (string.IsNullOrWhiteSpace(sanitized)) continue;
+                safeWords.Add($"\"{sanitized}\"*");
+            }
+            // If every token was stripped to nothing, fall back to a prefix query on the
+            // empty string, which is valid FTS5 syntax yet matches no rows.
+            if (safeWords.Count == 0) return "\"\"*";
             return string.Join(" AND ", safeWords);
         }
 

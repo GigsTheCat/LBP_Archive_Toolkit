@@ -237,13 +237,14 @@ public class LogViewerAndLogManagerTests
     {
         string tempDir = CreateTempDir();
         string debugLogPath = Path.Combine(tempDir, "debug_log.txt");
+        LogViewerWindowViewModel? vm = null;
 
         try
         {
             await File.WriteAllTextAsync(debugLogPath, "pre-erase contents");
 
             var viewService = new StubViewService { ConfirmResult = true };
-            var vm = new LogViewerWindowViewModel(viewService, tempDir);
+            vm = new LogViewerWindowViewModel(viewService, tempDir);
 
             var eraseCmd = (AsyncRelayCommand)vm.EraseCommand;
             // Erase immediately; do NOT await the constructor's load first. The superseded
@@ -251,6 +252,8 @@ public class LogViewerAndLogManagerTests
             await eraseCmd.ExecuteAsync(null);
 
             await vm.CurrentLoadTask;
+            // Wait for the superseded constructor load to fully exit before temp dir cleanup.
+            await vm.WaitForAllLoadsAsync();
 
             Assert.Equal("File is currently empty.", vm.LogText);
             Assert.Equal(0, new FileInfo(debugLogPath).Length);
@@ -258,6 +261,11 @@ public class LogViewerAndLogManagerTests
         }
         finally
         {
+            // Ensure no background file read can still hold handles when the temp dir is deleted.
+            if (vm != null)
+            {
+                await vm.WaitForAllLoadsAsync();
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, true);
@@ -269,6 +277,7 @@ public class LogViewerAndLogManagerTests
     public async Task LogViewerWindowViewModel_RapidSelectionSwitch_DoesNotDisplayStaleLog()
     {
         string tempDir = CreateTempDir();
+        LogViewerWindowViewModel? vm = null;
 
         try
         {
@@ -276,7 +285,7 @@ public class LogViewerAndLogManagerTests
             await File.WriteAllTextAsync(Path.Combine(tempDir, "crash_log.txt"), "crash contents");
 
             var viewService = new StubViewService();
-            var vm = new LogViewerWindowViewModel(viewService, tempDir);
+            vm = new LogViewerWindowViewModel(viewService, tempDir);
 
             // Switch selections rapidly; superseded loads must not overwrite the final result.
             vm.SelectedLogIndex = 1;
@@ -285,13 +294,19 @@ public class LogViewerAndLogManagerTests
             vm.SelectedLogIndex = 0;
 
             await vm.CurrentLoadTask;
-            await Task.Delay(50);
+            // Wait for all superseded loads to fully exit instead of an arbitrary delay.
+            await vm.WaitForAllLoadsAsync();
 
             Assert.Equal("debug contents", vm.LogText);
             Assert.True(vm.CopyCommand.CanExecute(null));
         }
         finally
         {
+            // Ensure no background file read can still hold handles when the temp dir is deleted.
+            if (vm != null)
+            {
+                await vm.WaitForAllLoadsAsync();
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, true);

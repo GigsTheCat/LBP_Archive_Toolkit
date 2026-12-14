@@ -155,7 +155,10 @@ namespace LbpArchiveToolkit.Utils
             {
                 var span = resourceData.AsSpan();
                 uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4));
-                int dataOffset = (int)(4 + headerSize);
+                // Guard against malformed DDS files where 4 + headerSize would overflow int/uint.
+                // dataLength is >= 44 here, so (uint)dataLength - 4 cannot underflow.
+                if (headerSize > (uint)dataLength - 4u) return (null, 0, 0);
+                int dataOffset = 4 + (int)headerSize;
                 if (dataLength >= dataOffset && dataLength >= 128)
                 {
                     width = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(16));
@@ -173,7 +176,14 @@ namespace LbpArchiveToolkit.Utils
                     }
                     else
                     {
-                        format = bitCount == 8 ? FMT_B8 : FMT_X8R8G8B8;
+                        // Uncompressed: DDPF_ALPHAPIXELS (0x1) distinguishes A8R8G8B8 (real alpha,
+                        // preserved) from X8R8G8B8 (padding byte forced opaque by the decoder).
+                        // bitCount must be checked explicitly: 16/24-bit headers cannot be read
+                        // as 32-bit pixels and must be rejected.
+                        if (bitCount == 8) format = FMT_B8;
+                        else if (bitCount == 32 && (pfFlags & 0x1) != 0) format = FMT_A8R8G8B8;
+                        else if (bitCount == 32) format = FMT_X8R8G8B8;
+                        else return (null, 0, 0);
                     }
 
                     if (width > 0 && height > 0)
@@ -348,7 +358,7 @@ namespace LbpArchiveToolkit.Utils
 
                 if (width > 0 && height > 0)
                     {
-                        bgraData = DecodeFormatToBgra32(finalData, 0, Math.Min((int)totalDecompSize, finalData.Length), format, width, height);
+                        bgraData = DecodeFormatToBgra32(finalData, 0, Math.Min((int)totalDecompSize, finalData.Length), format, width, height, swapEndianness: true);
                     }
                 }
                 finally
@@ -425,7 +435,7 @@ namespace LbpArchiveToolkit.Utils
             return targetBgra;
         }
 
-        private static byte[] DecodeFormatToBgra32(byte[] data, int dataOffset, int dataLength, byte format, int width, int height)
+        private static byte[] DecodeFormatToBgra32(byte[] data, int dataOffset, int dataLength, byte format, int width, int height, bool swapEndianness = false)
         {
             long totalPixels = (long)width * height;
             if (totalPixels <= 0 || totalPixels > 4194304) // Max 4M pixels (2048x2048) for standard PS3 textures
@@ -447,6 +457,16 @@ namespace LbpArchiveToolkit.Utils
             if (format == FMT_A8R8G8B8)
             {
                 int max = Math.Min(dataLength, (int)(totalPixels * 4));
+
+                if (!swapEndianness)
+                {
+                    // Little-endian source (PC DDS A8R8G8B8) is already in Bgra32 byte order
+                    // ([B, G, R, A]); copying verbatim preserves both channel order and alpha.
+                    // Big-endian PS3 GTF A8R8G8B8 ([A, R, G, B]) takes the byte-swap path below.
+                    data.AsSpan(dataOffset, max).CopyTo(bgra.AsSpan(0, max));
+                    return bgra;
+                }
+
                 ref byte srcRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(data.AsSpan(dataOffset));
                 ref byte dstRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bgra.AsSpan());
                 int i = 0;
@@ -494,6 +514,15 @@ namespace LbpArchiveToolkit.Utils
                     ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bgra.AsSpan()),
                     ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(data.AsSpan()), dataOffset),
                     (uint)max);
+
+                var pxSpan = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bgra.AsSpan(0, max & ~3));
+                for (int j = 0; j < pxSpan.Length; j++)
+                {
+                    uint px = pxSpan[j];
+                    // GTF XRGB is big-endian; DDS BGRX is little-endian — the copy already
+                    // yields correct channel order for DDS. Force alpha to fully opaque either way.
+                    pxSpan[j] = (swapEndianness ? System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(px) : px) | 0xFF000000;
+                }
                 return bgra;
             }
             else if (format == FMT_B8)

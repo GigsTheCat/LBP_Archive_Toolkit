@@ -18,6 +18,10 @@ namespace LbpArchiveToolkit.ViewModels
         private long _loadGeneration;
         private bool _isCleanedUp;
 
+        // Every in-flight load task (including superseded ones) so callers can await
+        // completion of all background file reads before deleting or recreating the log folder.
+        private readonly HashSet<Task> _activeLoadTasks = new();
+
         public int SelectedLogIndex
         {
             get;
@@ -48,6 +52,27 @@ namespace LbpArchiveToolkit.ViewModels
         /// The active (or most recent) background load so callers and tests can await it.
         /// </summary>
         internal Task CurrentLoadTask { get; private set; } = Task.CompletedTask;
+
+        /// <summary>
+        /// Awaits every in-flight (including superseded) background load so no file reads outlive the call.
+        /// </summary>
+        internal async Task WaitForAllLoadsAsync()
+        {
+            while (true)
+            {
+                Task[] pending;
+                lock (_loadSync)
+                {
+                    if (_activeLoadTasks.Count == 0)
+                    {
+                        return;
+                    }
+                    pending = new Task[_activeLoadTasks.Count];
+                    _activeLoadTasks.CopyTo(pending);
+                }
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            }
+        }
 
         public ICommand OpenFolderCommand { get; }
         public ICommand CopyCommand { get; }
@@ -88,6 +113,23 @@ namespace LbpArchiveToolkit.ViewModels
         {
             var task = RunSafeAsync(LoadSelectedLogAsync, "LogViewerWindowViewModel.LoadSelectedLogAsync");
             CurrentLoadTask = task;
+
+            // Track all in-flight loads (superseded ones included) so WaitForAllLoadsAsync can
+            // guarantee no background read outlives the test/consumer's cleanup.
+            TaskCompletionSource tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_loadSync)
+            {
+                _activeLoadTasks.Add(tcs.Task);
+            }
+            void Done()
+            {
+                lock (_loadSync)
+                {
+                    _activeLoadTasks.Remove(tcs.Task);
+                }
+                tcs.TrySetResult();
+            }
+            _ = task.ContinueWith(_ => Done(), TaskScheduler.Default);
             return task;
         }
 
@@ -122,6 +164,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                 result = await Task.Run(() =>
                 {
+                    // Skip disk I/O entirely if the load was cancelled before its work item started.
                     cts.Token.ThrowIfCancellationRequested();
 
                     if (!File.Exists(filePath))
@@ -131,8 +174,8 @@ namespace LbpArchiveToolkit.ViewModels
 
                     try
                     {
-                        // Opens the stream safely allowing other active threads to write without triggering crash errors
-                        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        // Allows other threads to write (and delete/truncate) while this read is in flight.
+                        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                         using var sr = new StreamReader(fs, Encoding.UTF8);
                         return (true, sr.ReadToEnd());
                     }
@@ -226,12 +269,14 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                     else
                     {
+                        // Awaited (rather than fire-and-forget) so any in-flight read finishes
+                        // before the file handle is reused. FileShare.Delete keeps the truncate
+                        // compatible with concurrent open read handles.
                         await Task.Run(() =>
                         {
                             if (File.Exists(filePath))
                             {
-                                // Truncates the file to 0 bytes safely instead of deleting to bypass occasional thread handles locks
-                                using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                                using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
                             }
                         });
                     }

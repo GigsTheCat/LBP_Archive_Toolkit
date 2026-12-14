@@ -120,7 +120,12 @@ namespace LbpArchiveToolkit
             _lastContextElement = null;
 
             LbpArchiveToolkit.Utils.WindowPositionManager.SavePosition(this);
-            _viewModel.SaveState();
+            // Teardown mode: SaveState(isShuttingDown: true) cancels work and defers the
+            // DatabaseService disposal until in-flight operations unwind. Deliberately not
+            // calling _viewModel.Dispose() here — a synchronous dispose on the UI thread could
+            // block in Task.WhenAll(...).Wait(...) while pending UI-dispatched callbacks are
+            // starved, freezing window close.
+            _viewModel.SaveState(isShuttingDown: true);
             base.OnClosing(e);
         }
 

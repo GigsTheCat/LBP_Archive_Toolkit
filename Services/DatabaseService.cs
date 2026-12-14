@@ -74,7 +74,8 @@ namespace LbpArchiveToolkit.Services
             return result == null || result is DBNull ? "No description provided." : (string)result;
         }
 
-        public async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default, bool includeObjectOrigin = false)
+        // virtual: test seam letting regression tests gate these queries deterministically.
+        public virtual async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default, bool includeObjectOrigin = false)
         {
             bool needDetails = level.Hash == null || level.Description == null;
             bool needOrigin = includeObjectOrigin && !level.IsObjectOrigin.HasValue;
@@ -260,8 +261,10 @@ namespace LbpArchiveToolkit.Services
                 queryBuilder.Append("AND ");
                 if (exact)
                 {
-                    queryBuilder.Append("npHandle LIKE @k");
-                    parameters.Add(new SqliteParameter("@k", $"%{keyword}%"));
+                    // True exact, case-insensitive handle match; wildcard matching would
+                    // let substring handles win by heart count in exact lookups.
+                    queryBuilder.Append("npHandle = @k COLLATE NOCASE");
+                    parameters.Add(new SqliteParameter("@k", keyword));
                 }
                 else
                 {
@@ -316,6 +319,10 @@ namespace LbpArchiveToolkit.Services
             buffer.Clear();
             if (string.IsNullOrWhiteSpace(prefix) || prefix.Length < 2) return;
 
+            // Autocomplete runs automatically while typing: return silently (no throw, no logging)
+            // when the database is missing instead of spamming debug_log.txt on every keystroke.
+            if (string.IsNullOrWhiteSpace(_connManager.DbPath) || !File.Exists(_connManager.DbPath)) return;
+
             await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
             using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
 
@@ -360,13 +367,13 @@ namespace LbpArchiveToolkit.Services
             }
         }
 
-        public Task<List<string>> GetContributorsAsync(long slotId, CancellationToken token = default) =>
+        public virtual Task<List<string>> GetContributorsAsync(long slotId, CancellationToken token = default) =>
             QueryStringsBySlotIdAsync("SELECT npHandle FROM level_contributors WHERE slot_id = @id ORDER BY npHandle ASC", () => HasContributorsTable, slotId, token);
 
-        public Task<List<string>> GetObjectContributorsAsync(long slotId, CancellationToken token = default) =>
+        public virtual Task<List<string>> GetObjectContributorsAsync(long slotId, CancellationToken token = default) =>
             QueryStringsBySlotIdAsync("SELECT npHandle FROM object_contributors WHERE slot_id = @id ORDER BY npHandle ASC", () => HasObjectContributorsTable, slotId, token);
 
-        public async Task<List<(long id, string name)>> GetLevelsUsingObjectsFromAsync(long originSlotId, CancellationToken token = default)
+        public virtual async Task<List<(long id, string name)>> GetLevelsUsingObjectsFromAsync(long originSlotId, CancellationToken token = default)
         {
             await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
             var list = new List<(long id, string name)>();
@@ -384,7 +391,7 @@ namespace LbpArchiveToolkit.Services
             return list;
         }
 
-        public async Task<List<(long id, string name)>> GetObjectOriginsAsync(long slotId, CancellationToken token = default)
+        public virtual async Task<List<(long id, string name)>> GetObjectOriginsAsync(long slotId, CancellationToken token = default)
         {
             await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
             var list = new List<(long id, string name)>();

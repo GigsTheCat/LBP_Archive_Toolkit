@@ -279,4 +279,221 @@ public class SaveFormatterAndTextureTests : IDisposable
             System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
         }
     }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfXrgb_SwapsEndiannessAndForcesOpaqueAlpha()
+    {
+        // GTF FMT_X8R8G8B8 (0x89): big-endian XRGB pixels must be byte-reversed to BGRA with A=255
+        const int mip0Bytes = 4 * 4 * 4;
+
+        byte[] gtf = new byte[44 + 8 + mip0Bytes];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x89; // FMT_X8R8G8B8 (swizzled)
+        gtf[0x15] = 1;    // mipCount = 1
+        gtf[0x1C] = 0; gtf[0x1D] = 4;
+        gtf[0x1E] = 0; gtf[0x1F] = 4;
+
+        gtf[46] = 0; gtf[47] = 1;
+        gtf[48] = 0; gtf[49] = (byte)mip0Bytes;
+        gtf[50] = 0; gtf[51] = (byte)mip0Bytes;
+
+        int dataStart = 52;
+        // Big-endian XRGB: X=0x00, R=0x11, G=0x22, B=0x33
+        for (int i = 0; i < mip0Bytes; i += 4)
+        {
+            gtf[dataStart + i + 0] = 0x00; // X
+            gtf[dataStart + i + 1] = 0x11; // R
+            gtf[dataStart + i + 2] = 0x22; // G
+            gtf[dataStart + i + 3] = 0x33; // B
+        }
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            for (int i = 0; i < mip0Bytes; i += 4)
+            {
+                Assert.Equal(0x33, pixels![i + 0]); // B
+                Assert.Equal(0x22, pixels[i + 1]);  // G
+                Assert.Equal(0x11, pixels[i + 2]);  // R
+                Assert.Equal(0xFF, pixels[i + 3]);  // A forced opaque
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_DdsBgrx_KeepsChannelOrderAndForcesOpaqueAlpha()
+    {
+        // DDS with 32-bit X8R8G8B8 (no fourCC): little-endian BGRX bytes must stay in place with A=255
+        byte[] dds = new byte[128 + 16];
+        "DDS "u8.CopyTo(dds);
+        BitConverter.GetBytes((uint)124).CopyTo(dds, 4); // headerSize
+        BitConverter.GetBytes(4).CopyTo(dds, 12);        // height
+        BitConverter.GetBytes(4).CopyTo(dds, 16);        // width
+        BitConverter.GetBytes((uint)0x00000040).CopyTo(dds, 80); // pfFlags: DDPF_RGB only (bit 2 = fourCC must be clear)
+        BitConverter.GetBytes(32u).CopyTo(dds, 88);      // bitCount
+
+        // Little-endian BGRX: B=0x33, G=0x22, R=0x11, X unused (test both zero and set garbage byte)
+        for (int i = 0; i < 16; i += 4)
+        {
+            dds[128 + i + 0] = 0x33; // B
+            dds[128 + i + 1] = 0x22; // G
+            dds[128 + i + 2] = 0x11; // R
+            dds[128 + i + 3] = (byte)(i == 0 ? 0x00 : 0xAB); // X byte varies
+        }
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(dds, dds.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            for (int i = 0; i < 16; i += 4)
+            {
+                Assert.Equal(0x33, pixels![i + 0]); // B
+                Assert.Equal(0x22, pixels[i + 1]);  // G
+                Assert.Equal(0x11, pixels[i + 2]);  // R
+                Assert.Equal(0xFF, pixels[i + 3]);  // A forced opaque regardless of X
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_DdsArgb_PreservesChannelsAndAlpha()
+    {
+        // DDS with DDPF_RGB | DDPF_ALPHAPIXELS and bitCount 32: little-endian [B, G, R, A]
+        // bytes are already Bgra32 order and must be copied through unchanged, alpha included.
+        byte[] dds = new byte[128 + 16];
+        "DDS "u8.CopyTo(dds);
+        BitConverter.GetBytes((uint)124).CopyTo(dds, 4); // headerSize
+        BitConverter.GetBytes(4).CopyTo(dds, 12);        // height
+        BitConverter.GetBytes(4).CopyTo(dds, 16);        // width
+        BitConverter.GetBytes((uint)0x41).CopyTo(dds, 80); // pfFlags: DDPF_RGB | DDPF_ALPHAPIXELS
+        BitConverter.GetBytes(32u).CopyTo(dds, 88);      // bitCount
+
+        for (int i = 0; i < 16; i += 4)
+        {
+            dds[128 + i + 0] = 0x33; // B
+            dds[128 + i + 1] = 0x22; // G
+            dds[128 + i + 2] = 0x11; // R
+            dds[128 + i + 3] = (byte)(i == 0 ? 0x80 : 0x00); // non-opaque alpha (both values)
+        }
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(dds, dds.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            for (int i = 0; i < 16; i += 4)
+            {
+                Assert.Equal(0x33, pixels![i + 0]); // B preserved in place
+                Assert.Equal(0x22, pixels[i + 1]);  // G preserved in place
+                Assert.Equal(0x11, pixels[i + 2]);  // R preserved in place
+                Assert.Equal(i == 0 ? (byte)0x80 : (byte)0x00, pixels[i + 3]); // exact alpha
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfArgb_SwapsEndiannessAndPreservesAlpha()
+    {
+        // Big-endian PS3 GTF FMT_A8R8G8B8 (0x85): [A, R, G, B] bytes must be reversed to
+        // [B, G, R, A] with the alpha value (including semi-transparent) preserved.
+        const int mip0Bytes = 4 * 4 * 4;
+
+        byte[] gtf = new byte[44 + 8 + mip0Bytes];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x85; // FMT_A8R8G8B8 (swizzled)
+        gtf[0x15] = 1;    // mipCount = 1
+        gtf[0x1C] = 0; gtf[0x1D] = 4;
+        gtf[0x1E] = 0; gtf[0x1F] = 4;
+
+        gtf[46] = 0; gtf[47] = 1;
+        gtf[48] = 0; gtf[49] = (byte)mip0Bytes;
+        gtf[50] = 0; gtf[51] = (byte)mip0Bytes;
+
+        int dataStart = 52;
+        // Big-endian ARGB with a semi-transparent alpha of 0x80
+        for (int i = 0; i < mip0Bytes; i += 4)
+        {
+            gtf[dataStart + i + 0] = 0x80; // A (first byte big-endian)
+            gtf[dataStart + i + 1] = 0x11; // R
+            gtf[dataStart + i + 2] = 0x22; // G
+            gtf[dataStart + i + 3] = 0x33; // B
+        }
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            for (int i = 0; i < mip0Bytes; i += 4)
+            {
+                Assert.Equal(0x33, pixels![i + 0]); // B
+                Assert.Equal(0x22, pixels[i + 1]);  // G
+                Assert.Equal(0x11, pixels[i + 2]);  // R
+                Assert.Equal(0x80, pixels[i + 3]);  // semi-transparent alpha preserved
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(24)]
+    public void DecodeToBgraRaw_DdsUnsupportedBitCount_ReturnsNull(uint bitCount)
+    {
+        // Uncompressed 16/24-bit DDS headers must not be misread as 32-bit pixels.
+        byte[] dds = new byte[128 + 64];
+        "DDS "u8.CopyTo(dds);
+        BitConverter.GetBytes((uint)124).CopyTo(dds, 4); // headerSize
+        BitConverter.GetBytes(4).CopyTo(dds, 12);        // height
+        BitConverter.GetBytes(4).CopyTo(dds, 16);        // width
+        BitConverter.GetBytes((uint)0x40).CopyTo(dds, 80); // pfFlags: DDPF_RGB only
+        BitConverter.GetBytes(bitCount).CopyTo(dds, 88);   // bitCount
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(dds, dds.Length, scaleAndCenter: false);
+        Assert.Null(pixels);
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+    }
+
+    [Theory]
+    [InlineData(0x80000000u)] // 4 + headerSize would wrap to a negative int
+    [InlineData(0xFFFCu)]     // 4 + headerSize would wrap uint to a value <= headerSize
+    [InlineData(uint.MaxValue)]
+    public void DecodeToBgraRaw_DdsMalformedHeaderSize_RejectsInsteadOfOverflowing(uint badHeaderSize)
+    {
+        // Malformed DDS whose declared headerSize would overflow (int)(4 + headerSize).
+        // Must return (null, 0, 0) like any other invalid texture, never throw.
+        byte[] dds = new byte[144];
+        "DDS "u8.CopyTo(dds);
+        BitConverter.GetBytes(badHeaderSize).CopyTo(dds, 4); // headerSize
+        BitConverter.GetBytes(4).CopyTo(dds, 12);            // height (valid-looking)
+        BitConverter.GetBytes(4).CopyTo(dds, 16);            // width
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(dds, dds.Length, scaleAndCenter: false);
+        Assert.Null(pixels);
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+    }
 }

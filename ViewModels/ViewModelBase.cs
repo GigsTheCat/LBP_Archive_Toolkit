@@ -14,6 +14,45 @@ namespace LbpArchiveToolkit.ViewModels
 
         protected readonly IViewService? BaseViewService;
 
+        // CTS lifecycle helpers (shared with the child windows): callers cancel the previous CTS when
+        // replacing it, but never dispose it. The owning operation disposes its own CTS in its finally
+        // block, only after every await that observes its token has finished. Disposing a CTS while an
+        // unwinding background task still touches its token throws ObjectDisposedException.
+        protected readonly System.Threading.Lock CtsLock = new();
+
+        protected CancellationTokenSource ReplaceCts(ref CancellationTokenSource? slot)
+        {
+            var newCts = new CancellationTokenSource();
+            CancellationTokenSource? prev;
+            lock (CtsLock) { prev = slot; slot = newCts; }
+            if (prev != null)
+            {
+                try { prev.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+            return newCts;
+        }
+
+        protected void ReleaseCts(ref CancellationTokenSource? slot, CancellationTokenSource cts)
+        {
+            lock (CtsLock)
+            {
+                if (ReferenceEquals(slot, cts)) slot = null;
+            }
+            cts.Dispose();
+        }
+
+        // Cancel without disposing; the owning operation disposes its own CTS.
+        protected void CancelCts(ref CancellationTokenSource? slot)
+        {
+            lock (CtsLock)
+            {
+                if (slot == null) return;
+                try { slot.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
         public ViewModelBase(IViewService? viewService = null)
         {
             BaseViewService = viewService;

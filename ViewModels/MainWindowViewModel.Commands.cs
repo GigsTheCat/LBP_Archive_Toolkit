@@ -1,6 +1,7 @@
 using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.Models;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 
 namespace LbpArchiveToolkit.ViewModels
@@ -60,6 +61,35 @@ namespace LbpArchiveToolkit.ViewModels
             (AddToPlaylistCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
+        private async Task AddToPlaylistAsync()
+        {
+            // Snapshot before any await: FetchLevelDetailsAsync can take a while, and the
+            // selection can change (or be cleared) in the meantime. Opening the dialog with the
+            // snapshot level (or bailing out if it is no longer selected) avoids a crash on a
+            // null level or a dialog for the wrong level whose details were never fetched.
+            var level = SelectedLevel;
+            if (level == null || _isShuttingDown) return; // teardown: do not open dialogs against a closing window
+
+            if (level.Hash == null || level.Description == null)
+            {
+                var dbService = _dbService;
+                var completeTracking = BeginDbTracking();
+                try
+                {
+                    await dbService.FetchLevelDetailsAsync(level);
+                }
+                finally
+                {
+                    completeTracking();
+                }
+
+                if (_isShuttingDown || SelectedLevel != level) return;
+            }
+
+            _viewService.ShowAddToPlaylistDialog(level);
+            RefreshHeartStates();
+        }
+
         private void InitializeCommands()
         {
             AutocompleteSelectedCommand = new RelayCommand(param => 
@@ -98,7 +128,7 @@ namespace LbpArchiveToolkit.ViewModels
                 IsAutocompleteOpen = false;
                 return SearchAsync();
             }, allowReentrancy: true, onError: ex => _viewService.Alert($"Search failed: {ex.Message}", "Error"));
-            CancelSearchCommand = new RelayCommand(_ => { _searchCts?.Cancel(); StatusText = "Cancelling search..."; });
+            CancelSearchCommand = new RelayCommand(_ => { CancelCts(ref _searchCts); StatusText = "Cancelling search..."; });
             SurpriseMeCommand = new AsyncRelayCommand(_ => SurpriseMeAsync(), allowReentrancy: true, onError: ex => _viewService.Alert($"Random search failed: {ex.Message}", "Error"));
             BackCommand = new RelayCommand(_ => NavigateBack(), _ => _searchHistory.Count > 0);
             ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => _forwardHistory.Count > 0);
@@ -222,18 +252,7 @@ namespace LbpArchiveToolkit.ViewModels
                 SyncSavedLevels();
                 RefreshHeartStates();
             });
-            AddToPlaylistCommand = new AsyncRelayCommand(async _ =>
-            {
-                if (SelectedLevel != null)
-                {
-                    if (SelectedLevel.Hash == null || SelectedLevel.Description == null)
-                    {
-                        await _dbService.FetchLevelDetailsAsync(SelectedLevel);
-                    }
-                    _viewService.ShowAddToPlaylistDialog(SelectedLevel);
-                    RefreshHeartStates();
-                }
-            }, _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to load level details: {ex.Message}", "Error"));
+            AddToPlaylistCommand = new AsyncRelayCommand(_ => AddToPlaylistAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to load level details: {ex.Message}", "Error"));
             OpenDownloadsCommand = new RelayCommand(_ => _viewService.OpenDownloads());
             OpenLogViewerCommand = new RelayCommand(_ => _viewService.OpenLogViewer());
             OpenAboutCommand = new RelayCommand(_ => _viewService.OpenAbout());
