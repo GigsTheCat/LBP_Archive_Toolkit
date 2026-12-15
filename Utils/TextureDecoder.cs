@@ -132,8 +132,9 @@ namespace LbpArchiveToolkit.Utils
 
         public static (byte[]? pixels, int width, int height) DecodeToBgraRaw(byte[] resourceData, int dataLength = -1, bool scaleAndCenter = false)
         {
+            if (resourceData == null) return (null, 0, 0);
             if (dataLength == -1) dataLength = resourceData.Length;
-            if (resourceData == null || dataLength < 4) return (null, 0, 0);
+            if (dataLength < 4 || dataLength > resourceData.Length) return (null, 0, 0);
 
             uint magic = BinaryPrimitives.ReadUInt32BigEndian(resourceData.AsSpan(0, 4));
             
@@ -203,11 +204,18 @@ namespace LbpArchiveToolkit.Utils
                 string typeStr = System.Text.Encoding.ASCII.GetString(resrcType);
                 if (typeStr != "TEX" && typeStr != "GTF") return (null, 0, 0);
 
+                // Binary resources use 0x62 ('b'); LBP GTF/TEX textures use 0x20 (' ').
+                // Encrypted/text variants ('e' / 't') are unsupported and must not be parsed.
+                if (method != (byte)' ' && method != (byte)'b') return (null, 0, 0);
+
                 int mipCount = 1;
                 bool isLinear = false;
 
             if (typeStr == "GTF")
             {
+                // GTF header + chunk-count/mip fields run through byte 47; anything shorter is truncated.
+                if (dataLength < 48) return (null, 0, 0);
+
                 br.BaseStream.Position = 0x14; // GTF header starts exactly 20 bytes into the stream
                 format = br.ReadByte();
 
@@ -222,6 +230,9 @@ namespace LbpArchiveToolkit.Utils
                 width = BigEndianUInt16(br);
                 height = BigEndianUInt16(br);
 
+                // Reject degenerate/crafted dimensions before unswizzling can allocate huge or zero-sized arrays.
+                if (width <= 0 || height <= 0 || mipCount <= 0 || (long)width * height > 4194304) return (null, 0, 0);
+
                 br.BaseStream.Position = 44; // Jump straight into chunk tables
             }
             else
@@ -229,11 +240,18 @@ namespace LbpArchiveToolkit.Utils
                 br.BaseStream.Position = 4; // Go to the chunk count in TEX
             }
 
+            // Both the padding ushort and numChunks must fit before reading them.
+            if (br.BaseStream.Position + 4 > dataLength) return (null, 0, 0);
+
             br.ReadUInt16();
             ushort numChunks = BigEndianUInt16(br);
 
             var chunkInfos = new System.Collections.Generic.List<(ushort comp, ushort decomp)>();
             long totalDecompSize = 0;
+
+            // The full chunk table must fit in the remaining bytes before looping.
+            if ((long)numChunks * 4 > dataLength - br.BaseStream.Position)
+                return (null, 0, 0);
 
             for (int i = 0; i < numChunks; i++)
             {
@@ -244,9 +262,9 @@ namespace LbpArchiveToolkit.Utils
             }
 
             const long MaxAllowedTextureSize = 32 * 1024 * 1024; // 32 MB limit
-            if (totalDecompSize > MaxAllowedTextureSize || totalDecompSize < 0)
+            if (totalDecompSize > MaxAllowedTextureSize || totalDecompSize <= 0)
             {
-                throw new InvalidDataException("Decompressed texture size exceeds safety limits.");
+                return (null, 0, 0);
             }
 
             // Rent from pool to completely bypass Large Object Heap fragmentation
@@ -259,10 +277,11 @@ namespace LbpArchiveToolkit.Utils
                 for (int i = 0; i < numChunks; i++)
                 {
                     var info = chunkInfos[i];
+                    if (info.comp > dataLength - br.BaseStream.Position) return (null, 0, 0);
                     if (info.comp == info.decomp)
                     {
                         int uncompBytesRead = br.Read(finalData, currentPos, info.comp);
-                        if (uncompBytesRead != info.comp) throw new EndOfStreamException("Unexpected end of stream while reading uncompressed texture chunk.");
+                        if (uncompBytesRead != info.comp) return (null, 0, 0);
                     }
                     else
                     {
@@ -270,16 +289,25 @@ namespace LbpArchiveToolkit.Utils
                         try
                         {
                             int compBytesRead = br.Read(deflatedData, 0, info.comp);
-                            if (compBytesRead != info.comp) throw new EndOfStreamException("Unexpected end of stream while reading compressed texture chunk.");
+                            if (compBytesRead != info.comp) return (null, 0, 0);
 
-                            using var msIn = new MemoryStream(deflatedData, 0, info.comp);
-                            using var zlib = new ZLibStream(msIn, CompressionMode.Decompress);
-                            int bytesRead = 0;
-                            while (bytesRead < info.decomp)
+                            try
                             {
-                                int r = zlib.Read(finalData, currentPos + bytesRead, info.decomp - bytesRead);
-                                if (r == 0) break;
-                                bytesRead += r;
+                                using var msIn = new MemoryStream(deflatedData, 0, info.comp);
+                                using var zlib = new ZLibStream(msIn, CompressionMode.Decompress);
+                                int bytesRead = 0;
+                                while (bytesRead < info.decomp)
+                                {
+                                    int r = zlib.Read(finalData, currentPos + bytesRead, info.decomp - bytesRead);
+                                    if (r == 0) break;
+                                    bytesRead += r;
+                                }
+                                // Corrupt or truncated zlib payloads must not surface as exceptions.
+                                if (bytesRead < info.decomp) return (null, 0, 0);
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or IOException)
+                            {
+                                return (null, 0, 0);
                             }
                         }
                         finally

@@ -78,8 +78,9 @@ namespace LbpArchiveToolkit.Utils
 
         public static (BitmapSource? Image, int Width, int Height) DecodeToBitmapSourceCentered(byte[] resourceData, int dataLength = -1, bool scaleAndCenter = true)
         {
+            if (resourceData == null) return (null, 0, 0);
             if (dataLength == -1) dataLength = resourceData.Length;
-            if (resourceData == null || dataLength < 4) return (null, 0, 0);
+            if (dataLength < 4 || dataLength > resourceData.Length) return (null, 0, 0);
 
             var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(resourceData, dataLength, scaleAndCenter);
             

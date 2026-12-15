@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -495,5 +496,272 @@ public class SaveFormatterAndTextureTests : IDisposable
         Assert.Null(pixels);
         Assert.Equal(0, w);
         Assert.Equal(0, h);
+    }
+
+    private static (byte[]? pixels, int width, int height) AssertRejected(byte[] data)
+    {
+        // Malformed inputs must never surface an exception; they must be rejected.
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(data, data.Length, scaleAndCenter: false);
+        Assert.Null(pixels);
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+        return (pixels, w, h);
+    }
+
+    private static void InitTextureHeader(byte[] data, string magic)
+    {
+        // Writes the magic plus the method byte (' '), which the decoder requires to be
+        // 0x20 or 0x62, and the GTF dimension/mip fields so GTF passes the dimension check.
+        for (int i = 0; i < 3; i++) data[i] = (byte)magic[i];
+        data[3] = (byte)' ';
+        if (magic == "GTF")
+        {
+            data[0x14] = 0x85; // FMT_A8R8G8B8
+            data[0x15] = 1;    // mipCount = 1
+            data[0x1C] = 0; data[0x1D] = 4; // width = 4
+            data[0x1E] = 0; data[0x1F] = 4; // height = 4
+        }
+    }
+
+    private static byte[] MakeTexWithSingleUncompressedChunk(byte[] payload)
+    {
+        // Builds a minimal valid "TEX " resource with one uncompressed chunk.
+        // TEX layout: seek to 4, padding ushort at 4..5, numChunks at 6..7, chunk table at 8.
+        // The decoder also requires an overall buffer length of at least 44 bytes; 52 keeps
+        // room for callers that reuse the buffer with GTF-style offsets (numChunks at 46).
+        byte[] tex = new byte[Math.Max(52, 12 + payload.Length)];
+        "TEX "u8.CopyTo(tex);
+        BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(6), 1);    // numChunks = 1
+        BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(8), (ushort)payload.Length);  // comp
+        BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(10), (ushort)payload.Length); // decomp
+        payload.CopyTo(tex, 12);
+        return tex;
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_NullInput_ReturnsNullInsteadOfThrowing()
+    {
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(null!, -1, scaleAndCenter: false);
+        Assert.Null(pixels);
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_DataLengthBeyondBuffer_IsRejected()
+    {
+        byte[] tex = MakeTexWithSingleUncompressedChunk(new byte[16]);
+        // Declaring more data than the buffer actually holds must be rejected, not overrun.
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(tex, tex.Length + 1, scaleAndCenter: false);
+        Assert.Null(pixels);
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+    }
+
+    [Theory]
+    [InlineData(44)]
+    [InlineData(45)]
+    [InlineData(46)]
+    [InlineData(47)]
+    public void DecodeToBgraRaw_TruncatedGtfHeader_ReturnsNullWithoutThrowing(int length)
+    {
+        // GTF headers need bytes through 47 (chunk-count/mip fields); 44-47 byte inputs
+        // must be rejected instead of throwing EndOfStreamException.
+        byte[] full = new byte[44 + 8];
+        "GTF "u8.CopyTo(full);
+        full[0x14] = 0x85;
+        full[0x15] = 1;
+        full[0x1C] = 0; full[0x1D] = 0;
+        full[0x1E] = 0; full[0x1F] = 0;
+        full[46] = 0; full[47] = 0;
+
+        byte[] truncated = new byte[length];
+        Array.Copy(full, truncated, length);
+        AssertRejected(truncated);
+    }
+
+    [Theory]
+    [InlineData("TEXe")]
+    [InlineData("GTFe")]
+    [InlineData("GTFt")]
+    [InlineData("TEXt")]
+    public void DecodeToBgraRaw_EncryptedOrUnsupportedMethodBytes_ReturnsNull(string header)
+    {
+        // Encrypted ('e')/text ('t') resources are unsupported; only the 0x20 and 0x62
+        // method bytes are decodable.
+        byte[] data = MakeTexWithSingleUncompressedChunk(new byte[16]);
+        for (int i = 0; i < 4; i++) data[i] = (byte)header[i];
+        AssertRejected(data);
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfWithBinaryMethodByte_IsStillDecoded()
+    {
+        // Binary GTF resources use the 0x62 ('b') method byte and keep decoding.
+        // Same 4x4 A8R8G8B8 layout as DecodeToBgraRaw_MultiMipGtf, single mip.
+        const int payload = 4 * 4 * 4;
+        byte[] gtf = new byte[44 + 8 + payload];
+        "GTF "u8.CopyTo(gtf);
+        gtf[3] = (byte)'b'; // binary method byte instead of 0x20
+        gtf[0x14] = 0x85;   // FMT_A8R8G8B8
+        gtf[0x15] = 1;      // mipCount
+        gtf[0x1C] = 0; gtf[0x1D] = 4; // width
+        gtf[0x1E] = 0; gtf[0x1F] = 4; // height
+        gtf[46] = 0; gtf[47] = 1;
+        gtf[49] = (byte)payload; gtf[51] = (byte)payload;
+        for (int i = 0; i < payload; i += 4)
+        {
+            gtf[52 + i + 0] = 0xFF; // A (big-endian ARGB)
+            gtf[52 + i + 1] = 0x11; // R
+            gtf[52 + i + 2] = 0x22; // G
+            gtf[52 + i + 3] = 0x33; // B
+        }
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            Assert.Equal(0x33, pixels![0]); // B
+            Assert.Equal(0x22, pixels[1]);  // G
+            Assert.Equal(0x11, pixels[2]);  // R
+            Assert.Equal(0xFF, pixels[3]);  // A
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(65535)]
+    public void DecodeToBgraRaw_NumChunksExceedsRemainingStream_ReturnsNull(ushort declaredChunks)
+    {
+        foreach (string magic in new[] { "TEX", "GTF" })
+        {
+            // TEX keeps numChunks at 6..7, GTF moves it to 46..47. Buffers stay >= 44 bytes
+            // so the declared chunk count (not the overall length check) triggers rejection.
+            bool isTex = magic == "TEX";
+            byte[] tex = MakeTexWithSingleUncompressedChunk(new byte[16]);
+            InitTextureHeader(tex, magic);
+            int numChunksOffset = isTex ? 6 : 46;
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(numChunksOffset), declaredChunks);
+            AssertRejected(tex);
+        }
+    }
+
+    [Theory]
+    [InlineData(600, 65535)] // chunk table total is ~39 MB, just over the 32 MB safety limit
+    [InlineData(600, 0)]     // zero-size payload chunks carry nothing
+    [InlineData(0, 16)]      // zero chunks => zero total decompressed size
+    public void DecodeToBgraRaw_TotalDecompSizeOutOfRange_ReturnsNull(int numChunks, ushort chunkSize)
+    {
+        foreach (string magic in new[] { "TEX", "GTF" })
+        {
+            bool isTex = magic == "TEX";
+            int numChunksOffset = isTex ? 6 : 46;
+            int tableStart = isTex ? 8 : 48;
+            byte[] data = new byte[Math.Max(44, tableStart + numChunks * 4)];
+            InitTextureHeader(data, magic);
+            BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(numChunksOffset), (ushort)numChunks);
+            for (int c = 0; c < numChunks; c++)
+            {
+                int tableOffset = tableStart + c * 4;
+                BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(tableOffset, 2), chunkSize);     // comp (big-endian)
+                BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(tableOffset + 2, 2), chunkSize); // decomp (big-endian)
+            }
+            AssertRejected(data);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_TruncatedChunkPayload_ReturnsNullWithoutThrowing()
+    {
+        foreach (string magic in new[] { "TEX", "GTF" })
+        {
+            // Chunk table promises 64 compressed bytes but the buffer only holds 4 trailing
+            // bytes (TEX: 32 remaining after the table, GTF: 4), so both fall short of comp.
+            // TEX buffers must be at least 44 bytes long for the decoder's overall length gate.
+            bool isTex = magic == "TEX";
+            int numChunksOffset = isTex ? 6 : 46;
+            int tableStart = isTex ? 8 : 48;
+            byte[] tex = new byte[Math.Max(44, tableStart + 4 + 4)];
+            InitTextureHeader(tex, magic);
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(numChunksOffset), 1);
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tableStart, 2), 64);          // comp = 64 (> remaining bytes)
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tableStart + 2, 2), 128);     // decomp = 128 (> comp => zlib path)
+            Array.Fill(tex, (byte)0xDE, tableStart + 4, 4);
+            AssertRejected(tex);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_CorruptZlibChunk_ReturnsNullWithoutThrowing()
+    {
+        foreach (string magic in new[] { "TEX", "GTF" })
+        {
+            // Compressed chunk: comp != decomp, payload is not valid zlib data.
+            ushort decompSize = 64;
+            byte[] garbage = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+            bool isTex = magic == "TEX";
+            int numChunksOffset = isTex ? 6 : 46;
+            int tableStart = isTex ? 8 : 48;
+            byte[] tex = new byte[Math.Max(44, tableStart + 4 + garbage.Length)];
+            InitTextureHeader(tex, magic);
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(numChunksOffset), 1);
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tableStart, 2), (ushort)garbage.Length); // comp
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tableStart + 2, 2), decompSize);         // decomp (> comp => zlib path)
+            Array.Copy(garbage, 0, tex, tableStart + 4, garbage.Length);
+            AssertRejected(tex);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_TruncatedZlibStream_ReturnsNullWithoutThrowing()
+    {
+        // Valid zlib stream truncated mid-data: comp < decomp but the stream ends early.
+        byte[] raw = new byte[256];
+        using var ms = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(raw, 0, raw.Length);
+        }
+        byte[] compressed = ms.ToArray();
+        byte[] truncatedCompressed = new byte[compressed.Length / 2];
+        Array.Copy(compressed, truncatedCompressed, truncatedCompressed.Length);
+
+        // GTF keeps the decode path; declare decomp 256 with the truncated comp size.
+        byte[] gtf = new byte[52 + truncatedCompressed.Length];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x85;
+        gtf[0x15] = 1;
+        gtf[0x1C] = 0; gtf[0x1D] = 16;
+        gtf[0x1E] = 0; gtf[0x1F] = 16;
+        gtf[46] = 0; gtf[47] = 1;
+        gtf[49] = (byte)truncatedCompressed.Length;
+        gtf[50] = 1; gtf[51] = 0; // decomp = 256
+        Array.Copy(truncatedCompressed, 0, gtf, 52, truncatedCompressed.Length);
+        AssertRejected(gtf);
+    }
+
+    [Theory]
+    [InlineData(0, 4, 1)]  // zero width
+    [InlineData(4, 0, 1)]  // zero height
+    [InlineData(0, 0, 0)]  // zero dimensions and zero mipmaps
+    [InlineData(4, 4, 0)]  // zero mipmaps
+    [InlineData(0x7FFF, 0x7FFF, 1)] // 32767 x 32767 overflows every buffer the decoder can carve
+    public void DecodeToBgraRaw_GtfBadDimensions_ReturnsNullWithoutThrowing(int width, int height, int mipCount)
+    {
+        byte[] gtf = new byte[44 + 8];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x85; // FMT_A8R8G8B8 (swizzled)
+        gtf[0x15] = (byte)mipCount;
+        gtf[0x1C] = (byte)(width >> 8); gtf[0x1D] = (byte)width;
+        gtf[0x1E] = (byte)(height >> 8); gtf[0x1F] = (byte)height;
+        gtf[46] = 0; gtf[47] = 1;
+        gtf[49] = 0x08; gtf[51] = 0x08; // 8-byte uncompressed chunk
+        AssertRejected(gtf);
     }
 }

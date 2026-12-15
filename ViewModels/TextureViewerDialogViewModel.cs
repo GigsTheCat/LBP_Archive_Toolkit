@@ -43,6 +43,11 @@ namespace LbpArchiveToolkit.ViewModels
 
         public Action? RequestClose { get; set; }
 
+        /// <summary>
+        /// The active texture-load run so callers and tests can await it.
+        /// </summary>
+        internal Task LoadTask { get; private set; } = Task.CompletedTask;
+
         public TextureViewerDialogViewModel(IViewService viewService, string backupPath, string levelName) : base(viewService)
         {
             _viewService = viewService;
@@ -53,7 +58,7 @@ namespace LbpArchiveToolkit.ViewModels
             ExportAllCommand = new AsyncRelayCommand(ExecuteExportAllAsync, canExecute: _ => !IsLoading, onError: ex => _viewService.Alert($"Export failed:\n{ex.Message}", "Error"));
             CloseCommand = new RelayCommand(_ => RequestClose?.Invoke());
 
-            _ = RunSafeAsync(LoadTexturesAsync, "TextureViewerDialogViewModel.LoadTexturesAsync", showErrorAlert: true);
+            LoadTask = RunSafeAsync(LoadTexturesAsync, "TextureViewerDialogViewModel.LoadTexturesAsync", showErrorAlert: true);
         }
 
         private async Task LoadTexturesAsync()
@@ -84,16 +89,25 @@ namespace LbpArchiveToolkit.ViewModels
                 int loaded = 0;
                 foreach (var kvp in textureCandidates)
                 {
-                    var result = await Task.Run(() => _viewService.DecodeImage(kvp.Value, -1, false));
-                    if (result.Image != null)
+                    // Per-item isolation: a single corrupt/encrypted texture must not
+                    // abort the loop or discard the other valid textures.
+                    try
                     {
-                        Textures.Add(new TextureItem 
-                        { 
-                            ImageSource = result.Image, 
-                            Hash = kvp.Key,
-                            Dimensions = $"{result.Width}x{result.Height}"
-                        });
-                        loaded++;
+                        var result = await Task.Run(() => _viewService.DecodeImage(kvp.Value, -1, false));
+                        if (result.Image != null)
+                        {
+                            Textures.Add(new TextureItem 
+                            { 
+                                ImageSource = result.Image, 
+                                Hash = kvp.Key,
+                                Dimensions = $"{result.Width}x{result.Height}"
+                            });
+                            loaded++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log($"TextureViewerDialogViewModel.LoadTexturesAsync ({kvp.Key})", ex);
                     }
                 }
                 StatusText = $"Found {loaded} images in archive.";

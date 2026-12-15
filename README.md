@@ -3,7 +3,7 @@ This app allows you to search the LBP archive for levels to download and backup.
 
 ## Prerequisites
 - **Windows 10 or 11** (x64)
-- **.NET 11 preview Desktop Runtime** (if you don't have it, you'll be prompted to download it from Microsoft when you start the app)
+- **.NET 11 Desktop Runtime** (if you don't have it, you'll be prompted to download it from Microsoft when you start the app)
   
 ## How to Use
 1. [Download](https://github.com/GigsTheCat/LBP_Archive_Toolkit/releases) the latest `.zip` release, extract it, and place the app folder anywhere.
@@ -27,7 +27,7 @@ This app allows you to search the LBP archive for levels to download and backup.
 If you'd like to compile the application yourself instead of downloading the pre-packaged release, follow these steps:
 
 ### Requirements
-* [Visual Studio 2026](https://visualstudio.microsoft.com/) (with the **.NET Desktop Development** workload and preview features enabled) OR the [.NET 11 preview SDK](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) if using the command line.
+* [Visual Studio 2026](https://visualstudio.microsoft.com/) (with the **.NET Desktop Development** workload) OR the [.NET 11 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) if using the command line.
 
 ### Command Line Instructions
 1. Clone the repository:
