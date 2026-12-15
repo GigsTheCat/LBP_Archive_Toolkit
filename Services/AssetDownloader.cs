@@ -425,6 +425,31 @@ namespace LbpArchiveToolkit.Services
             };
         }
 
+        private const double MinRetryDelayMs = 1000.0;
+        private const double MaxRetryDelayMs = 120000.0;
+
+        internal static int ComputeRetryDelayMs(
+            System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter,
+            int statusCode,
+            int currentTry,
+            DateTimeOffset? utcNow = null)
+        {
+            int fallback = statusCode == 429 ? 10000 : 2000 * currentTry;
+
+            // Clamp in double space: casting a huge Delta (e.g. > ~24.8 days) to int first
+            // would overflow to a negative value and wrongly clamp to the minimum.
+            if (retryAfter?.Delta is TimeSpan delta)
+                return (int)Math.Clamp(delta.TotalMilliseconds, MinRetryDelayMs, MaxRetryDelayMs);
+
+            if (retryAfter?.Date is DateTimeOffset retryDate)
+            {
+                double rawMs = (retryDate - (utcNow ?? DateTimeOffset.UtcNow)).TotalMilliseconds;
+                return (int)Math.Clamp(rawMs, MinRetryDelayMs, MaxRetryDelayMs);
+            }
+
+            return (int)Math.Clamp(fallback, MinRetryDelayMs, MaxRetryDelayMs);
+        }
+
         private static async ValueTask<(bool success, byte[]? data, string? failReason)> FetchFileWithRetriesAsync(string currentHash, DownloadContext ctx)
         {
             int maxRetries = 5;
@@ -547,10 +572,8 @@ namespace LbpArchiveToolkit.Services
                     {
                         failReason = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
 
-                        if (response.Headers.RetryAfter != null && response.Headers.RetryAfter.Delta.HasValue)
-                            delayMs = (int)response.Headers.RetryAfter.Delta.Value.TotalMilliseconds;
-                        else if ((int)response.StatusCode == 429)
-                            delayMs = 10000;
+                        // Always within [1000, 120000], safe for Task.Delay below.
+                        delayMs = ComputeRetryDelayMs(response.Headers.RetryAfter, (int)response.StatusCode, currentTry);
 
                         hitRateLimit = true;
 

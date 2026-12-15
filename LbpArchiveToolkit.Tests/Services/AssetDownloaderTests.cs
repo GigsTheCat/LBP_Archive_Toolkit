@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -54,6 +55,44 @@ public class AssetDownloaderTests : IDisposable
         {
             string url = request.RequestUri!.ToString();
             string hash = url.Split('/')[^1];
+
+            if (_responses.TryGetValue(hash, out var entry))
+            {
+                var msg = new HttpResponseMessage(entry.status);
+                if (entry.body != null) msg.Content = new ByteArrayContent(entry.body);
+                return Task.FromResult(msg);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private sealed class RetryOnceRateLimitHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, (HttpStatusCode status, byte[]? body)> _responses;
+        private readonly Func<RetryConditionHeaderValue> _retryAfterFactory;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _attempts = new(StringComparer.Ordinal);
+
+        public RetryOnceRateLimitHandler(
+            Dictionary<string, (HttpStatusCode status, byte[]? body)> responses,
+            Func<RetryConditionHeaderValue> retryAfterFactory)
+        {
+            _responses = responses;
+            _retryAfterFactory = retryAfterFactory;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri!.ToString();
+            string hash = url.Split('/')[^1];
+
+            int attempt = _attempts.AddOrUpdate(hash, 1, (_, n) => n + 1);
+            if (attempt == 1)
+            {
+                var limited = new HttpResponseMessage((HttpStatusCode)429);
+                limited.Headers.RetryAfter = _retryAfterFactory();
+                return Task.FromResult(limited);
+            }
 
             if (_responses.TryGetValue(hash, out var entry))
             {
@@ -133,6 +172,120 @@ public class AssetDownloaderTests : IDisposable
         cmd.Parameters.AddWithValue("@root", rootHash);
         cmd.Parameters.AddWithValue("@icon", iconHash);
         cmd.ExecuteNonQuery();
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_NegativeDelta_ClampsToMinimum()
+    {
+        var retryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(-30));
+        Assert.Equal(1000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_ZeroDelta_ClampsToMinimum()
+    {
+        var retryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
+        Assert.Equal(1000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_HugeDelta_ClampsToMaximum_NotIntOverflow()
+    {
+        // 30 days in ms overflows int; casting before clamping would wrap negative and yield 1000.
+        var retryAfter = new RetryConditionHeaderValue(TimeSpan.FromDays(30));
+        Assert.Equal(120000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_NormalDelta_ReturnsUnclampedValue()
+    {
+        var retryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(5));
+        Assert.Equal(5000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_PastHttpDate_ClampsToMinimum()
+    {
+        DateTimeOffset now = new(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+        var retryAfter = new RetryConditionHeaderValue(now.AddSeconds(-10));
+        Assert.Equal(1000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 503, 1, now));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_HttpDateInFuture_ReturnsDifference()
+    {
+        DateTimeOffset now = new(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+        var retryAfter = new RetryConditionHeaderValue(now.AddSeconds(15));
+        Assert.Equal(15000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1, now));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_HttpDateFarInFuture_ClampsToMaximum()
+    {
+        DateTimeOffset now = new(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+        var retryAfter = new RetryConditionHeaderValue(now.AddDays(10));
+        Assert.Equal(120000, AssetDownloader.ComputeRetryDelayMs(retryAfter, 429, 1, now));
+    }
+
+    [Fact]
+    public void ComputeRetryDelayMs_MissingRetryAfter_UsesStatusCodeFallbacks()
+    {
+        Assert.Equal(10000, AssetDownloader.ComputeRetryDelayMs(null, 429, 1));
+        Assert.Equal(6000, AssetDownloader.ComputeRetryDelayMs(null, 503, 3));
+    }
+
+    [Theory]
+    [InlineData("delta")]
+    [InlineData("negativeDelta")]
+    [InlineData("pastDate")]
+    public async Task RunExtractionProcessAsync_RetriesAfterRateLimit_WithExtremeRetryAfterHeaders(string scenario)
+    {
+        AssetDownloader.CleanupLocalArchives();
+        try
+        {
+            byte[] depBytes = "unused_dep"u8.ToArray();
+            string depHash = Convert.ToHexStringLower(SHA1.HashData(depBytes));
+            byte[] rootBytes = BuildMinimalLvlWithDependency(depHash);
+            string rootHash = Convert.ToHexStringLower(SHA1.HashData(rootBytes));
+
+            CreateMinimalDb(321, rootHash, "01020304");
+
+            var lvl = new LevelItem
+            {
+                Id = 321,
+                LevelName = "Rate Limited Level",
+                Creator = "Tester",
+                Game = "LBP1",
+                Hash = rootHash,
+                IconHash = "01020304"
+            };
+
+            Func<RetryConditionHeaderValue> factory = scenario switch
+            {
+                "delta" => () => new RetryConditionHeaderValue(TimeSpan.FromSeconds(-5)),
+                "negativeDelta" => () => new RetryConditionHeaderValue(TimeSpan.FromSeconds(-30)),
+                _ => () => new RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddSeconds(-10))
+            };
+
+            var responses = new Dictionary<string, (HttpStatusCode, byte[]?)>(StringComparer.Ordinal)
+            {
+                [rootHash] = (HttpStatusCode.OK, rootBytes),
+                [depHash] = (HttpStatusCode.OK, depBytes)
+            };
+
+            // First 429 attempt for the root hash carries an extreme Retry-After;
+            // clamping must keep the delay bounded so extraction completes promptly.
+            using var client = new HttpClient(new RetryOnceRateLimitHandler(responses, factory));
+            var config = new ExtractionConfig { DownloadServer = "zaprit", MaxParallelDownloads = 2 };
+
+            ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None);
+
+            Assert.IsType<ExtractionResult.Success>(result);
+        }
+        finally
+        {
+            AssetDownloader.CleanupLocalArchives();
+        }
     }
 
     [Fact]

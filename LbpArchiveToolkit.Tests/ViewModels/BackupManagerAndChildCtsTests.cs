@@ -5,12 +5,14 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Services;
+using LbpArchiveToolkit.Utils;
 using LbpArchiveToolkit.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -451,6 +453,123 @@ public class BackupManagerAndChildCtsTests : IDisposable
         Assert.DoesNotContain("ObjectDisposedException", newContent);
     }
 
+    // ------------------------------------------------------- Edit icon path
+
+    /// <summary>Creates a small valid PNG on disk and returns its path.</summary>
+    private string CreateTempPngFile(string name)
+    {
+        byte[] bgra = new byte[16 * 4];
+        Array.Fill(bgra, (byte)0xFF);
+        string pngPath = Path.Combine(_tempDir, name);
+        File.WriteAllBytes(pngPath, TextureDecoder.EncodeBgraToPng(bgra, 2, 2));
+        return pngPath;
+    }
+
+    private static byte[] BuildSlotList(string npHandle, string name, string desc)
+    {
+        var info = new SlotInfo
+        {
+            NpHandle = npHandle,
+            Name = name,
+            Description = desc,
+            RootLevelHash = Convert.ToHexStringLower(SHA1.HashData("root"u8)),
+            GameVersion = 3,
+            InitiallyLocked = false,
+            IsSubLevel = false,
+            Shareable = true
+        };
+        return SltbProcessor.MakeSlotList(LbpConstants.HEAD_LBP3_BASE, 0, 0, info);
+    }
+
+    [Fact]
+    public async Task EditCommand_Ps3BackupWithoutIcon_ParsesRootIconPathAndRefreshesAfterEdit()
+    {
+        string root = Path.Combine(_tempDir, "icon_backups");
+        string backupPath = Path.Combine(root, "BCES01663LEVEL00000042");
+        Directory.CreateDirectory(backupPath);
+
+        byte[] slt = BuildSlotList("IconAuthor", "Before Edit", "Old Desc");
+        byte[] sltHash = SHA1.HashData(slt);
+        var resources = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [Convert.ToHexStringLower(sltHash)] = slt
+        };
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_BASE, 0, 0, sltHash, resources, backupPath, isPs4: false);
+        byte[] sfo = Ps3SaveFormatter.MakeSfo("Before Edit", Path.GetFileName(backupPath), "IconAuthor", "Old Desc", 3);
+        File.WriteAllBytes(Path.Combine(backupPath, "PARAM.SFO"), sfo);
+        // No ICON0.PNG and no sce_sys\icon0.png: this is the regression scenario.
+
+        string newIconPath = CreateTempPngFile("new_icon.png");
+        var viewService = new StubViewService
+        {
+            EditDialogSuccess = true,
+            EditDialogNewName = "Before Edit",
+            EditDialogNewDesc = "Old Desc",
+            EditDialogNewIconPath = newIconPath,
+            EditDialogNewLocked = false,
+            EditDialogNewSubLevel = false,
+            EditDialogNewShareable = true,
+            CreateIconFromImageResult = File.ReadAllBytes(newIconPath),
+            LoadImageMarker = new object()
+        };
+
+        var vm = await CreateLoadedBackupManagerAsync(root, viewService);
+        var selected = Assert.Single(vm.BackupList);
+        Assert.Equal(Path.Combine(backupPath, "ICON0.PNG"), selected.IconPath);
+
+        var items = new List<BackupItemViewModel> { selected };
+        var editCmd = (AsyncRelayCommand)vm.EditCommand;
+        Assert.True(editCmd.CanExecute(items));
+        await editCmd.ExecuteAsync(items);
+        await WaitUntilAsync(() => vm.StatusText == "Level info updated successfully!");
+
+        Assert.True(File.Exists(Path.Combine(backupPath, "ICON0.PNG")));
+        Assert.False(File.Exists(Path.Combine(backupPath, "sce_sys", "icon0.png")));
+        Assert.Equal(Path.Combine(backupPath, "ICON0.PNG"), selected.IconPath);
+        Assert.Contains(Path.Combine(backupPath, "ICON0.PNG"), viewService.LoadImagePaths);
+        Assert.NotNull(vm.IconSource);
+        Assert.Equal("", vm.IconStatusText);
+
+        // A second edit must pass the refreshed root icon path into the dialog. Use a fresh
+        // temp PNG on disk so the assertion doesn't depend on the stub not reading the file.
+        // (The first edit's cleanup deletes newIconPath from temp.)
+        string secondIconPath = CreateTempPngFile("second_icon.png");
+        viewService.EditDialogNewIconPath = secondIconPath;
+        viewService.CreateIconFromImageResult = File.ReadAllBytes(secondIconPath);
+
+        await editCmd.ExecuteAsync(items);
+        await WaitUntilAsync(() => viewService.ShowEditInfoDialogCurrentIconPaths.Count >= 2);
+        Assert.Equal(Path.Combine(backupPath, "ICON0.PNG"), viewService.ShowEditInfoDialogCurrentIconPaths[^1]);
+
+        vm.Cleanup();
+    }
+
+    [Fact]
+    public async Task ParseBackupFolder_Ps4Backup_ResolvesSceSysIconPath()
+    {
+        string root = Path.Combine(_tempDir, "icon_backups_ps4");
+        string backupPath = Path.Combine(root, "CUSA00063LEVEL00000001");
+        string sceSysDir = Path.Combine(backupPath, "sce_sys");
+        Directory.CreateDirectory(sceSysDir);
+
+        byte[] slt = BuildSlotList("IconAuthor", "Ps4 Level", "Desc");
+        byte[] sltHash = SHA1.HashData(slt);
+        var resources = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [Convert.ToHexStringLower(sltHash)] = slt
+        };
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_PS4_BASE, 0, 0, sltHash, resources, backupPath, isPs4: true);
+        File.WriteAllBytes(Path.Combine(sceSysDir, "param.sfo"),
+            Ps4SaveFormatter.MakeSfo("Ps4 Level", Path.GetFileName(backupPath), "IconAuthor", "Desc", "CUSA00063", 512));
+        // No sce_sys\icon0.png: the resolved path must still point there for a PS4 backup.
+
+        var vm = await CreateLoadedBackupManagerAsync(root);
+        var selected = Assert.Single(vm.BackupList);
+        Assert.Equal(Path.Combine(backupPath, "sce_sys", "icon0.png"), selected.IconPath);
+
+        vm.Cleanup();
+    }
+
     // ---------------------------------------------------------- test doubles
 
     /// <summary>
@@ -571,20 +690,42 @@ public class BackupManagerAndChildCtsTests : IDisposable
             return OpenFolderDialogResult;
         }
         public string? ShowImageCropDialog(string imagePath) => null;
-        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable) => default;
+
+        // ShowEditInfoDialog / LoadImage / CreateIconFromImage recording + configuration for edit-icon tests.
+        public bool EditDialogSuccess { get; set; }
+        public string EditDialogNewName { get; set; } = "";
+        public string EditDialogNewDesc { get; set; } = "";
+        public string? EditDialogNewIconPath { get; set; }
+        public bool EditDialogNewLocked { get; set; }
+        public bool EditDialogNewSubLevel { get; set; }
+        public bool EditDialogNewShareable { get; set; } = true;
+        public byte[] CreateIconFromImageResult { get; set; } = Array.Empty<byte>();
+        public object? LoadImageMarker { get; set; }
+        public List<string?> ShowEditInfoDialogCurrentIconPaths { get; } = new();
+        public List<string?> LoadImagePaths { get; } = new();
+
+        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
+        {
+            lock (_alertLock) { ShowEditInfoDialogCurrentIconPaths.Add(currentIconPath); }
+            return (EditDialogSuccess, EditDialogNewName, EditDialogNewDesc, EditDialogNewIconPath, EditDialogNewLocked, EditDialogNewSubLevel, EditDialogNewShareable);
+        }
         public void ShowTextureViewerDialog(string backupPath, string levelName) { }
         public void SetClipboardText(string text) { }
         public void SetClipboardImage(object image) { }
         public void OpenUrl(string url) { }
         public void OpenDirectory(string path) { }
-        public object? LoadImage(string filePath) => null;
+        public object? LoadImage(string filePath)
+        {
+            lock (_alertLock) { LoadImagePaths.Add(filePath); }
+            return LoadImageMarker;
+        }
         public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true)
         {
             // Minimal "valid" result so IconLoaderService treats the fetched bytes as a decoded image.
             return (new object(), 1, 1);
         }
         public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
-        public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
+        public byte[] CreateIconFromImage(string filePath) => CreateIconFromImageResult;
         public void SaveImageToFile(object image, string filePath) { }
         public void InvokeOnUIThread(Action action) => action();
         public Task InvokeOnUIThreadAsync(Action action) { action(); return Task.CompletedTask; }

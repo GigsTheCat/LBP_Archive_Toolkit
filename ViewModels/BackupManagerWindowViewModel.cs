@@ -122,13 +122,32 @@ namespace LbpArchiveToolkit.ViewModels
             if (BackupList.Any()) SelectedBackup = BackupList[0];
         }
 
+        // Same PS3/PS4 detection used by Far4Archive.ReadSaveArchive and SaveDataBuilder.UpdateLevelInfo,
+        // so icon path resolution stays consistent with where edits actually write the icon.
+        private static bool IsPs4Backup(string folderPath) =>
+            File.Exists(Path.Combine(folderPath, "L0")) ||
+            File.Exists(Path.Combine(folderPath, "sce_sys", "param.sfo"));
+
+        // Resolved by platform type rather than file existence: SaveDataBuilder.UpdateLevelInfo always
+        // writes the edited icon to this location, even when the file does not exist yet.
+        private static string GetBackupIconPath(string folderPath) =>
+            IsPs4Backup(folderPath)
+                ? Path.Combine(folderPath, "sce_sys", "icon0.png")
+                : Path.Combine(folderPath, "ICON0.PNG");
+
         private BackupItemViewModel ParseBackupFolder(string folderPath, string folderName)
         {
-            string sfoPath = Path.Combine(folderPath, "PARAM.SFO");
-            if (!File.Exists(sfoPath)) sfoPath = Path.Combine(folderPath, "sce_sys", "param.sfo");
+            bool isPs4 = IsPs4Backup(folderPath);
 
-            string iconPath = Path.Combine(folderPath, "ICON0.PNG");
-            if (!File.Exists(iconPath)) iconPath = Path.Combine(folderPath, "sce_sys", "icon0.png");
+            string sfoPath = isPs4
+                ? Path.Combine(folderPath, "sce_sys", "param.sfo")
+                : Path.Combine(folderPath, "PARAM.SFO");
+            if (!File.Exists(sfoPath))
+                sfoPath = isPs4
+                    ? Path.Combine(folderPath, "PARAM.SFO")
+                    : Path.Combine(folderPath, "sce_sys", "param.sfo");
+
+            string iconPath = GetBackupIconPath(folderPath);
 
             string levelName = "Unknown Level";
             string creator = "Unknown";
@@ -327,7 +346,11 @@ namespace LbpArchiveToolkit.ViewModels
                         backupToUpdate.IsLocked = newLocked;
                         backupToUpdate.IsSubLevel = newSubLevel;
                         backupToUpdate.IsShareable = newShareable;
-                        
+
+                        // An edit can create the icon file (e.g. ICON0.PNG on a PS3 backup that lacked it),
+                        // so re-resolve the path before refreshing the preview to avoid showing a stale "No icon".
+                        backupToUpdate.IconPath = GetBackupIconPath(backupToUpdate.FullPath!);
+
                         // Force UI refresh
                         _ = RunSafeAsync(UpdateSelectionDetailsAsync, "BackupManagerWindowViewModel.ExecuteEditAsync.Refresh");
                         if (newIcon != null) LoadIconPreview(backupToUpdate.IconPath);
