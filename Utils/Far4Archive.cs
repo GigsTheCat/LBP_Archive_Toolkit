@@ -15,7 +15,7 @@ namespace LbpArchiveToolkit.Utils
     {
         public static (uint head, ushort branchId, ushort branchRev, byte[] sltHash, SortedDictionary<string, byte[]> hashes) ReadSaveArchive(string bkpDir)
         {
-            var msArchive = new MemoryStream();
+            using var msArchive = new MemoryStream();
             int chunkIndex = 0;
             bool isPs4 = File.Exists(Path.Combine(bkpDir, "L0")) || File.Exists(Path.Combine(bkpDir, "sce_sys", "param.sfo"));
             
@@ -33,38 +33,65 @@ namespace LbpArchiveToolkit.Utils
                 chunkIndex++;
             }
 
+            if (chunkIndex == 0 || msArchive.Length == 0)
+                throw new InvalidDataException("Backup directory does not contain a valid FAR4 save archive (missing chunk files).");
+
             if (!msArchive.TryGetBuffer(out ArraySegment<byte> bufferSegment))
             {
                 bufferSegment = new ArraySegment<byte>(msArchive.ToArray());
             }
             byte[] buffer = bufferSegment.Array!;
             int bufferLength = bufferSegment.Count;
-            
+
+            // Minimum non-Vita archive size: 132 saveKey + 20 HMAC-SHA1 MAC + 8 footer.
+            if (bufferLength < 160)
+                throw new InvalidDataException($"Save archive is truncated or corrupted ({bufferLength} bytes; expected at least 160 bytes).");
+
             using var ms = new MemoryStream(buffer, bufferSegment.Offset, bufferLength, writable: false);
             using var br = new BinaryReader(ms);
 
             ms.Position = bufferLength - 4;
             uint magic = BinaryPrimitives.ReadUInt32BigEndian(br.ReadBytes(4));
-            bool isVita = (magic & 0xFF) == 53; // '5'
+            if (magic != 0x46415234 && magic != 0x46415235)
+                throw new InvalidDataException("Invalid save archive header/footer magic (expected FAR4 or FAR5).");
+            bool isVita = magic == 0x46415235;
+
+            // Minimum Vita archive size: 140 saveKey + 20 MAC + 12 footer.
+            if (isVita && bufferLength < 172)
+                throw new InvalidDataException($"Vita save archive is truncated or corrupted ({bufferLength} bytes; expected at least 172 bytes).");
 
             ms.Position = bufferLength - 8;
-            int entryCount = (int)BinaryPrimitives.ReadUInt32BigEndian(br.ReadBytes(4));
+            uint rawEntryCount = BinaryPrimitives.ReadUInt32BigEndian(br.ReadBytes(4));
 
-            int fragments = 0;
+            uint rawFragments = 0;
             if (isVita) {
                 ms.Position = bufferLength - 12;
-                fragments = (int)BinaryPrimitives.ReadUInt32LittleEndian(br.ReadBytes(4));
+                rawFragments = BinaryPrimitives.ReadUInt32LittleEndian(br.ReadBytes(4));
             }
-            
-            int footerSize = isVita ? 12 : 8;
-            int saveKeySize = isVita ? (140 + 4 * fragments) : 132;
-            int fatOffset = bufferLength - footerSize - 20 - (entryCount * 0x1c);
-            int saveKeyOffset = fatOffset - saveKeySize;
 
-            ms.Position = saveKeyOffset;
+            // All offsets computed with long arithmetic so crafted/corrupted values cannot wrap around in int.
+            // (Maximum rawFragments * 4 is ~16 GiB and rawEntryCount * 0x1c is ~78 GiB, both
+            // far below long.MaxValue, so these products cannot overflow in 64 bits.)
+            long footerSize = isVita ? 12 : 8;
+            long saveKeySize = isVita ? (140L + 4L * rawFragments) : 132L;
+            long fatOffset = (long)bufferLength - footerSize - 20L - (rawEntryCount * 0x1cL);
+            long saveKeyOffset = fatOffset - saveKeySize;
+            long hashOffset = (isVita ? 0x50L : 0x48L) + (saveKeySize - (isVita ? 140L : 132L));
+
+            if (rawEntryCount > int.MaxValue
+                || saveKeySize < 132 || saveKeyOffset < 0
+                || fatOffset < 0 || fatOffset > (long)bufferLength - footerSize - 20
+                || saveKeyOffset + hashOffset + 20L > fatOffset)
+                throw new InvalidDataException("Save archive footer or FAT table is corrupted.");
+
+            int entryCount = (int)rawEntryCount;
+            int fatOffsetInt = (int)fatOffset;
+            int saveKeyOffsetInt = (int)saveKeyOffset;
+
+            ms.Position = saveKeyOffsetInt;
             
             bool isLittleEndianSaveKey = isVita;
-            if (!isVita && buffer[bufferSegment.Offset + saveKeyOffset + 0x8] != 0) {
+            if (!isVita && buffer[bufferSegment.Offset + saveKeyOffsetInt + 0x8] != 0) {
                 isLittleEndianSaveKey = true;
             }
             
@@ -83,11 +110,10 @@ namespace LbpArchiveToolkit.Utils
                 branchRev = BinaryPrimitives.ReadUInt16BigEndian(br.ReadBytes(2));
             }
 
-            int hashOffset = (isVita ? 0x50 : 0x48) + (saveKeySize - (isVita ? 140 : 132));
-            ms.Position = saveKeyOffset + hashOffset;
+            ms.Position = saveKeyOffsetInt + (int)hashOffset;
             byte[] sltHash = br.ReadBytes(20);
 
-            ms.Position = fatOffset;
+            ms.Position = fatOffsetInt;
             var hashes = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
             Span<byte> hashBuf = stackalloc byte[20];
             Span<byte> uintBuf = stackalloc byte[4];
@@ -103,7 +129,8 @@ namespace LbpArchiveToolkit.Utils
                 ms.ReadExactly(uintBuf);
                 uint size = BinaryPrimitives.ReadUInt32BigEndian(uintBuf);
 
-                if (offset + size > bufferLength) continue;
+                // Cast to long before adding so overflowing offsets/sizes cannot wrap around uint addition.
+                if ((long)offset + size > saveKeyOffsetInt) continue;
 
                 byte[] data = new byte[size];
                 Array.Copy(buffer, bufferSegment.Offset + (int)offset, data, 0, size);
