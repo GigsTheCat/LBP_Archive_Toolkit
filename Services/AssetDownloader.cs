@@ -41,11 +41,25 @@ namespace LbpArchiveToolkit.Services
         private static readonly System.Threading.Lock _limiterLock = new();
 
         private enum ArchiveLayout { Flat, Dry23r, Dry5Nested, Dry5Flat }
-        private static readonly ConcurrentDictionary<string, ArchiveLayout> _layoutCache = new();
+
+        private readonly record struct CachedLayout(ArchiveLayout Layout, DateTime RootLastWriteUtc, long CachedAtTick64);
+
+        private static readonly TimeSpan DefaultLayoutCacheTtl = TimeSpan.FromSeconds(5);
+        private static readonly ConcurrentDictionary<string, CachedLayout> _layoutCache = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Clears the cached local-archive layout probes. Kept separate from CleanupLocalArchives()
+        /// so callers (e.g. settings changes) can clear the layout cache without cancelling
+        /// _globalRateLimitCts or disposing _rateLimiter during active HTTP downloads.
+        /// </summary>
+        public static void InvalidateLayoutCache()
+        {
+            _layoutCache.Clear();
+        }
 
         public static void CleanupLocalArchives()
         {
-            _layoutCache.Clear();
+            InvalidateLayoutCache();
 
             lock (_rateLimitLock)
             {
@@ -72,8 +86,23 @@ namespace LbpArchiveToolkit.Services
             return !hash.AsSpan().ContainsAnyExcept(HexChars);
         }
 
-        private static ArchiveLayout DetermineLayoutRobust(string baseDir)
+        private static string NormalizeArchiveBaseDir(string baseDir)
         {
+            try
+            {
+                return Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return baseDir;
+            }
+        }
+
+        private static ArchiveLayout? DetermineLayoutRobust(string baseDir)
+        {
+            // Never cache a layout probe for a temporarily missing/unmounted directory.
+            if (!Directory.Exists(baseDir)) return null;
+
             try
             {
                 foreach (string dir in Directory.EnumerateDirectories(baseDir))
@@ -86,7 +115,10 @@ namespace LbpArchiveToolkit.Services
                     if (name.StartsWith("dry") && name.Length == 5)
                     {
                         string p1 = name.Substring(3, 2);
-                        if (Directory.Exists(Path.Combine(dir, p1)))
+                        // Guard against invalid path characters in odd directory names so the
+                        // probe fails closed (Dry5Flat) instead of throwing out of the enumeration.
+                        bool p1IsSafe = !p1.AsSpan().ContainsAnyExcept(HexChars);
+                        if (p1IsSafe && Directory.Exists(Path.Combine(dir, p1)))
                             return ArchiveLayout.Dry5Nested;
                         else
                             return ArchiveLayout.Dry5Flat;
@@ -99,44 +131,74 @@ namespace LbpArchiveToolkit.Services
             catch (Exception ex)
             {
                 LbpArchiveToolkit.LogManager.Log("AssetDownloader.DetermineLayoutRobust", ex);
+                return null;
             }
 
             return ArchiveLayout.Flat;
         }
 
-        public static async ValueTask<byte[]?> ExtractLocalArchiveToMemoryAsync(string hash, string baseDir, CancellationToken token)
+        private static ArchiveLayout? GetOrRefreshLayout(string normalizedBaseDir, TimeSpan ttl)
+        {
+            if (!Directory.Exists(normalizedBaseDir))
+            {
+                _layoutCache.TryRemove(normalizedBaseDir, out _);
+                return null;
+            }
+
+            DateTime rootLastWriteUtc = Directory.GetLastWriteTimeUtc(normalizedBaseDir);
+            long now = Environment.TickCount64;
+
+            if (_layoutCache.TryGetValue(normalizedBaseDir, out var cached) &&
+                (now - cached.CachedAtTick64) < (long)ttl.TotalMilliseconds &&
+                cached.RootLastWriteUtc == rootLastWriteUtc)
+            {
+                return cached.Layout;
+            }
+
+            ArchiveLayout? detected = DetermineLayoutRobust(normalizedBaseDir);
+            if (detected == null)
+            {
+                _layoutCache.TryRemove(normalizedBaseDir, out _);
+                return null;
+            }
+
+            _layoutCache[normalizedBaseDir] = new CachedLayout(detected.Value, rootLastWriteUtc, now);
+            return detected.Value;
+        }
+
+        private static string BuildLocalAssetPath(string baseDir, ArchiveLayout layout, string hash)
+        {
+            string part1 = hash.Substring(0, 2);
+            string part2 = hash.Substring(2, 2);
+
+            return layout switch
+            {
+                ArchiveLayout.Dry23r => Path.Combine(baseDir, $"dry23r{part1[0]}", $"dry{part1}", part1, part2, hash),
+                ArchiveLayout.Dry5Nested => Path.Combine(baseDir, $"dry{part1}", part1, part2, hash),
+                ArchiveLayout.Dry5Flat => Path.Combine(baseDir, $"dry{part1}", part2, hash),
+                _ => Path.Combine(baseDir, part1, part2, hash)
+            };
+        }
+
+        public static ValueTask<byte[]?> ExtractLocalArchiveToMemoryAsync(string hash, string baseDir, CancellationToken token) =>
+            ExtractLocalArchiveToMemoryAsync(hash, baseDir, token, DefaultLayoutCacheTtl);
+
+        internal static async ValueTask<byte[]?> ExtractLocalArchiveToMemoryAsync(string hash, string baseDir, CancellationToken token, TimeSpan layoutCacheTtl)
         {
             if (string.IsNullOrWhiteSpace(baseDir) || !IsValidHash(hash) || hash.Length < 4) return null;
 
-            var layout = _layoutCache.GetOrAdd(baseDir, DetermineLayoutRobust);
+            string normalizedDir = NormalizeArchiveBaseDir(baseDir);
+            ArchiveLayout? layout = GetOrRefreshLayout(normalizedDir, layoutCacheTtl);
+            if (layout == null) return null;
 
-            string part1 = hash.Substring(0, 2);
-            string part2 = hash.Substring(2, 2);
-            string exactPath;
-
-            switch (layout)
-            {
-                case ArchiveLayout.Dry23r:
-                    exactPath = Path.Combine(baseDir, $"dry23r{part1[0]}", $"dry{part1}", part1, part2, hash);
-                    break;
-                case ArchiveLayout.Dry5Nested:
-                    exactPath = Path.Combine(baseDir, $"dry{part1}", part1, part2, hash);
-                    break;
-                case ArchiveLayout.Dry5Flat:
-                    exactPath = Path.Combine(baseDir, $"dry{part1}", part2, hash);
-                    break;
-                case ArchiveLayout.Flat:
-                default:
-                    exactPath = Path.Combine(baseDir, part1, part2, hash);
-                    break;
-            }
+            string exactPath = BuildLocalAssetPath(normalizedDir, layout.Value, hash);
 
             try
             {
                 if (File.Exists(exactPath)) return await File.ReadAllBytesAsync(exactPath, token).ConfigureAwait(false);
 
                 // Fallback direct check if the layout was incorrectly mapped for this specific asset
-                string flatPath = Path.Combine(baseDir, part1, part2, hash);
+                string flatPath = Path.Combine(normalizedDir, hash.Substring(0, 2), hash.Substring(2, 2), hash);
                 if (exactPath != flatPath && File.Exists(flatPath)) return await File.ReadAllBytesAsync(flatPath, token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

@@ -1,4 +1,5 @@
 using LbpArchiveToolkit.Configuration;
+using LbpArchiveToolkit.Services;
 using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
@@ -355,6 +356,12 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 _viewService.Alert("Max Parallel Downloads must be an integer between 1 and 10.", "Error");
                 return;
+            }
+
+            if (!string.Equals(ConfigManager.LocalArchivePath, LocalArchivePath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(ConfigManager.DownloadServer, DownloadServer, StringComparison.OrdinalIgnoreCase))
+            {
+                AssetDownloader.InvalidateLayoutCache();
             }
 
             ConfigManager.DatabasePath = DatabasePath;

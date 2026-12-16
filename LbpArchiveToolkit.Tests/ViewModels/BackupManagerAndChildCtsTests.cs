@@ -275,6 +275,63 @@ public class BackupManagerAndChildCtsTests : IDisposable
         vm.Cleanup();
     }
 
+    [Fact]
+    public async Task MoveCommand_IntoSubfolderOfSource_IsRejectedWithoutCorrupting()
+    {
+        string root = Path.Combine(_tempDir, "backups");
+        Directory.CreateDirectory(root);
+        string path1 = CreateBackupFolder(root, 1, 0x00AA);
+
+        // Destination is the source itself: destPath would land inside the folder being moved.
+        var viewService = new StubViewService { OpenFolderDialogResult = path1 };
+        var vm = await CreateLoadedBackupManagerAsync(root, viewService);
+        var items = vm.BackupList.ToList();
+
+        await ((AsyncRelayCommand)vm.MoveCommand).ExecuteAsync(items);
+
+        // The self/subdirectory guard rejects the move with an error alert instead of
+        // recursing or deleting the source; the backup stays intact and listed.
+        Assert.Contains(viewService.Alerts, a => a.Contains("into itself or one of its subdirectories"));
+        Assert.DoesNotContain(viewService.Alerts, a => a.Contains("Move Successful"));
+        Assert.True(Directory.Exists(path1));
+        Assert.True(File.Exists(Path.Combine(path1, "payload.txt")));
+        Assert.True(File.Exists(Path.Combine(path1, "nested", "deep", "inner.txt")));
+        Assert.Single(vm.BackupList, b => string.Equals(b.FullPath, path1, StringComparison.OrdinalIgnoreCase));
+
+        vm.Cleanup();
+    }
+
+    [Fact]
+    public async Task ChangeDirCommand_WhileBusy_IsIgnoredAndReEnabledAfterScan()
+    {
+        string root = Path.Combine(_tempDir, "backups");
+        string dest = Path.Combine(_tempDir, "moved");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(dest);
+        CreateBackupFolder(root, 1, 0x00AA);
+
+        var viewService = new StubViewService { OpenFolderDialogResult = dest };
+        var vm = await CreateLoadedBackupManagerAsync(root, viewService);
+
+        // After the initial load completes the command is usable again.
+        Assert.True(vm.ChangeDirCommand.CanExecute(null));
+
+        var items = vm.BackupList.ToList();
+        Task move = ((AsyncRelayCommand)vm.MoveCommand).ExecuteAsync(items);
+
+        // During the move (backup list scan/rebuild window) ChangeDir is disabled and its
+        // execution is a no-op — the folder dialog never opens.
+        Assert.False(vm.ChangeDirCommand.CanExecute(null));
+        vm.ChangeDirCommand.Execute(null);
+        Assert.Equal(1, viewService.OpenFolderDialogCount); // only the move's own dialog
+        Assert.Equal(ConfigManager.BackupDirectory, root);  // directory was not swapped mid-scan
+
+        await move;
+
+        Assert.True(vm.ChangeDirCommand.CanExecute(null));
+        vm.Cleanup();
+    }
+
     // ------------------------------------------------- CTS lifecycle tests
 
     private static LevelItem CreateLevel(long id, string iconHash) => new()

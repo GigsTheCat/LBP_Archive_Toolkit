@@ -200,7 +200,7 @@
                     </StackPanel>
                 </Grid>
 
-                <Menu DockPanel.Dock="Top" Background="Transparent" Padding="10,4">
+                <Menu DockPanel.Dock="Top" Background="Transparent" Padding="10,4" IsEnabled="{Binding IsNotExtracting}">
                     <MenuItem Header="Options">
                         <MenuItem Header="Settings..." Command="{Binding OpenSettingsCommand}"/>
                     </MenuItem>
@@ -217,7 +217,7 @@
                     </MenuItem>
                 </Menu>
 
-                <Grid Margin="20">
+                <Grid Margin="20" IsEnabled="{Binding IsNotExtracting}">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/> 
                         <RowDefinition Height="*"/>    

@@ -179,18 +179,35 @@ namespace LbpArchiveToolkit.ViewModels
             OnPropertyChanged(nameof(LevelStatsText));
         }
 
-        public async Task<(UserItem? user, object? icon)> GetCreatorPreviewAsync(string creatorName)
+        public async Task<(UserItem? user, object? icon)> GetCreatorPreviewAsync(string creatorName, CancellationToken token = default)
         {
+            if (_isShuttingDown || token.IsCancellationRequested) return (null, null);
+
             UserItem? user = null;
             object? icon = null;
             try
             {
-                var users = await _dbService.SearchUsersAsync(creatorName, true, "1");
-                if (users.Count > 0)
+                List<UserItem> users;
+                var dbService = _dbService;
+                var completeTracking = BeginDbTracking();
+                try
+                {
+                    users = await dbService.SearchUsersAsync(creatorName, true, "1", token: token);
+                }
+                finally
+                {
+                    completeTracking();
+                }
+
+                if (users.Count > 0 && !_isShuttingDown && !token.IsCancellationRequested)
                 {
                     user = users[0];
-                    icon = await IconLoaderService.LoadIconSourceAsync(user.IconHash, _viewService.HttpClient, _viewService, CancellationToken.None);
+                    icon = await IconLoaderService.LoadIconSourceAsync(user.IconHash, _viewService.HttpClient, _viewService, token);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected if the DB connection manager was disposed while shutting down.
             }
             catch (Exception ex)
             {
@@ -237,38 +254,45 @@ namespace LbpArchiveToolkit.ViewModels
         private async Task ToggleLevelHeartAsync()
         {
             var level = SelectedLevel;
-            if (level != null)
+            if (level == null || _isShuttingDown) return;
+
+            if (level.Hash == null || level.Description == null)
             {
-                if (level.Hash == null || level.Description == null)
+                var dbService = _dbService;
+                var completeTracking = BeginDbTracking();
+                try
                 {
-                    try
-                    {
-                        await _dbService.FetchLevelDetailsAsync(level);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        LogManager.Log("MainWindowViewModel.ToggleLevelHeart", ex);
-                    }
+                    await dbService.FetchLevelDetailsAsync(level);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log("MainWindowViewModel.ToggleLevelHeart", ex);
+                }
+                finally
+                {
+                    completeTracking();
                 }
 
-                if (HeartedLevelsManager.IsHearted(level.Id)) HeartedLevelsManager.Remove(level.Id);
-                else HeartedLevelsManager.Add(level);
-                
-                UpdateLevelSavedString(level);
-                RefreshHeartStates();
+                if (_isShuttingDown) return;
             }
+
+            if (HeartedLevelsManager.IsHearted(level.Id)) HeartedLevelsManager.Remove(level.Id);
+            else HeartedLevelsManager.Add(level);
+
+            UpdateLevelSavedString(level);
+            RefreshHeartStates();
         }
 
         private async Task ToggleUserHeartAsync(string? creator, bool fromContextMenu = false)
         {
-            if (string.IsNullOrEmpty(creator)) return;
-            
+            if (string.IsNullOrEmpty(creator) || _isShuttingDown) return;
+
             string targetElement = fromContextMenu ? "ContextElement" : "Mouse";
-            
+
             if (HeartedCreatorsManager.IsHearted(creator))
             {
                 HeartedCreatorsManager.Remove(creator);
@@ -277,19 +301,31 @@ namespace LbpArchiveToolkit.ViewModels
             else
             {
                 var user = UserResultsList.FirstOrDefault(u => u.NpHandle.Equals(creator, StringComparison.OrdinalIgnoreCase));
-                
+
                 if (user == null)
                 {
+                    var dbService = _dbService;
+                    var completeTracking = BeginDbTracking();
                     try
                     {
-                        var results = await _dbService.SearchUsersAsync(creator, true, "1", false, CancellationToken.None);
+                        var results = await dbService.SearchUsersAsync(creator, true, "1", false, CancellationToken.None);
                         user = results.FirstOrDefault(u => u.NpHandle.Equals(creator, StringComparison.OrdinalIgnoreCase));
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
                     }
                     catch (Exception ex)
                     {
                         LogManager.Log("MainWindowViewModel.ToggleUserHeartAsync", ex);
                     }
-                    
+                    finally
+                    {
+                        completeTracking();
+                    }
+
+                    if (_isShuttingDown) return;
+
                     user ??= new UserItem { NpHandle = creator };
                 }
 
@@ -326,14 +362,18 @@ namespace LbpArchiveToolkit.ViewModels
 
             IconStatusText = "Loading Icon...";
             var iconCts = ReplaceCts(ref _iconCts);
+            var token = iconCts.Token;
             var completeIconTracking = BeginDbTracking();
+            bool isCancelled = false;
             object? bmp;
             try
             {
-                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, iconCts.Token);
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+                isCancelled = token.IsCancellationRequested;
             }
             catch (OperationCanceledException)
             {
+                isCancelled = true;
                 return;
             }
             finally
@@ -341,7 +381,7 @@ namespace LbpArchiveToolkit.ViewModels
                 ReleaseCts(ref _iconCts, iconCts);
                 completeIconTracking();
             }
-            if (_currentIconRequestId != expectedRequestId || iconCts.IsCancellationRequested) return;
+            if (_currentIconRequestId != expectedRequestId || isCancelled) return;
 
             if (bmp != null) { 
                 LevelIconSource = bmp;
@@ -357,14 +397,18 @@ namespace LbpArchiveToolkit.ViewModels
 
             UserIconStatusText = "Loading Icon...";
             var iconCts = ReplaceCts(ref _iconCts);
+            var token = iconCts.Token;
             var completeIconTracking = BeginDbTracking();
+            bool isCancelled = false;
             object? bmp;
             try
             {
-                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, iconCts.Token);
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
+                isCancelled = token.IsCancellationRequested;
             }
             catch (OperationCanceledException)
             {
+                isCancelled = true;
                 return;
             }
             finally
@@ -372,7 +416,7 @@ namespace LbpArchiveToolkit.ViewModels
                 ReleaseCts(ref _iconCts, iconCts);
                 completeIconTracking();
             }
-            if (_currentIconRequestId != expectedRequestId || iconCts.IsCancellationRequested) return;
+            if (_currentIconRequestId != expectedRequestId || isCancelled) return;
 
             if (bmp != null) { UserIconSource = bmp; UserIconStatusText = ""; }
             else UserIconStatusText = "Icon offline\nor missing.";

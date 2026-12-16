@@ -475,6 +475,9 @@ namespace LbpArchiveToolkit.Utils
             try
             {
                 bgra = System.Buffers.ArrayPool<byte>.Shared.Rent((int)totalPixels * 4);
+                // Rented buffers may contain stale data; zero the pixel region so truncated
+                // inputs never expose previous pooled bytes in unwritten trailing pixels.
+                Array.Clear(bgra, 0, (int)(totalPixels * 4));
             }
             catch (Exception ex)
             {

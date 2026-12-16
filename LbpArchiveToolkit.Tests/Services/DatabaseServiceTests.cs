@@ -267,6 +267,160 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchLevelsAsync_DateFilters_ExcludeNullAndUnparseableTimestamps()
+    {
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            // Timestamp out of the DateTimeOffset range makes FormatDate throw and return "Unknown".
+            cmd.CommandText = """
+                INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon)
+                VALUES (901, 'CreatorAlpha', 'Null Date Level', 0, NULL, 'Null timestamp row', '0901', '01020304');
+                INSERT INTO slot_fts (id, name, npHandle, description) VALUES (901, 'Null Date Level', 'CreatorAlpha', 'Null timestamp row');
+                INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon)
+                VALUES (902, 'CreatorAlpha', 'Broken Date Level', 0, 9223372036854775807, 'Unparseable timestamp row', '0902', '01020304');
+                INSERT INTO slot_fts (id, name, npHandle, description) VALUES (902, 'Broken Date Level', 'CreatorAlpha', 'Unparseable timestamp row');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var db = new DatabaseService(_dbPath);
+
+        var dateCriteria = new[]
+        {
+            new AdvancedSearchCriteria { PublishedAfter = new DateTime(2000, 1, 1) },
+            new AdvancedSearchCriteria { PublishedBefore = new DateTime(2100, 1, 1) },
+        };
+
+        foreach (var criteria in dateCriteria)
+        {
+            // Regression: rows with a NULL or unparseable timestamp used to slip through
+            // the date filter instead of being excluded.
+            foreach (string keyword in new[] { "Null Date", "Broken Date" })
+            {
+                var results = new List<LevelItem>();
+                await foreach (var lvl in db.SearchLevelsAsync(
+                    keyword, exact: false, searchDesc: false, gameFilter: 0,
+                    genreFilter: "All Genres", limitFilter: "100",
+                    new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+                    criteria))
+                {
+                    results.Add(lvl);
+                }
+                Assert.Empty(results);
+            }
+
+            // Sanity: rows with a valid timestamp still match (level 2 has ts 1700000002 → Nov 2023).
+            var valid = new List<LevelItem>();
+            await foreach (var lvl in db.SearchLevelsAsync(
+                "pineapple", exact: false, searchDesc: true, gameFilter: 0,
+                genreFilter: "All Genres", limitFilter: "100",
+                new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+                criteria))
+            {
+                valid.Add(lvl);
+            }
+            Assert.Single(valid);
+            Assert.Equal(2, valid[0].Id);
+        }
+    }
+
+    [Fact]
+    public async Task SearchLevelsAsync_RandomSingleWithCSharpFiltering_DoesNotCutCandidatesAtSqlLimit()
+    {
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+
+            using var insSlot = conn.CreateCommand();
+            insSlot.Transaction = tx;
+            insSlot.CommandText = "INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, heartCount, mmpick) VALUES (@id, 'CreatorAlpha', @name, 0, @ts, @hearts, @mm);";
+            using var insFts = conn.CreateCommand();
+            insFts.Transaction = tx;
+            insFts.CommandText = "INSERT INTO slot_fts (id, name, npHandle) VALUES (@id, @name, 'CreatorAlpha');";
+
+            // 20,005 recent high-heart rows that fail a PublishedBefore date filter in C#,
+            // plus 3 matching old rows far below them in hearts order. The old SQL-side
+            // LIMIT 20000 would have discarded every match before C# filtering ran.
+            // Timestamps are Unix seconds; 1104537600 is 2005-01-01, before the 2010 cutoff.
+            insSlot.Parameters.AddWithValue("@id", 30000L);
+            insSlot.Parameters.AddWithValue("@name", "Old Random Match");
+            insSlot.Parameters.AddWithValue("@ts", 1104537600L);
+            insSlot.Parameters.AddWithValue("@hearts", 1);
+            insSlot.Parameters.AddWithValue("@mm", 0);
+            insSlot.ExecuteNonQuery();
+
+            insFts.Parameters.AddWithValue("@id", 30000L);
+            insFts.Parameters.AddWithValue("@name", "Old Random Match");
+            insFts.ExecuteNonQuery();
+
+            insSlot.Parameters.Clear();
+            insFts.Parameters.Clear();
+            insSlot.Parameters.AddWithValue("@id", 30001L);
+            insSlot.Parameters.AddWithValue("@name", "Old Random Exclude");
+            insSlot.Parameters.AddWithValue("@ts", 1104537600L);
+            insSlot.Parameters.AddWithValue("@hearts", 1);
+            insSlot.Parameters.AddWithValue("@mm", 1);
+            insSlot.ExecuteNonQuery();
+
+            insFts.Parameters.AddWithValue("@id", 30001L);
+            insFts.Parameters.AddWithValue("@name", "Old Random Exclude");
+            insFts.ExecuteNonQuery();
+
+            for (int i = 0; i < 20005; i++)
+            {
+                long id = 40000L + i;
+
+                insSlot.Parameters.Clear();
+                insSlot.Parameters.AddWithValue("@id", id);
+                insSlot.Parameters.AddWithValue("@name", $"Recent Random {i}");
+                insSlot.Parameters.AddWithValue("@ts", 1700000000L + i);
+                insSlot.Parameters.AddWithValue("@hearts", 50000 - i);
+                insSlot.Parameters.AddWithValue("@mm", i == 0 ? 1 : 0);
+                insSlot.ExecuteNonQuery();
+
+                insFts.Parameters.Clear();
+                insFts.Parameters.AddWithValue("@id", id);
+                insFts.Parameters.AddWithValue("@name", $"Recent Random {i}");
+                insFts.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+
+        using var db = new DatabaseService(_dbPath);
+
+        // Regression: "Surprise Me!" with a C# filter used to wrap LIMIT 20000 in SQL,
+        // so a match past row 20,000 was cut off before PassesCSharpFilters ran and the
+        // search falsely reported no results. ExcludeTeamPick (the row-20,005 team pick)
+        // must survive as one of the random survivors.
+        var results = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            "", exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "100",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+            new AdvancedSearchCriteria
+            {
+                PublishedBefore = new DateTime(2010, 1, 1),
+                ExcludeTeamPick = true,
+            },
+            randomSingle: true))
+        {
+            results.Add(lvl);
+        }
+
+        Assert.NotEmpty(results);
+        Assert.All(results, lvl =>
+        {
+            Assert.NotEqual(30001L, lvl.Id);
+            DateTime parsed = DateTime.Parse(lvl.Date ?? "Unknown");
+            Assert.True(parsed < new DateTime(2010, 1, 1), $"Row {lvl.Id} failed the PublishedBefore filter.");
+        });
+    }
+
+    [Fact]
     public async Task SearchUsersAsync_ExactMatch_ReturnsOnlyExactHandle()
     {
         using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))

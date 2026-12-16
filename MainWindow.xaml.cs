@@ -101,11 +101,34 @@ namespace LbpArchiveToolkit
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            await _viewModel.LoadDataAsync(true);
+            try
+            {
+                await _viewModel.LoadDataAsync(true);
 
-            colClears.Visibility = _viewModel.HasCompletionData ? Visibility.Visible : Visibility.Collapsed;
+                // If the window is already closing/unloaded, don't touch UI or dialogs post-teardown.
+                if (!IsLoaded) return;
 
-            _ = Services.UpdateService.CheckForUpdatesAsync(this, HttpClient);
+                try
+                {
+                    colClears.Visibility = _viewModel.HasCompletionData ? Visibility.Visible : Visibility.Collapsed;
+                }
+                catch (Exception ex)
+                {
+                    // HasCompletionData can throw (e.g. SqliteException on a corrupt/locked DB);
+                    // keep the column collapsed rather than crashing the app.
+                    LogManager.Log("MainWindow.MainWindow_Loaded.HasCompletionData", ex);
+                }
+
+                _ = Services.UpdateService.CheckForUpdatesAsync(this, HttpClient);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("MainWindow.MainWindow_Loaded", ex);
+                if (IsLoaded)
+                {
+                    Alert($"Failed to complete startup initialization:\n{ex.Message}", "Startup Warning");
+                }
+            }
         }
 
         protected override void OnClosing(CancelEventArgs e)
@@ -529,13 +552,25 @@ namespace LbpArchiveToolkit
 
         public string? ShowOpenFileDialog(string filter, string title)
         {
+            return ShowOpenFileDialog(filter, title, null);
+        }
+
+        public string? ShowOpenFileDialog(string filter, string title, string? initialDirectory)
+        {
             var dlg = new Microsoft.Win32.OpenFileDialog { Filter = filter, Title = title };
+            if (!string.IsNullOrEmpty(initialDirectory)) dlg.InitialDirectory = initialDirectory;
             return dlg.ShowDialog(ResolveOwnerWindow(this)) == true ? dlg.FileName : null;
         }
 
         public string? ShowSaveFileDialog(string filter, string title, string defaultFileName)
         {
+            return ShowSaveFileDialog(filter, title, defaultFileName, null);
+        }
+
+        public string? ShowSaveFileDialog(string filter, string title, string defaultFileName, string? initialDirectory)
+        {
             var dlg = new Microsoft.Win32.SaveFileDialog { Filter = filter, Title = title, FileName = defaultFileName };
+            if (!string.IsNullOrEmpty(initialDirectory)) dlg.InitialDirectory = initialDirectory;
             return dlg.ShowDialog(ResolveOwnerWindow(this)) == true ? dlg.FileName : null;
         }
 
@@ -623,9 +658,12 @@ namespace LbpArchiveToolkit
             return LbpArchiveToolkit.Utils.WpfImageHelper.DecodeToBitmapSourceCentered(data, length, scaleAndCenter);
         }
 
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName)
+        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) =>
+            LoadCreatorPreviewAsync(creatorName, CancellationToken.None);
+
+        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName, CancellationToken token)
         {
-            return _viewModel.GetCreatorPreviewAsync(creatorName);
+            return _viewModel.GetCreatorPreviewAsync(creatorName, token);
         }
 
         public byte[] CreateIconFromImage(string filePath)
@@ -646,12 +684,17 @@ namespace LbpArchiveToolkit
 
         public void InvokeOnUIThread(Action action)
         {
-            Application.Current.Dispatcher.Invoke(action);
+            // Application.Current can be null during shutdown; nothing left to marshal to.
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+            dispatcher.Invoke(action);
         }
 
         public Task InvokeOnUIThreadAsync(Action action)
         {
-            return Application.Current.Dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.Background).Task;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null) return Task.CompletedTask;
+            return dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.Background).Task;
         }
         #endregion
     }

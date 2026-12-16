@@ -59,6 +59,15 @@ namespace LbpArchiveToolkit.ViewModels
             (ViewUserContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserObjectsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (AddToPlaylistCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (SearchCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (SurpriseMeCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (AutocompleteSelectedCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenAdvancedSearchCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenSettingsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenBackupManagerCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenHeartedLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenHeartedCreatorsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenPlaylistsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
 
         private async Task AddToPlaylistAsync()
@@ -94,6 +103,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             AutocompleteSelectedCommand = new RelayCommand(param => 
             {
+                if (IsExtracting) return;
                 if (param is AutocompleteSuggestion suggestion)
                 {
                     // Suppress automatic UI search triggers to prevent double-searching
@@ -121,17 +131,17 @@ namespace LbpArchiveToolkit.ViewModels
                     IsAutocompleteOpen = false;
                     SearchCommand.Execute(null);
                 }
-            });
+            }, _ => !IsExtracting);
 
             SearchCommand = new AsyncRelayCommand(_ =>
             {
                 IsAutocompleteOpen = false;
                 return SearchAsync();
-            }, allowReentrancy: true, onError: ex => _viewService.Alert($"Search failed: {ex.Message}", "Error"));
+            }, _ => !IsExtracting, allowReentrancy: true, onError: ex => _viewService.Alert($"Search failed: {ex.Message}", "Error"));
             CancelSearchCommand = new RelayCommand(_ => { CancelCts(ref _searchCts); StatusText = "Cancelling search..."; });
-            SurpriseMeCommand = new AsyncRelayCommand(_ => SurpriseMeAsync(), allowReentrancy: true, onError: ex => _viewService.Alert($"Random search failed: {ex.Message}", "Error"));
-            BackCommand = new RelayCommand(_ => NavigateBack(), _ => _searchHistory.Count > 0);
-            ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => _forwardHistory.Count > 0);
+            SurpriseMeCommand = new AsyncRelayCommand(_ => SurpriseMeAsync(), _ => !IsExtracting, allowReentrancy: true, onError: ex => _viewService.Alert($"Random search failed: {ex.Message}", "Error"));
+            BackCommand = new RelayCommand(_ => NavigateBack(), _ => !IsExtracting && _searchHistory.Count > 0);
+            ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => !IsExtracting && _forwardHistory.Count > 0);
             
             OpenAdvancedSearchCommand = new RelayCommand(_ =>
             {
@@ -141,7 +151,7 @@ namespace LbpArchiveToolkit.ViewModels
                     _advancedCriteria = result.Value.Criteria;
                     if (result.Value.ShouldSearch) SearchCommand.Execute(null);
                 }
-            });
+            }, _ => !IsExtracting);
 
             ExtractSelectedCommand = new AsyncRelayCommand(async param =>
             {
@@ -154,7 +164,7 @@ namespace LbpArchiveToolkit.ViewModels
 
             BatchDownloadCommand = new AsyncRelayCommand(_ => BatchDownloadAsync(SelectedUser!), _ => !IsExtracting && SelectedUser != null, ex => _viewService.Alert($"Batch download failed: {ex.Message}", "Error"));
             ToggleTagsCommand = new RelayCommand(_ => ToggleTags());
-            HeartLevelCommand = new AsyncRelayCommand(_ => ToggleLevelHeartAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to update level heart: {ex.Message}", "Error"));
+            HeartLevelCommand = new AsyncRelayCommand(_ => ToggleLevelHeartAsync(), _ => !IsExtracting && SelectedLevel != null, ex => _viewService.Alert($"Failed to update level heart: {ex.Message}", "Error"));
             
             CopyHashCommand = new RelayCommand(_ => 
             {
@@ -174,8 +184,8 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             });
 
-            ShowContributorsCommand = new AsyncRelayCommand(_ => ShowContributorsAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Error fetching contributors: {ex.Message}", "Error"));
-            ShowObjectUsagesCommand = new AsyncRelayCommand(_ => ShowObjectUsagesAsync(), _ => SelectedLevel != null && IsObjectOriginVisible, ex => _viewService.Alert($"Error fetching object usages: {ex.Message}", "Error"));
+            ShowContributorsCommand = new AsyncRelayCommand(_ => ShowContributorsAsync(), _ => !IsExtracting && SelectedLevel != null, ex => _viewService.Alert($"Error fetching contributors: {ex.Message}", "Error"));
+            ShowObjectUsagesCommand = new AsyncRelayCommand(_ => ShowObjectUsagesAsync(), _ => !IsExtracting && SelectedLevel != null && IsObjectOriginVisible, ex => _viewService.Alert($"Error fetching object usages: {ex.Message}", "Error"));
             
             SearchCreatorCommand = new RelayCommand(param => 
             {
@@ -183,25 +193,25 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     InitiateUserSearch(level.Creator ?? "");
                 }
-            }, param => param is LevelItem l && !string.IsNullOrEmpty(l.Creator));
+            }, param => !IsExtracting && param is LevelItem l && !string.IsNullOrEmpty(l.Creator));
 
             HeartUserCommand = new AsyncRelayCommand(param =>
             {
                 if (param is LevelItem level) return ToggleUserHeartAsync(level.Creator, true);
                 return ToggleUserHeartAsync(SelectedUser?.NpHandle, false);
-            }, param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null, ex => _viewService.Alert($"Failed to update creator heart: {ex.Message}", "Error"));
+            }, param => !IsExtracting && (param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null), ex => _viewService.Alert($"Failed to update creator heart: {ex.Message}", "Error"));
 
             ViewUserLevelsCommand = new RelayCommand(
                 param => InitiateCreatorSearch(param is LevelItem l ? l.Creator! : SelectedUser!.NpHandle),
-                param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null);
+                param => !IsExtracting && (param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null));
 
             ViewUserContributionsCommand = new RelayCommand(
                 param => InitiateContributionsSearch(param is LevelItem l ? l.Creator! : SelectedUser!.NpHandle),
-                param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null);
+                param => !IsExtracting && (param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null));
 
             ViewUserObjectsCommand = new RelayCommand(
                 param => InitiateObjectsSearch(param is LevelItem l ? l.Creator! : SelectedUser!.NpHandle),
-                param => param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null);
+                param => !IsExtracting && (param is LevelItem l ? !string.IsNullOrEmpty(l.Creator) : SelectedUser != null));
 
             OpenSettingsCommand = new RelayCommand(_ => 
             {
@@ -220,10 +230,10 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                     else if (oldBackupDir != ConfigManager.BackupDirectory)
                     {
-                        _ = LoadDataAsync();
+                        _ = RunSafeAsync(() => LoadDataAsync(), "MainWindowViewModel.LoadDataAsync");
                     }
                 }
-            });
+            }, _ => !IsExtracting);
             
             OpenBackupManagerCommand = new RelayCommand(_ =>
             {
@@ -232,27 +242,27 @@ namespace LbpArchiveToolkit.ViewModels
                 SyncSavedLevels();
                 if (oldBackupDir != ConfigManager.BackupDirectory)
                 {
-                    _ = LoadDataAsync();
+                    _ = RunSafeAsync(() => LoadDataAsync(), "MainWindowViewModel.LoadDataAsync");
                 }
-            });
+            }, _ => !IsExtracting);
             OpenHeartedLevelsCommand = new RelayCommand(_ => 
             {
                 _viewService.OpenHeartedLevels();
                 SyncSavedLevels();
                 RefreshHeartStates();
-            });
+            }, _ => !IsExtracting);
              OpenHeartedCreatorsCommand = new RelayCommand(_ => 
             {
                 _viewService.OpenHeartedCreators();
                 RefreshHeartStates();
-            });
+            }, _ => !IsExtracting);
             OpenPlaylistsCommand = new RelayCommand(_ => 
             {
                 _viewService.OpenPlaylists();
                 SyncSavedLevels();
                 RefreshHeartStates();
-            });
-            AddToPlaylistCommand = new AsyncRelayCommand(_ => AddToPlaylistAsync(), _ => SelectedLevel != null, ex => _viewService.Alert($"Failed to load level details: {ex.Message}", "Error"));
+            }, _ => !IsExtracting);
+            AddToPlaylistCommand = new AsyncRelayCommand(_ => AddToPlaylistAsync(), _ => !IsExtracting && SelectedLevel != null, ex => _viewService.Alert($"Failed to load level details: {ex.Message}", "Error"));
             OpenDownloadsCommand = new RelayCommand(_ => _viewService.OpenDownloads());
             OpenLogViewerCommand = new RelayCommand(_ => _viewService.OpenLogViewer());
             OpenAboutCommand = new RelayCommand(_ => _viewService.OpenAbout());

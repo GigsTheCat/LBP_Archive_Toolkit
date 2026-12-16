@@ -69,6 +69,332 @@ public class DatabaseQueryBuilderFtsTests
     }
 
     [Fact]
+    public void SanitizeFts_PreservesApostrophes()
+    {
+        // Regression: ' was stripped by _ftsBadChars even though terms are wrapped in
+        // double quotes, turning searches like O'Brien into "OBrien"* which failed to match.
+        Assert.Equal("O'Brien", DatabaseQueryBuilder.SanitizeFts("O'Brien"));
+        Assert.Equal("it's a test", DatabaseQueryBuilder.SanitizeFts("it's a test"));
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_ApostropheTerm_MatchesRowContainingApostrophe()
+    {
+        using var conn = CreateFtsConnection();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO slot (id, npHandle, name) VALUES (1, 'Builder', 'O''Brien''s Castle');
+                INSERT INTO slot_fts (id, name, npHandle) VALUES (1, 'O''Brien''s Castle', 'Builder');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var plan = BuildKeywordQuery(conn, "O'Brien", exact: false);
+        Assert.Contains("\"O'Brien\"*", MatchTerm(plan));
+
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        int rowCount = 0;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read()) rowCount++;
+        }
+
+        Assert.Equal(1, rowCount);
+    }
+
+    private static SqliteConnection CreatePlainConnection()
+    {
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT);";
+        cmd.ExecuteNonQuery();
+        return conn;
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_NonFts_HashSearchWithoutHashColumn_MatchesNothingInsteadOfKeywordSearch()
+    {
+        using var conn = CreatePlainConnection();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "INSERT INTO slot (id, npHandle, name) VALUES (1, 'Builder', 'Test Level 7');";
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.Equal("NULL", schema.ColHash);
+        Assert.False(schema.HasFtsTable);
+
+        // Regression: with ColHash == "NULL" the hash branch was skipped and execution
+        // fell through to a keyword search for the hash text instead of matching nothing.
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "Test Level", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: true,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("1=0", plan.Sql);
+        Assert.DoesNotContain("Test Level", plan.Sql);
+
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        int rowCount = 0;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read()) rowCount++;
+        }
+
+        Assert.Equal(0, rowCount);
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_FtsWithTagsDb_HashSearchWithoutHashColumn_MatchesNothingInsteadOfKeywordSearch()
+    {
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT);
+                CREATE VIRTUAL TABLE slot_fts USING fts5(id UNINDEXED, name, npHandle);
+                CREATE VIRTUAL TABLE slot_tags_fts USING fts5(tag);
+                INSERT INTO slot (id, npHandle, name) VALUES (1, 'Builder', 'Test Level 7');
+                INSERT INTO slot_fts (id, name, npHandle) VALUES (1, 'Test Level 7', 'Builder');
+                INSERT INTO slot_tags_fts (rowid, tag) VALUES (1, 'MM_PICK');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.Equal("NULL", schema.ColHash);
+        Assert.True(schema.HasFtsTable);
+        Assert.True(schema.HasTagsFtsTable);
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "Test Level", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { IsTeamPick = true },
+            searchById: false, isHashSearch: true,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("1=0", plan.Sql);
+
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        int rowCount = 0;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read()) rowCount++;
+        }
+
+        Assert.Equal(0, rowCount);
+    }
+
+    private static int ExecuteRowCount(LevelSearchQueryPlan plan, SqliteConnection conn)
+    {
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        int rowCount = 0;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read()) rowCount++;
+        }
+        return rowCount;
+    }
+
+    [Theory]
+    [InlineData(false)] // mmpick column present
+    [InlineData(true)]  // mmpick column absent
+    public void BuildLevelSearchQuery_TagsFtsWithoutSlotFts_ReturnsOnlyTagMatches(bool omitMmPickColumn)
+    {
+        // slot_tags_fts exists but slot_fts does not, and there is no keyword:
+        // label/tag/team-pick filtering must activate slot_tags_fts on its own
+        // instead of silently ignoring the criteria.
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = omitMmPickColumn
+                ? "CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT, heartCount INTEGER);"
+                : "CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT, heartCount INTEGER, mmpick INTEGER);";
+            cmd.CommandText += """
+                CREATE VIRTUAL TABLE slot_tags_fts USING fts5(tag);
+                INSERT INTO slot (id, npHandle, name, heartCount) VALUES
+                    (1, 'A', 'Quick Level', 100),
+                    (2, 'B', 'Other Level', 200),
+                    (3, 'C', 'Team Pick Level', 300);
+                INSERT INTO slot_tags_fts (rowid, tag) VALUES
+                    (1, 'LBL_Quick TAG_Quick'),
+                    (2, 'LBL_Other'),
+                    (3, 'MM_PICK');
+                """;
+            if (!omitMmPickColumn)
+                cmd.CommandText += " UPDATE slot SET mmpick = 1 WHERE id = 3;";
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.True(schema.HasTagsFtsTable);
+        Assert.False(schema.HasFtsTable);
+
+        var labelPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { RequiredLabels = ["LABEL_Quick"] },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("INNER JOIN slot_tags_fts", labelPlan.Sql);
+        Assert.DoesNotContain("slot_fts f", labelPlan.Sql); // slot_fts does not exist in this schema
+        Assert.False(labelPlan.NeedsCSharpFiltering);
+        Assert.Equal(1, ExecuteRowCount(labelPlan, conn));
+
+        var tagPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { RequiredTags = ["Quick"] },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("INNER JOIN slot_tags_fts", tagPlan.Sql);
+        Assert.Contains("TAG_Quick", tagPlan.Parameters.Single(p => p.ParameterName == "@tagMatch").Value as string ?? "");
+        Assert.False(tagPlan.NeedsCSharpFiltering);
+        Assert.Equal(1, ExecuteRowCount(tagPlan, conn));
+
+        var pickPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { IsTeamPick = true },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        // No keyword, so IsTeamPick resolves through slot_tags_fts.
+        Assert.Contains("INNER JOIN slot_tags_fts tf", pickPlan.Sql);
+        Assert.Contains("MM_PICK", pickPlan.Parameters.Single(p => p.ParameterName == "@tagMatch").Value as string ?? "");
+        Assert.False(pickPlan.NeedsCSharpFiltering);
+        Assert.Equal(1, ExecuteRowCount(pickPlan, conn));
+
+        conn.Dispose();
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_TeamPickWithKeyword_WithoutMmPickColumn_UsesTagFtsSubquery()
+    {
+        // ColMmPick == "NULL" plus a keyword: useFtsForTags is false, so IsTeamPick
+        // previously fell through to no filtering at all. It must fall back to
+        // slot_tags_fts like ExcludeTeamPick already does.
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT, heartCount INTEGER);
+                CREATE VIRTUAL TABLE slot_fts USING fts5(id UNINDEXED, name, npHandle);
+                CREATE VIRTUAL TABLE slot_tags_fts USING fts5(tag);
+                INSERT INTO slot (id, npHandle, name, heartCount) VALUES
+                    (1, 'A', 'Pick Adventure', 100),
+                    (2, 'B', 'Pick Puzzle', 200),
+                    (3, 'C', 'Plain Adventure', 300);
+                INSERT INTO slot_fts (id, name, npHandle) VALUES
+                    (1, 'Pick Adventure', 'A'),
+                    (2, 'Pick Puzzle', 'B'),
+                    (3, 'Plain Adventure', 'C');
+                INSERT INTO slot_tags_fts (rowid, tag) VALUES
+                    (1, 'MM_PICK'),
+                    (2, 'MM_PICK');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.Equal("NULL", schema.ColMmPick);
+        Assert.True(schema.HasFtsTable);
+        Assert.True(schema.HasTagsFtsTable);
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "Adventure", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { IsTeamPick = true },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("slot_tags_fts", plan.Sql);
+        Assert.DoesNotContain("IsTeamPick", plan.Sql);
+        Assert.Equal(1, ExecuteRowCount(plan, conn)); // only id 1 ("Pick Adventure")
+
+        conn.Dispose();
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_RandomSingleWithCSharpFiltering_OmitsSqlLimitButCapsParsedLimit()
+    {
+        using var conn = CreatePlainConnection();
+
+        // Date filtering always needs C# filtering, so the randomSingle branch must
+        // not bound the candidates in SQL; the 20,000 cap moves to ParsedLimit.
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            new DatabaseSchemaInfo(), "", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { PublishedBefore = new DateTime(2009, 1, 1) },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: true);
+
+        Assert.True(plan.NeedsCSharpFiltering);
+        Assert.DoesNotContain("LIMIT", plan.Sql);
+        Assert.Equal(20000, plan.ParsedLimit);
+
+        // Plain randomSingle without C# filtering keeps the old behavior verbatim.
+        var plainPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            new DatabaseSchemaInfo(), "", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: true);
+
+        Assert.False(plainPlan.NeedsCSharpFiltering);
+        Assert.Contains("ORDER BY RANDOM() LIMIT 1", plainPlan.Sql);
+        Assert.Contains("LIMIT 20000", plainPlan.Sql);
+
+        // Random ID search with C# filtering caps the candidate pool at one row.
+        var idPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            new DatabaseSchemaInfo(), "1", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria { PublishedBefore = new DateTime(2009, 1, 1) },
+            searchById: true, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: true);
+
+        Assert.True(idPlan.NeedsCSharpFiltering);
+        Assert.DoesNotContain("LIMIT", idPlan.Sql);
+        Assert.Equal(1, idPlan.ParsedLimit);
+    }
+
+    [Fact]
     public void BuildLevelSearchQuery_StrippedTokenDoesNotBreakExecution()
     {
         using var conn = CreateFtsConnection();

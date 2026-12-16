@@ -16,6 +16,7 @@ namespace LbpArchiveToolkit.ViewModels
     {
         private async Task SearchAsync()
         {
+            if (IsExtracting) return; // block concurrent searches during the pre-dialog batch-download window
             string keyword = SearchText?.Trim() ?? "";
 
             if (IsLevelSearch)
@@ -177,6 +178,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task SurpriseMeAsync()
         {
+            if (IsExtracting) return;
             IsSearching = true;
             StatusText = SearchTypeIndex == 1 ? "Finding a random creator..." : "Finding a random level...";
             IsProgressVisible = true;
@@ -454,6 +456,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InitiateCreatorSearch(string npHandle)
         {
+            if (IsExtracting) return;
             _isApplyingState = true;
             try
             {
@@ -474,6 +477,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InitiateUserSearch(string npHandle)
         {
+            if (IsExtracting) return;
             _isApplyingState = true;
             try
             {
@@ -494,6 +498,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InitiateContributionsSearch(string npHandle)
         {
+            if (IsExtracting) return;
             _isApplyingState = true;
             try
             {
@@ -514,6 +519,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InitiateObjectsSearch(string npHandle)
         {
+            if (IsExtracting) return;
             _isApplyingState = true;
             try
             {
@@ -534,6 +540,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public void InitiateLevelSearch(long levelId)
         {
+            if (IsExtracting) return;
             _isApplyingState = true;
             try
             {
@@ -607,8 +614,18 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task ApplySearchStateAsync(SearchState state)
+        internal async Task ApplySearchStateAsync(SearchState state)
         {
+            // Normalize potentially null fields from a deserialized SearchState so
+            // HasActiveFilters / PerformLevelSearchAsync cannot throw NREs.
+            state.SearchText ??= "";
+            state.Genre ??= "All Genres";
+            state.AdvancedCriteria ??= new AdvancedSearchCriteria();
+            state.AdvancedCriteria.RequiredLabels ??= new List<string>();
+            state.AdvancedCriteria.RequiredTags ??= new List<string>();
+            state.AdvancedCriteria.ExcludedLabels ??= new List<string>();
+            state.AdvancedCriteria.ExcludedTags ??= new List<string>();
+
             _isApplyingState = true;
             try
             {
@@ -744,9 +761,12 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     StatusText = $"Fetching levels for {selectedUser.NpHandle}...";
                     var creatorLevels = new List<LevelItem>();
-                    var progressReporter = new Progress<string>(status => StatusText = status);
                     var (savedIds, heartedIds, playlistLevelIds) = SnapshotLevelIdSets();
                     var token = batchCts.Token;
+                    var progressReporter = new Progress<string>(status =>
+                    {
+                        if (!token.IsCancellationRequested) StatusText = status;
+                    });
 
                     await Task.Run(async () =>
                     {

@@ -386,6 +386,107 @@ public class AssetDownloaderTests : IDisposable
         Assert.IsType<ExtractionResult.Error>(result);
     }
 
+    // 40 hex chars, matching real LBP asset hash lengths so temp path lengths stay safe on all OSes.
+    private const string NestedHash = "aabbccddeeff00112233445566778899aabbccdd"; // p1 = aa, p2 = bb
+    private const string FlatHash = "11223344556677889900112233445566778899aa";   // p1 = 11, p2 = 22
+
+    [Fact]
+    public async Task ExtractLocalArchiveToMemoryAsync_MissingDirectoryIsNotPoisonedAsFlat_WhenLaterCreated()
+    {
+        AssetDownloader.InvalidateLayoutCache();
+
+        string archiveDir = Path.Combine(_tempDir, "ArchiveNoDir");
+
+        // Directory does not exist yet: must return null and NOT cache a Flat layout.
+        Assert.Null(await AssetDownloader.ExtractLocalArchiveToMemoryAsync(NestedHash, archiveDir, CancellationToken.None));
+
+        // Create the directory with a Dry5Nested layout containing the asset.
+        string nestedDir = Path.Combine(archiveDir, "dryaa", "aa", "bb");
+        Directory.CreateDirectory(nestedDir);
+        byte[] expected = { 9, 8, 7, 6 };
+        await File.WriteAllBytesAsync(Path.Combine(nestedDir, NestedHash), expected);
+
+        // Without calling CleanupLocalArchives(), the asset must still be found.
+        Assert.Equal(expected, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(NestedHash, archiveDir, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ExtractLocalArchiveToMemoryAsync_TopLevelRestructuring_RefreshesImmediately()
+    {
+        AssetDownloader.InvalidateLayoutCache();
+
+        string archiveDir = Path.Combine(_tempDir, "ArchiveTopRestructure");
+        byte[] payload = { 10, 20, 30 };
+
+        // Start with a Flat archive: {p1}/{p2}/{hash}
+        string flatDir = Path.Combine(archiveDir, "11", "22");
+        Directory.CreateDirectory(flatDir);
+        await File.WriteAllBytesAsync(Path.Combine(flatDir, FlatHash), payload);
+
+        Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(FlatHash, archiveDir, CancellationToken.None));
+
+        // Replace it with a Dry5Nested layout in the same baseDir.
+        // Remove the entire top-level content so only the new structure remains.
+        Directory.Delete(Path.Combine(archiveDir, "11"), recursive: true);
+        string nestedDir = Path.Combine(archiveDir, "dry11", "11", "22");
+        Directory.CreateDirectory(nestedDir);
+        await File.WriteAllBytesAsync(Path.Combine(nestedDir, FlatHash), payload);
+
+        // The next call (within TTL) must detect the new top-level structure without explicit cleanup.
+        Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(FlatHash, archiveDir, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ExtractLocalArchiveToMemoryAsync_NestedRestructuring_RefreshesAfterTtlExpiration()
+    {
+        AssetDownloader.InvalidateLayoutCache();
+
+        string archiveDir = Path.Combine(_tempDir, "ArchiveNestedRestructure");
+        byte[] payload = { 7, 7, 7 };
+
+        // Create a Dry5Flat archive: dry{p1}/{p2}/{hash}
+        string dryFlatDir = Path.Combine(archiveDir, "dryaa", "bb");
+        Directory.CreateDirectory(dryFlatDir);
+        await File.WriteAllBytesAsync(Path.Combine(dryFlatDir, NestedHash), payload);
+
+        Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(NestedHash, archiveDir, CancellationToken.None));
+
+        // Restructure to Dry5Nested: dry{p1}/{p1}/{p2}/{hash}.
+        // This does not alter the baseDir's LastWriteTimeUtc (only a nested subfolder changes).
+        Directory.CreateDirectory(Path.Combine(archiveDir, "dryaa", "aa", "bb"));
+        Directory.Move(Path.Combine(dryFlatDir, NestedHash), Path.Combine(archiveDir, "dryaa", "aa", "bb", NestedHash));
+
+        // With a zero TTL the internal overload must re-probe and find the Dry5Nested layout.
+        byte[]? result = await AssetDownloader.ExtractLocalArchiveToMemoryAsync(NestedHash, archiveDir, CancellationToken.None, TimeSpan.Zero);
+        Assert.Equal(payload, result);
+    }
+
+    [Fact]
+    public async Task ExtractLocalArchiveToMemoryAsync_InvalidateLayoutCache_ClearsStaleEntries()
+    {
+        AssetDownloader.InvalidateLayoutCache();
+
+        string archiveDir = Path.Combine(_tempDir, "ArchiveInvalidate");
+        byte[] payload = { 42 };
+
+        // Cache the Flat layout.
+        string flatDir = Path.Combine(archiveDir, "11", "22");
+        Directory.CreateDirectory(flatDir);
+        await File.WriteAllBytesAsync(Path.Combine(flatDir, FlatHash), payload);
+        Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(FlatHash, archiveDir, CancellationToken.None));
+
+        // Restructure to Dry5Nested and explicitly invalidate the cache.
+        Directory.Delete(Path.Combine(archiveDir, "11"), recursive: true);
+        string nestedDir = Path.Combine(archiveDir, "dry11", "11", "22");
+        Directory.CreateDirectory(nestedDir);
+        await File.WriteAllBytesAsync(Path.Combine(nestedDir, FlatHash), payload);
+
+        AssetDownloader.InvalidateLayoutCache();
+
+        // Next lookup re-probes within the TTL window and finds the asset.
+        Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(FlatHash, archiveDir, CancellationToken.None));
+    }
+
     [Fact]
     public async Task BuildAndWriteSaveDataAsync_PreservesRevisionAndGameVersionForEncryptedRootLevel()
     {

@@ -52,7 +52,7 @@ namespace LbpArchiveToolkit.Services
             .Select((name, index) => new { name, index })
             .ToFrozenDictionary(x => x.name, x => x.index, StringComparer.OrdinalIgnoreCase);
 
-        private static readonly System.Buffers.SearchValues<char> _ftsBadChars = System.Buffers.SearchValues.Create("^*()[]{}:;+'\"");
+        private static readonly System.Buffers.SearchValues<char> _ftsBadChars = System.Buffers.SearchValues.Create("^*()[]{}:;+\"");
 
         public static string SanitizeFts(string input)
         {
@@ -103,10 +103,10 @@ namespace LbpArchiveToolkit.Services
             var parameters = new List<SqliteParameter>();
 
             bool hasTagsFilter = advanced.RequiredLabels.Count > 0 || advanced.RequiredTags.Count > 0 || advanced.IsTeamPick;
-            bool useFtsForTags = hasTagsFilter && schema.HasTagsFtsTable && !hasKeyword;
+            bool useFtsForTags = hasTagsFilter && schema.HasTagsFtsTable && !hasKeyword && !isIdSearch && !isHashSearch;
             bool searchContribsActive = searchContributions && hasKeyword && !idSearchValid && !isHashSearch;
             bool searchObjectsActive = searchObjects && hasKeyword && !idSearchValid && !isHashSearch;
-            bool isFtsContext = (schema.HasFtsTable && ((hasKeyword && !isIdSearch && !isHashSearch) || useFtsForTags)) || searchContribsActive || searchObjectsActive;
+            bool isFtsContext = (schema.HasFtsTable && hasKeyword && !isIdSearch && !isHashSearch) || useFtsForTags || searchContribsActive || searchObjectsActive;
             string pfx = isFtsContext ? "s." : "";
             string SafeCol(string col) => col == "NULL" ? "NULL" : $"{pfx}{col}";
 
@@ -117,7 +117,7 @@ namespace LbpArchiveToolkit.Services
             {
                 queryBuilder.Append("s ");
 
-                if (hasKeyword && !isIdSearch && !searchContribsActive && !searchObjectsActive)
+                if (hasKeyword && !isIdSearch && !isHashSearch && !searchContribsActive && !searchObjectsActive)
                     queryBuilder.Append("INNER JOIN slot_fts f ON s.id = f.id ");
 
                 if (useFtsForTags)
@@ -137,14 +137,22 @@ namespace LbpArchiveToolkit.Services
                         queryBuilder.Append("AND 1=0 ");
                     }
                 }
+                else if (isHashSearch)
+                {
+                    if (schema.ColHash != "NULL" && hasKeyword)
+                    {
+                        queryBuilder.Append("AND ");
+                        AppendHashCondition(queryBuilder, parameters, schema.ColHash, "s.", keyword);
+                    }
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
+                }
                 else if (hasKeyword)
                 {
                     queryBuilder.Append("AND ");
-                    if (isHashSearch && schema.ColHash != "NULL")
-                    {
-                        AppendHashCondition(queryBuilder, parameters, schema.ColHash, "s.", keyword);
-                    }
-                    else if (searchContribsActive)
+                    if (searchContribsActive)
                     {
                         if (schema.HasContribFtsTable)
                             AppendFtsSubquery(queryBuilder, parameters, "level_contributors_fts", "@matchContrib", keyword, exact);
@@ -203,10 +211,17 @@ namespace LbpArchiveToolkit.Services
                         queryBuilder.Append("AND 1=0 ");
                     }
                 }
-                else if (isHashSearch && schema.ColHash != "NULL")
+                else if (isHashSearch)
                 {
-                    queryBuilder.Append("AND ");
-                    AppendHashCondition(queryBuilder, parameters, schema.ColHash, pfx, keyword);
+                    if (schema.ColHash != "NULL" && hasKeyword)
+                    {
+                        queryBuilder.Append("AND ");
+                        AppendHashCondition(queryBuilder, parameters, schema.ColHash, pfx, keyword);
+                    }
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
                 }
                 else if (hasKeyword)
                 {
@@ -226,23 +241,30 @@ namespace LbpArchiveToolkit.Services
 
             if (randomSingle)
             {
-                string limitClause;
-                if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
-                    limitClause = " ORDER BY f.rank LIMIT 20000";
-                else if (schema.ColHeart != "NULL")
-                    limitClause = $" ORDER BY {SafeCol(schema.ColHeart)} DESC LIMIT 20000";
-                else
-                    limitClause = " LIMIT 20000";
-
                 if (!needsCSharpFiltering)
                 {
+                    string limitClause;
+                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
+                        limitClause = " ORDER BY f.rank LIMIT 20000";
+                    else if (schema.ColHeart != "NULL")
+                        limitClause = $" ORDER BY {SafeCol(schema.ColHeart)} DESC LIMIT 20000";
+                    else
+                        limitClause = " LIMIT 20000";
+
                     string baseQuery = queryBuilder.ToString();
                     queryBuilder.Clear();
                     queryBuilder.Append($"SELECT * FROM ({baseQuery}{limitClause}) ORDER BY RANDOM() LIMIT 1");
                 }
                 else
                 {
-                    queryBuilder.Append(limitClause);
+                    // No SQL LIMIT: PassesCSharpFilters must see candidates past the top 20,000
+                    // rows. The cap is enforced post-filter via ParsedLimit instead.
+                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
+                        queryBuilder.Append(" ORDER BY f.rank");
+                    else if (schema.ColHeart != "NULL")
+                        queryBuilder.Append($" ORDER BY {SafeCol(schema.ColHeart)} DESC");
+
+                    parsedLimit = (isIdSearch || isHashSearch) ? 1 : 20000;
                 }
             }
             else
@@ -354,15 +376,13 @@ namespace LbpArchiveToolkit.Services
 
             if (advanced.PublishedAfter.HasValue || advanced.PublishedBefore.HasValue)
             {
-                if (!reader.IsDBNull(4))
-                {
-                    string? rawDate = FormatDate(reader.GetValue(4));
-                    if (DateTime.TryParse(rawDate, out DateTime parsedDate))
-                    {
-                        if (advanced.PublishedAfter.HasValue && parsedDate < advanced.PublishedAfter.Value) return false;
-                        if (advanced.PublishedBefore.HasValue && parsedDate > advanced.PublishedBefore.Value) return false;
-                    }
-                }
+                if (reader.IsDBNull(4)) return false;
+
+                string? rawDate = FormatDate(reader.GetValue(4));
+                if (!DateTime.TryParse(rawDate, out DateTime parsedDate)) return false;
+
+                if (advanced.PublishedAfter.HasValue && parsedDate < advanced.PublishedAfter.Value) return false;
+                if (advanced.PublishedBefore.HasValue && parsedDate > advanced.PublishedBefore.Value) return false;
             }
 
             if (advanced.ExcludeTeamPick && !reader.IsDBNull(11) && reader.GetBoolean(11))
@@ -723,8 +743,13 @@ namespace LbpArchiveToolkit.Services
                 parameters.Add(new SqliteParameter("@maxPlays", advanced.MaxPlays));
             }
 
-            if (advanced.IsTeamPick && !useFtsForTags && schema.ColMmPick != "NULL")
-                query.Append($" AND {pfx}{schema.ColMmPick} = 1");
+            if (advanced.IsTeamPick && !useFtsForTags)
+            {
+                if (schema.ColMmPick != "NULL")
+                    query.Append($" AND {pfx}{schema.ColMmPick} = 1");
+                else if (schema.HasTagsFtsTable)
+                    query.Append($" AND {pfx}id IN (SELECT rowid FROM slot_tags_fts WHERE slot_tags_fts MATCH '\"MM_PICK\"')");
+            }
 
             if (advanced.RequireLocked && schema.ColInitiallyLocked != "NULL")
                 query.Append($" AND {pfx}{schema.ColInitiallyLocked} = 1");

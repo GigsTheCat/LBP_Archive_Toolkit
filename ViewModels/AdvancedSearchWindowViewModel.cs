@@ -187,18 +187,20 @@ namespace LbpArchiveToolkit.ViewModels
             MinClearPercentage = existingCriteria.MinClearPercentage.ToString();
             MaxClearPercentage = existingCriteria.MaxClearPercentage.ToString();
             IsTeamPick = existingCriteria.IsTeamPick;
-            RequireLocked = existingCriteria.RequireLocked;
-            RequireSubLevel = existingCriteria.RequireSubLevel;
-            RequireShareable = existingCriteria.RequireShareable;
+            // Clamp to feature availability so the property setters never fire the
+            // "database outdated" prompt while restoring criteria.
+            RequireLocked = _hasExtendedSlotProperties && existingCriteria.RequireLocked;
+            RequireSubLevel = _hasExtendedSlotProperties && existingCriteria.RequireSubLevel;
+            RequireShareable = _hasExtendedSlotProperties && existingCriteria.RequireShareable;
             MaxHearts = existingCriteria.MaxHearts.ToString();
             MaxPlays = existingCriteria.MaxPlays.ToString();
             ExcludedCreators = existingCriteria.ExcludedCreators;
             ExcludedContributors = existingCriteria.ExcludedContributors;
             ExcludedObjectContributors = existingCriteria.ExcludedObjectContributors;
             ExcludeTeamPick = existingCriteria.ExcludeTeamPick;
-            ExcludeLocked = existingCriteria.ExcludeLocked;
-            ExcludeSubLevels = existingCriteria.ExcludeSubLevels;
-            ExcludeShareable = existingCriteria.ExcludeShareable;
+            ExcludeLocked = _hasExtendedSlotProperties && existingCriteria.ExcludeLocked;
+            ExcludeSubLevels = _hasExtendedSlotProperties && existingCriteria.ExcludeSubLevels;
+            ExcludeShareable = _hasExtendedSlotProperties && existingCriteria.ExcludeShareable;
 
             AvailableYears.Add("Any");
             for (int y = 2008; y <= DateTime.Now.Year; y++) AvailableYears.Add(y.ToString());
@@ -212,7 +214,7 @@ namespace LbpArchiveToolkit.ViewModels
             PublishedBeforeMonth = existingCriteria.PublishedBefore.HasValue ? existingCriteria.PublishedBefore.Value.Month.ToString("D2") : "Any";
             
             // Revert back to Author Only if community labels column isn't present
-            LabelMatchMode = !_hasCommunityLabels ? 1 : existingCriteria.LabelMatchMode;
+            LabelMatchMode = !_hasCommunityLabels ? 1 : (existingCriteria.LabelMatchMode is >= 0 and <= 2 ? existingCriteria.LabelMatchMode : 0);
 
             PopulateTags(existingCriteria);
 
@@ -355,7 +357,8 @@ namespace LbpArchiveToolkit.ViewModels
             int.TryParse(MinHeartPercentage, out int heartPct);
             int.TryParse(MinYayPercentage, out int yayPct);
             int.TryParse(MinClearPercentage, out int minClearPct);
-            int.TryParse(MaxClearPercentage, out int maxClearPct);
+            if (!int.TryParse(MaxClearPercentage, out int maxClearPct))
+                maxClearPct = 100;
             int.TryParse(MaxHearts, out int maxHearts);
             int.TryParse(MaxPlays, out int maxPlays);
 
@@ -439,7 +442,7 @@ namespace LbpArchiveToolkit.ViewModels
             string presetsDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit", "Presets");
             System.IO.Directory.CreateDirectory(presetsDir);
 
-            string? fileName = _viewService.ShowSaveFileDialog("LBP Search Preset (*.lbppreset)|*.lbppreset", "Save Search Preset", "Preset.lbppreset");
+            string? fileName = _viewService.ShowSaveFileDialog("LBP Search Preset (*.lbppreset)|*.lbppreset", "Save Search Preset", "Preset.lbppreset", presetsDir);
             if (fileName != null)
             {
                 try
@@ -461,7 +464,7 @@ namespace LbpArchiveToolkit.ViewModels
             string presetsDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LbpArchiveToolkit", "Presets");
             System.IO.Directory.CreateDirectory(presetsDir);
 
-            string? fileName = _viewService.ShowOpenFileDialog("LBP Search Preset (*.lbppreset)|*.lbppreset", "Load Search Preset");
+            string? fileName = _viewService.ShowOpenFileDialog("LBP Search Preset (*.lbppreset)|*.lbppreset", "Load Search Preset", presetsDir);
             if (fileName != null)
             {
                 try
@@ -479,9 +482,11 @@ namespace LbpArchiveToolkit.ViewModels
                         MinClearPercentage = criteria.MinClearPercentage.ToString();
                         MaxClearPercentage = criteria.MaxClearPercentage.ToString();
                         IsTeamPick = criteria.IsTeamPick;
-                        RequireLocked = criteria.RequireLocked;
-                        RequireSubLevel = criteria.RequireSubLevel;
-                        RequireShareable = criteria.RequireShareable;
+                        // Clamp to feature availability so the property setters never fire the
+                        // "database outdated" prompt while restoring a preset.
+                        RequireLocked = _hasExtendedSlotProperties && criteria.RequireLocked;
+                        RequireSubLevel = _hasExtendedSlotProperties && criteria.RequireSubLevel;
+                        RequireShareable = _hasExtendedSlotProperties && criteria.RequireShareable;
                         MaxHearts = criteria.MaxHearts.ToString();
                         MaxPlays = criteria.MaxPlays.ToString();
                         ExcludedCreators = criteria.ExcludedCreators;
@@ -492,10 +497,10 @@ namespace LbpArchiveToolkit.ViewModels
                         PublishedBeforeYear = criteria.PublishedBefore.HasValue ? criteria.PublishedBefore.Value.Year.ToString() : "Any";
                         PublishedBeforeMonth = criteria.PublishedBefore.HasValue ? criteria.PublishedBefore.Value.Month.ToString("D2") : "Any";
                         ExcludeTeamPick = criteria.ExcludeTeamPick;
-                        ExcludeLocked = criteria.ExcludeLocked;
-                        ExcludeSubLevels = criteria.ExcludeSubLevels;
-                        ExcludeShareable = criteria.ExcludeShareable;
-                        LabelMatchMode = !_hasCommunityLabels ? 1 : criteria.LabelMatchMode;
+                        ExcludeLocked = _hasExtendedSlotProperties && criteria.ExcludeLocked;
+                        ExcludeSubLevels = _hasExtendedSlotProperties && criteria.ExcludeSubLevels;
+                        ExcludeShareable = _hasExtendedSlotProperties && criteria.ExcludeShareable;
+                        LabelMatchMode = !_hasCommunityLabels ? 1 : (criteria.LabelMatchMode is >= 0 and <= 2 ? criteria.LabelMatchMode : 0);
 
                         UpdateTagsFromCriteria(criteria);
                         

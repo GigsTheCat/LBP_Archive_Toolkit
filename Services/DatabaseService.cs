@@ -108,7 +108,31 @@ namespace LbpArchiveToolkit.Services
             }
         }
 
-        public async IAsyncEnumerable<LevelItem> SearchLevelsAsync(
+        // Virtual wrapper so tests can override the pre-dialog level query (the iterator itself
+        // cannot be virtual because it uses yield return).
+        public virtual IAsyncEnumerable<LevelItem> SearchLevelsAsync(
+            string keyword,
+            bool exact,
+            bool searchDesc,
+            int gameFilter,
+            string? genreFilter,
+            string? limitFilter,
+            HashSet<long> savedLevels,
+            HashSet<long> heartedLevels,
+            HashSet<long> playlistLevels,
+            AdvancedSearchCriteria advanced,
+            IProgress<string>? progress = null,
+            bool searchContributions = false,
+            bool searchObjects = false,
+            bool searchById = false,
+            bool searchByHash = false,
+            bool randomSingle = false,
+            CancellationToken token = default)
+            => EnumerateLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter,
+                savedLevels, heartedLevels, playlistLevels, advanced, progress,
+                searchContributions, searchObjects, searchById, searchByHash, randomSingle, token);
+
+        private async IAsyncEnumerable<LevelItem> EnumerateLevelsAsync(
             string keyword,
             bool exact,
             bool searchDesc,
@@ -175,7 +199,7 @@ namespace LbpArchiveToolkit.Services
 
                     if (randomSingle && !plan.NeedsCSharpFiltering) break;
 
-                    if (plan.NeedsCSharpFiltering && !randomSingle)
+                    if (plan.NeedsCSharpFiltering)
                     {
                         remainingLimit--;
                         if (remainingLimit <= 0) break;
@@ -240,7 +264,7 @@ namespace LbpArchiveToolkit.Services
             return results;
         }
 
-        public async Task<List<UserItem>> SearchUsersAsync(string keyword, bool exact, string? limitFilter, bool randomSingle = false, CancellationToken token = default)
+        public virtual async Task<List<UserItem>> SearchUsersAsync(string keyword, bool exact, string? limitFilter, bool randomSingle = false, CancellationToken token = default)
         {
             if (!File.Exists(_connManager.DbPath)) throw new FileNotFoundException($"Could not find '{_connManager.DbPath}'");
 
@@ -430,6 +454,6 @@ namespace LbpArchiveToolkit.Services
             return list;
         }
 
-        public void Dispose() => _connManager.Dispose();
+        public virtual void Dispose() => _connManager.Dispose();
     }
 }

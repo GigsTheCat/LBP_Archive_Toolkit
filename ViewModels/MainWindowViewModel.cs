@@ -141,9 +141,13 @@ namespace LbpArchiveToolkit.ViewModels
                 if (SetProperty(ref _isExtracting, value))
                 {
                     InvalidateCommands();
+                    OnPropertyChanged(nameof(IsNotExtracting));
                 }
             }
         }
+
+        // Inverse helper for XAML IsEnabled bindings (Converters.cs has no inverse bool converter).
+        public bool IsNotExtracting => !IsExtracting;
 
         private readonly HashSet<long> _savedLevels = new();
         
@@ -179,7 +183,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         internal async Task TriggerAutocompleteAsync(string query)
         {
-            if (_isApplyingState || _isShuttingDown || !ConfigManager.EnableAutocomplete)
+            if (_isApplyingState || _isShuttingDown || IsExtracting || !ConfigManager.EnableAutocomplete)
             {
                 CancelCts(ref _autocompleteCts);
                 return;
@@ -422,40 +426,72 @@ namespace LbpArchiveToolkit.ViewModels
 
         public async Task LoadDataAsync(bool isStartup = false)
         {
-            var dbGenres = await _dbService.GetGenresAsync();
-            _viewService.InvokeOnUIThread(() =>
+            if (_isShuttingDown) return; // teardown: don't start new load work
+
+            List<string>? dbGenres = null;
+            try
             {
-                var existing = Genres.ToHashSet();
-                var newGenres = dbGenres.OrderBy(x => x).Where(g => !existing.Contains(g)).ToList();
-                if (newGenres.Count > 0)
+                dbGenres = (await _dbService.GetGenresAsync()).ToList();
+            }
+            catch (Exception ex)
+            {
+                // Genre-load failure must not prevent saved-level loading or startup search restoration.
+                LogManager.Log("MainWindowViewModel.LoadDataAsync.Genres", ex);
+            }
+
+            if (dbGenres != null)
+            {
+                _viewService.InvokeOnUIThread(() =>
                 {
-                    Genres.AddRange(newGenres);
-                }
-            });
+                    var existing = Genres.ToHashSet();
+                    var newGenres = dbGenres.OrderBy(x => x).Where(g => !existing.Contains(g)).ToList();
+                    if (newGenres.Count > 0)
+                    {
+                        Genres.AddRange(newGenres);
+                    }
+                });
+            }
+
+            if (_isShuttingDown) return;
 
             foreach (var levelId in SavedLevelsManager.SavedLevels)
                 if (long.TryParse(levelId, out long parsedId)) _savedLevels.Add(parsedId);
 
             if (Directory.Exists(ConfigManager.BackupDirectory))
             {
-                var discoveredIds = await Task.Run(() =>
+                List<long> discoveredIds;
+                try
                 {
-                    var ids = new List<long>();
-                    foreach (var dir in Directory.EnumerateDirectories(ConfigManager.BackupDirectory))
+                    discoveredIds = await Task.Run(() =>
                     {
-                        string dirName = Path.GetFileName(dir);
-                        if (dirName.Length >= 8 && long.TryParse(dirName.Substring(dirName.Length - 8), System.Globalization.NumberStyles.HexNumber, null, out long id))
-                            ids.Add(id);
-                    }
-                    return ids;
-                });
+                        var ids = new List<long>();
+                        foreach (var dir in Directory.EnumerateDirectories(ConfigManager.BackupDirectory))
+                        {
+                            string dirName = Path.GetFileName(dir);
+                            if (dirName.Length >= 8 && long.TryParse(dirName.Substring(dirName.Length - 8), System.Globalization.NumberStyles.HexNumber, null, out long id))
+                                ids.Add(id);
+                        }
+                        return ids;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    // UnauthorizedAccessException/IOException/DirectoryNotFoundException/PathTooLongException:
+                    // skip the SavedLevels merge instead of aborting the rest of LoadDataAsync.
+                    LogManager.Log("MainWindowViewModel.LoadDataAsync.ScanBackups", ex);
+                    discoveredIds = new List<long>();
+                }
 
+                if (_isShuttingDown) return;
+
+                List<long> idsToMerge = discoveredIds;
                 // Post mutations back to the UI thread: LoadDataAsync's continuation is not
                 // marshaled, and _savedLevels/SavedLevelsManager are shared with UI-thread callers.
                 await _viewService.InvokeOnUIThreadAsync(() =>
                 {
+                    if (_isShuttingDown) return;
                     bool needsUpdate = false;
-                    foreach (var id in discoveredIds)
+                    foreach (var id in idsToMerge)
                     {
                         _savedLevels.Add(id);
                         if (!SavedLevelsManager.Contains(id.ToString()))
@@ -467,6 +503,8 @@ namespace LbpArchiveToolkit.ViewModels
                     if (needsUpdate) SavedLevelsManager.Save();
                 });
             }
+
+            if (_isShuttingDown) return;
 
             if (isStartup && ConfigManager.LastSearch != null)
                 _ = RunSafeAsync(() => ApplySearchStateAsync(ConfigManager.LastSearch), "MainWindowViewModel.ApplySearchStateAsync");
@@ -511,11 +549,12 @@ namespace LbpArchiveToolkit.ViewModels
         {
             if (_isShuttingDown) return; // no new DB work once teardown has begun
 
-            // Invalidate any in-flight search/detail/autocomplete results and stop them touching
-            // the database connection.
+            // Invalidate any in-flight search/detail/autocomplete/batch-download results and stop
+            // them touching the database connection.
             CancelCts(ref _searchCts);
             CancelCts(ref _detailsCts);
             CancelCts(ref _autocompleteCts);
+            CancelCts(ref _batchDownloadCts);
             _searchGeneration++;
             Interlocked.Increment(ref _currentIconRequestId);
             IsSearching = false;
@@ -536,7 +575,7 @@ namespace LbpArchiveToolkit.ViewModels
             OnPropertyChanged(nameof(HasExtendedSlotProperties));
             OnPropertyChanged(nameof(LevelCreatorText));
             OnPropertyChanged(nameof(LevelStatsText));
-            _ = LoadDataAsync();
+            _ = RunSafeAsync(() => LoadDataAsync(), "MainWindowViewModel.RefreshDatabaseService.LoadDataAsync");
         }
 
         public void Dispose()

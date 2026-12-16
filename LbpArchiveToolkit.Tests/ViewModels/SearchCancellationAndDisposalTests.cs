@@ -27,17 +27,33 @@ public class SearchCancellationAndDisposalTests : IDisposable
     private readonly string _tempDir;
     private readonly string _dbPath;
     private readonly StubViewService _viewService = new();
+    private readonly List<LevelItem> _originalHeartedLevels;
+    private readonly List<UserItem> _originalHeartedCreators;
 
     public SearchCancellationAndDisposalTests()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), "LbpArchiveToolkit_CtsTests_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempDir);
         _dbPath = Path.Combine(_tempDir, "test_cancellation.db");
+        // Heart-toggle tests persist via HeartedLevelsManager/HeartedCreatorsManager (JsonFileHelper);
+        // redirect to a temp folder, snapshot the static manager state (as clones — the manager
+        // Add/Remove calls mutate these lists in place), and start each test with empty lists so
+        // IsHearted() cannot take the unheart branch from leftovers of a previous test.
+        _originalHeartedLevels = new List<LevelItem>(HeartedLevelsManager.HeartedLevels);
+        _originalHeartedCreators = new List<UserItem>(HeartedCreatorsManager.HeartedCreators);
+        HeartedLevelsManager.HeartedLevels.Clear();
+        HeartedCreatorsManager.HeartedCreators.Clear();
+        JsonFileHelper.BaseFolderOverride = _tempDir;
         CreateSmallTestDatabase(_dbPath);
     }
 
     public void Dispose()
     {
+        HeartedLevelsManager.HeartedLevels.Clear();
+        HeartedLevelsManager.HeartedLevels.AddRange(_originalHeartedLevels);
+        HeartedCreatorsManager.HeartedCreators.Clear();
+        HeartedCreatorsManager.HeartedCreators.AddRange(_originalHeartedCreators);
+        JsonFileHelper.BaseFolderOverride = null;
         ConfigManager.LoadDbIntoRam = false; // default value
         SqliteConnection.ClearAllPools();
         try
@@ -231,6 +247,231 @@ public class SearchCancellationAndDisposalTests : IDisposable
 
         Assert.DoesNotContain(_viewService.Alerts, a => a.Contains("ObjectDisposedException"));
         Assert.False(vm.IsSearching);
+    }
+
+    /// <summary>
+    /// Regression test for the untracked DB access in GetCreatorPreviewAsync: the creator-tooltip
+    /// query must be registered via BeginDbTracking so RefreshDatabaseService cannot dispose the
+    /// DatabaseService while SearchUsersAsync is still running.
+    /// </summary>
+    [Fact]
+    public async Task GetCreatorPreviewAsync_TracksDbService_SurvivesRefreshDatabaseService()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var previewTask = vm.GetCreatorPreviewAsync("CreatorAlpha");
+        Assert.True(await gated.WaitQueryStarted(), "SearchUsersAsync was never reached.");
+
+        // Swap the database service out from under the in-flight preview query.
+        vm.RefreshDatabaseService();
+
+        // The old service must not be disposed until the tracked query unwinds.
+        Assert.False(gated.DisposeSignaled.Wait(TimeSpan.FromMilliseconds(250)),
+            "Old DatabaseService was disposed while SearchUsersAsync was still in flight.");
+
+        gated.ReleaseGate();
+
+        var (user, icon) = await previewTask;
+        Assert.Null(user); // the gated stub returns an empty result list
+        Assert.Null(icon);
+
+        // Deferred disposal happens only after the tracked query completed.
+        Assert.True(gated.DisposeSignaled.Wait(TimeSpan.FromSeconds(5)),
+            "Old DatabaseService was never disposed after the query completed.");
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// After teardown begins (SaveState(isShuttingDown: true)), GetCreatorPreviewAsync must bail
+    /// out early and return (null, null) cleanly instead of starting new DB work on the
+    /// service that is being disposed.
+    /// </summary>
+    [Fact]
+    public async Task GetCreatorPreviewAsync_ShuttingDown_ReturnsNullsWithoutDbWork()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        vm.SaveState(isShuttingDown: true);
+
+        var previewTask = vm.GetCreatorPreviewAsync("CreatorAlpha");
+        var completed = await Task.WhenAny(previewTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(previewTask, completed); // returns promptly; never blocks on the DB
+
+        var (user, icon) = await previewTask;
+        Assert.Null(user);
+        Assert.Null(icon);
+        Assert.False(gated.SearchQueryStarted);
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// Regression test for the untracked DB access in ToggleLevelHeartAsync: the detail fetch
+    /// must be registered via BeginDbTracking so RefreshDatabaseService cannot dispose the
+    /// DatabaseService while FetchLevelDetailsAsync is still running.
+    /// </summary>
+    [Fact]
+    public async Task HeartLevelCommand_TracksDbService_SurvivesRefreshDatabaseService()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var level = new LevelItem { Id = 1, Hash = "01020304", Description = "cached", IsObjectOrigin = false };
+        vm.SelectedLevel = level;
+        // Let UpdateLevelDetailsAsync settle on its fully-cached path so selecting the level
+        // never starts DB work against the soon-to-be-swapped service.
+        await Task.Delay(50);
+
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        // Clear the cached details right before invoking the command so the toggle takes the
+        // FetchLevelDetailsAsync path.
+        level.Hash = null;
+        level.Description = null;
+        var commandTask = ((AsyncRelayCommand)vm.HeartLevelCommand).ExecuteAsync(null);
+
+        Assert.True(await gated.WaitQueryStarted(), "FetchLevelDetailsAsync was never reached.");
+
+        // Swap the database service out from under the in-flight detail fetch.
+        vm.RefreshDatabaseService();
+
+        // The old service must not be disposed until the tracked query unwinds.
+        Assert.False(gated.DisposeSignaled.Wait(TimeSpan.FromMilliseconds(250)),
+            "Old DatabaseService was disposed while FetchLevelDetailsAsync was still in flight.");
+
+        gated.ReleaseGate();
+        await commandTask;
+
+        // Deferred disposal happens only after the tracked query completed.
+        Assert.True(gated.DisposeSignaled.Wait(TimeSpan.FromSeconds(5)),
+            "Old DatabaseService was never disposed after the query completed.");
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// Regression test for the untracked DB access in ToggleUserHeartAsync: the creator-lookup
+    /// query must be registered via BeginDbTracking so RefreshDatabaseService cannot dispose the
+    /// DatabaseService while SearchUsersAsync is still running.
+    /// </summary>
+    [Fact]
+    public async Task HeartUserCommand_TracksDbService_SurvivesRefreshDatabaseService()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var commandTask = ((AsyncRelayCommand)vm.HeartUserCommand).ExecuteAsync(new LevelItem { Creator = "CreatorAlpha" });
+        Assert.True(await gated.WaitQueryStarted(), "SearchUsersAsync was never reached.");
+
+        // Swap the database service out from under the in-flight search.
+        vm.RefreshDatabaseService();
+
+        // The old service must not be disposed until the tracked query unwinds.
+        Assert.False(gated.DisposeSignaled.Wait(TimeSpan.FromMilliseconds(250)),
+            "Old DatabaseService was disposed while SearchUsersAsync was still in flight.");
+
+        gated.ReleaseGate();
+        await commandTask;
+
+        // Deferred disposal happens only after the tracked query completed.
+        Assert.True(gated.DisposeSignaled.Wait(TimeSpan.FromSeconds(5)),
+            "Old DatabaseService was never disposed after the query completed.");
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// After teardown begins (SaveState(isShuttingDown: true)), both heart-toggle commands must
+    /// bail out early without starting new DB work on the service being disposed.
+    /// </summary>
+    [Fact]
+    public async Task HeartCommands_ShuttingDown_ReturnWithoutDbWork()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        // Select a fully-cached level (no DB work on selection), then clear its details and
+        // begin teardown so the heart toggle would otherwise take the FetchLevelDetailsAsync path.
+        var level = new LevelItem { Id = 2, Hash = "01020304", Description = "cached", IsObjectOrigin = false };
+        vm.SelectedLevel = level;
+        await Task.Delay(50); // let UpdateLevelDetailsAsync settle on its cached path
+        level.Hash = null;
+        level.Description = null;
+
+        vm.SaveState(isShuttingDown: true);
+
+        var levelTask = ((AsyncRelayCommand)vm.HeartLevelCommand).ExecuteAsync(null);
+        var userTask = ((AsyncRelayCommand)vm.HeartUserCommand).ExecuteAsync(new LevelItem { Creator = "CreatorAlpha" });
+
+        var levelCompleted = await Task.WhenAny(levelTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(levelTask, levelCompleted); // returns promptly; never blocks on the DB
+        await levelTask;
+
+        var userCompleted = await Task.WhenAny(userTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(userTask, userCompleted);
+        await userTask;
+
+        Assert.False(gated.DetailFetchStarted);
+        Assert.False(gated.SearchQueryStarted);
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    private static void SwapDatabaseService(MainWindowViewModel vm, DatabaseService replacement)
+    {
+        var field = typeof(MainWindowViewModel).GetField("_dbService", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(field);
+        // Dispose the initially-created service so the test does not leak its connection manager.
+        if (field!.GetValue(vm) is IDisposable original) original.Dispose();
+        field.SetValue(vm, replacement);
+    }
+
+    /// <summary>
+    /// DatabaseService whose SearchUsersAsync blocks on a test-controlled gate and whose Dispose
+    /// records when the old service is torn down, so mid-flight disposal is observable.
+    /// </summary>
+    private sealed class GatedSearchDatabaseService : DatabaseService
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public GatedSearchDatabaseService(string dbPath) : base(dbPath) { }
+
+        public ManualResetEventSlim DisposeSignaled { get; } = new(false);
+        public bool SearchQueryStarted { get; private set; }
+        public bool DetailFetchStarted { get; private set; }
+
+        public void ReleaseGate() => _gate.TrySetResult();
+
+        public async Task<bool> WaitQueryStarted(int timeoutMs = 5000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!SearchQueryStarted && !DetailFetchStarted)
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs) return false;
+                await Task.Delay(10);
+            }
+            return SearchQueryStarted || DetailFetchStarted;
+        }
+
+        public override async Task<List<UserItem>> SearchUsersAsync(string keyword, bool exact, string? limitFilter, bool randomSingle = false, CancellationToken token = default)
+        {
+            SearchQueryStarted = true;
+            await _gate.Task;
+            return new List<UserItem>();
+        }
+
+        public override async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default, bool includeObjectOrigin = false)
+        {
+            DetailFetchStarted = true;
+            await _gate.Task; // no disposal-timing swallowing: the gate is released by the test
+        }
+
+        public override void Dispose()
+        {
+            DisposeSignaled.Set();
+            base.Dispose();
+        }
     }
 
     [Fact]

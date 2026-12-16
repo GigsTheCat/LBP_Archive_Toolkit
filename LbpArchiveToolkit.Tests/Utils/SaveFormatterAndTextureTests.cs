@@ -74,6 +74,91 @@ public class SaveFormatterAndTextureTests : IDisposable
     }
 
     [Fact]
+    public void Ps3MakeSfo_MultiByteStringsCrossingTruncationBoundary_DecodeCleanly()
+    {
+        // 42 x 3-byte CJK chars = 126 UTF-8 bytes; with " by XY" the SUB_TITLE
+        // (maxLen 128) hits the truncation boundary mid-character.
+        string displayName = new string('\u661F', 42);
+        byte[] sfoBytes = Ps3SaveFormatter.MakeSfo(
+            displayName,
+            "BCES01663LEVEL00000001",
+            "XY",
+            new string('\u661F', 42) + " description",
+            gameVersion: 3);
+
+        string sfoPath = Path.Combine(_tempDir, "PARAM.SFO");
+        File.WriteAllBytes(sfoPath, sfoBytes);
+
+        SfoData parsed = SfoReader.GetLevelData(sfoPath);
+
+        Assert.NotNull(parsed.Title);
+        Assert.EndsWith("...", parsed.Title);
+        Assert.DoesNotContain('\uFFFD', parsed.Title);
+
+        string description = new string('\u661F', 42) + " description";
+        Assert.NotNull(parsed.Description);
+        Assert.DoesNotContain('\uFFFD', parsed.Description);
+    }
+
+    [Fact]
+    public void Ps4MakeSfo_MultiByteStringsCrossingTruncationBoundary_DecodeCleanly()
+    {
+        // SUBTITLE (maxLen 128) truncation lands inside the last multi-byte character.
+        string displayName = new string('\u661F', 42);
+        byte[] sfoBytes = Ps4SaveFormatter.MakeSfo(
+            displayName,
+            "CUSA00063x00LEVEL00000001",
+            "XY",
+            new string('\u661F', 42) + " description",
+            "CUSA00063",
+            512);
+
+        string sceSysDir = Path.Combine(_tempDir, "sce_sys");
+        Directory.CreateDirectory(sceSysDir);
+        string sfoPath = Path.Combine(sceSysDir, "param.sfo");
+        File.WriteAllBytes(sfoPath, sfoBytes);
+
+        SfoData parsed = SfoReader.GetLevelData(sfoPath);
+
+        Assert.NotNull(parsed.Title);
+        Assert.EndsWith("...", parsed.Title);
+        Assert.DoesNotContain('\uFFFD', parsed.Title);
+
+        Assert.NotNull(parsed.Description);
+        Assert.DoesNotContain('\uFFFD', parsed.Description);
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_TruncatedDds_DoesNotExposeStaleArrayPoolBytes()
+    {
+        // Minimal 128-byte DDS header describing a 4x4 A8R8G8B8 texture, followed by
+        // only 4 bytes of pixel data (a truncated texture). The decoder must not leak
+        // stale ArrayPool bytes into the unwritten trailing pixels.
+        byte[] dds = new byte[128 + 4];
+        "DDS "u8.CopyTo(dds);
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(4), 124);   // header size
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(12), 4);     // height
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(16), 4);     // width
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(80), 0x1);  // DDPF_ALPHAPIXELS
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(88), 32);   // pitch/bpp bit count
+        for (int i = 0; i < 4; i++) dds[128 + i] = 0x11;
+
+        // Pollute the pool: rent + fill + immediately return so the next same-size rent
+        // likely hands back this dirty buffer.
+        byte[] polluted = System.Buffers.ArrayPool<byte>.Shared.Rent(64);
+        Array.Fill<byte>(polluted, 0xAA);
+        System.Buffers.ArrayPool<byte>.Shared.Return(polluted);
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(dds, scaleAndCenter: false);
+
+        Assert.NotNull(pixels);
+        Assert.Equal(4, w);
+        Assert.Equal(4, h);
+        // The first pixel came from the truncated source; every unwritten byte must be zero.
+        for (int i = 4; i < pixels.Length; i++) Assert.Equal(0, pixels[i]);
+    }
+
+    [Fact]
     public void Ps4MakeSfo_RoundTripsThroughSfoReader()
     {
         byte[] sfoBytes = Ps4SaveFormatter.MakeSfo(

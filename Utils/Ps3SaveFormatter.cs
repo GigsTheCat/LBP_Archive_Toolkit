@@ -177,9 +177,18 @@ namespace LbpArchiveToolkit.Utils
             byte[] b = Encoding.UTF8.GetBytes(s);
             if (b.Length >= maxLen)
             {
-                var res = new byte[maxLen];
-                Array.Copy(b, res, maxLen - 4);
-                res[maxLen - 4] = (byte)'.'; res[maxLen - 3] = (byte)'.'; res[maxLen - 2] = (byte)'.'; res[maxLen - 1] = 0;
+                int cut = Math.Min(maxLen - 4, b.Length);
+                if (cut > 0)
+                {
+                    // Walk back past UTF-8 continuation bytes so a multi-byte sequence is never split.
+                    while (cut > 0 && (b[cut] & 0xC0) == 0x80)
+                    {
+                        cut--;
+                    }
+                }
+                var res = new byte[cut + 4];
+                Array.Copy(b, res, cut);
+                res[cut] = (byte)'.'; res[cut + 1] = (byte)'.'; res[cut + 2] = (byte)'.'; res[cut + 3] = 0;
                 return res;
             }
             else

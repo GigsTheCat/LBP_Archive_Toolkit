@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
+using System.Windows.Threading;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Services;
 using LbpArchiveToolkit.Utils;
@@ -30,6 +31,42 @@ public class CreatorPreviewBehaviorTests
             {
                 captured = ex;
             }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (captured != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+        }
+    }
+
+    // Runs the async body on an STA thread with a live Dispatcher so that continuations
+    // inside HandleToolTipOpeningAsync resume back on the owning UI thread, and pumps
+    // messages until the body (including stale-response guards) has finished.
+    private static void RunOnStaThreadAsync(Func<Task> asyncBody)
+    {
+        Exception? captured = null;
+        var done = new ManualResetEventSlim(false);
+        var thread = new Thread(() =>
+        {
+            var frame = new DispatcherFrame();
+            Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+            {
+                // Marshal awaits back onto the dispatcher so UI objects stay thread-affine.
+                SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+                asyncBody().ContinueWith(
+                    t =>
+                    {
+                        if (t.Exception != null) captured = t.Exception.GetBaseException();
+                        frame.Continue = false;
+                        done.Set();
+                    },
+                    TaskScheduler.Default);
+            }));
+            Dispatcher.PushFrame(frame);
+            done.Wait();
         });
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -85,7 +122,47 @@ public class CreatorPreviewBehaviorTests
         public void OpenDirectory(string path) { }
         public object? LoadImage(string filePath) => null;
         public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) => default;
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
+        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) =>
+            ((IViewService)this).LoadCreatorPreviewAsync(creatorName, CancellationToken.None);
+
+        public sealed class PreviewGate
+        {
+            private TaskCompletionSource<(UserItem? user, object? icon)> _tcs =
+                new TaskCompletionSource<(UserItem?, object?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private System.Threading.Tasks.Task _started = System.Threading.Tasks.Task.CompletedTask;
+
+            public CancellationToken Token { get; private set; }
+            public Task Started => _started;
+            public int ArmCount { get; private set; }
+
+            public void Arm(CancellationToken token)
+            {
+                ArmCount++;
+                _tcs = new TaskCompletionSource<(UserItem?, object?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Token = token;
+                var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _started = started.Task;
+                started.TrySetResult(true);
+            }
+
+            public Task<(UserItem? user, object? icon)> Task => _tcs.Task;
+
+            public void Release((UserItem? user, object? icon) result) => _tcs.TrySetResult(result);
+            public void ReleaseException(Exception ex) => _tcs.TrySetException(ex);
+        }
+
+        public Dictionary<string, PreviewGate> Gates { get; } = new Dictionary<string, PreviewGate>();
+
+        Task<(UserItem? user, object? icon)> IViewService.LoadCreatorPreviewAsync(string creatorName, CancellationToken token)
+        {
+            if (Gates.TryGetValue(creatorName, out var gate))
+            {
+                gate.Arm(token);
+                return gate.Task;
+            }
+            return Task.FromResult<(UserItem?, object?)>((null, null));
+        }
+
         public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
         public void SaveImageToFile(object image, string filePath) { }
         public void InvokeOnUIThread(Action action) => action();
@@ -186,6 +263,132 @@ public class CreatorPreviewBehaviorTests
 
                 Assert.Same(host, CreatorPreviewBehavior.ResolveViewService(buttonInPopup));
                 popup.IsOpen = false;
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HandleToolTipOpeningAsync_CreatorChangedMidFlight_CancelsOldRequestAndDoesNotOverwriteTooltip(bool aliceThrows)
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                host.Content = tb;
+
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+
+                // Simulate a DataGrid recycling the cell to another row while "Alice" is in flight.
+                CreatorPreviewBehavior.SetCreatorName(tb, "Bob");
+                Assert.True(host.Gates["Alice"].Token.IsCancellationRequested);
+
+                if (aliceThrows)
+                {
+                    host.Gates["Alice"].ReleaseException(new InvalidOperationException("stale fetch"));
+                }
+                else
+                {
+                    host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                }
+
+                await openTask;
+
+                var toolTip = tb.ToolTip as ToolTip;
+                Assert.NotNull(toolTip);
+                Assert.Null(toolTip!.Tag);
+                Assert.True(IsLoadingText(toolTip));
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    private static bool IsLoadingText(ToolTip toolTip) =>
+        (toolTip.Content as TextBlock)?.Text == "Loading..." || (toolTip.Content as string) == "Loading...";
+
+    [Fact]
+    public void HandleToolTipOpeningAsync_ToolTipClosedMidFlight_CancelsAndAllowsRetry()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                host.Content = tb;
+
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+
+                CreatorPreviewBehavior.HandleToolTipClosing(tb);
+                Assert.True(host.Gates["Alice"].Token.IsCancellationRequested);
+
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+
+                await openTask;
+
+                var toolTip = tb.ToolTip as ToolTip;
+                Assert.NotNull(toolTip);
+                // Tag stays null so the next hover re-fetches instead of sticking on "Loading...".
+                Assert.Null(toolTip!.Tag);
+                Assert.True(IsLoadingText(toolTip));
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void HandleToolTipOpeningAsync_ValidCreator_PopulatesPreviewAndCachesTag()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                host.Content = tb;
+
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var toolTip = tb.ToolTip as ToolTip;
+                Assert.NotNull(toolTip);
+                Assert.Equal("Alice", toolTip!.Tag);
+                Assert.IsType<Grid>(toolTip.Content);
+
+                // Second hover hits the cached tag and returns without another fetch.
+                await CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                Assert.Equal(1, host.Gates["Alice"].ArmCount);
+                Assert.IsType<Grid>(toolTip.Content);
             }
             finally
             {

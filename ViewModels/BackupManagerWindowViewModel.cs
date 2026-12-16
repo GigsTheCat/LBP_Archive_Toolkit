@@ -88,38 +88,52 @@ namespace LbpArchiveToolkit.ViewModels
 
         private async Task LoadBackupsAsync()
         {
+            if (_isBusy) return;
+
             BackupList.Clear();
+            SelectedBackup = null;
 
-            if (!Directory.Exists(_backupDir))
+            _isBusy = true;
+            InvalidateCommands();
+
+            try
             {
-                StatusText = "Backup directory not found.";
-                return;
+                if (!Directory.Exists(_backupDir))
+                {
+                    StatusText = "Backup directory not found.";
+                    return;
+                }
+
+                StatusText = "Scanning backups...";
+
+                var backups = await Task.Run(() =>
+                {
+                    return Directory.EnumerateDirectories(_backupDir)
+                        .AsParallel()
+                        .Where(folderPath =>
+                        {
+                            string folderName = Path.GetFileName(folderPath);
+                            return folderName.Contains("LEVEL", StringComparison.OrdinalIgnoreCase) ||
+                                   folderName.Contains("ADVLBP", StringComparison.OrdinalIgnoreCase);
+                        })
+                        .Select(folderPath => ParseBackupFolder(folderPath, Path.GetFileName(folderPath)))
+                        .OrderByDescending(b => b.DateSaved)
+                        .ToList();
+                });
+
+                if (_isCleanedUp) return;
+
+                BackupList.AddRange(backups);
+
+                StatusText = $"Found {BackupList.Count} local level backups.";
+
+                if (BackupList.Any()) SelectedBackup = BackupList[0];
             }
-
-            StatusText = "Scanning backups...";
-
-            var backups = await Task.Run(() =>
+            finally
             {
-                return Directory.EnumerateDirectories(_backupDir)
-                    .AsParallel()
-                    .Where(folderPath =>
-                    {
-                        string folderName = Path.GetFileName(folderPath);
-                        return folderName.Contains("LEVEL", StringComparison.OrdinalIgnoreCase) ||
-                               folderName.Contains("ADVLBP", StringComparison.OrdinalIgnoreCase);
-                    })
-                    .Select(folderPath => ParseBackupFolder(folderPath, Path.GetFileName(folderPath)))
-                    .OrderByDescending(b => b.DateSaved)
-                    .ToList();
-            });
-
-            if (_isCleanedUp) return;
-
-            BackupList.AddRange(backups);
-
-            StatusText = $"Found {BackupList.Count} local level backups.";
-
-            if (BackupList.Any()) SelectedBackup = BackupList[0];
+                _isBusy = false;
+                InvalidateCommands();
+            }
         }
 
         // Same PS3/PS4 detection used by Far4Archive.ReadSaveArchive and SaveDataBuilder.UpdateLevelInfo,
@@ -319,6 +333,8 @@ namespace LbpArchiveToolkit.ViewModels
                     InvalidateCommands();
                 }
 
+                if (_isCleanedUp) return;
+
                 var editResult = _viewService.ShowEditInfoDialog(selected.LevelName ?? "", selected.Description ?? "", selected.IconPath, isLocked, isSubLevel, isShareable);
 
                     if (editResult.success)
@@ -341,6 +357,8 @@ namespace LbpArchiveToolkit.ViewModels
                         var backupToUpdate = selected; // capture instance for thread
                         await Task.Run(() => SaveDataBuilder.UpdateLevelInfo(backupToUpdate.FullPath, newName, newDesc, newIcon, newLocked, newSubLevel, newShareable, _viewService));
 
+                        if (_isCleanedUp) return;
+
                         backupToUpdate.LevelName = newName;
                         backupToUpdate.Description = newDesc;
                         backupToUpdate.IsLocked = newLocked;
@@ -359,8 +377,12 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                     catch (Exception ex)
                     {
-                        _viewService.Alert($"Failed to update info:\n{ex.Message}", "Error");
-                        StatusText = "Update failed.";
+                        LogManager.Log("BackupManagerWindowViewModel.ExecuteEditAsync", ex);
+                        if (!_isCleanedUp)
+                        {
+                            _viewService.Alert($"Failed to update info:\n{ex.Message}", "Error");
+                            StatusText = "Update failed.";
+                        }
                     }
                     finally
                     {
@@ -571,6 +593,8 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void ExecuteChangeDir(object? parameter)
         {
+            if (_isBusy) return;
+
             string? folder = _viewService.ShowOpenFolderDialog("Select Backup Directory");
 
             if (folder != null)
@@ -584,8 +608,19 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void MoveDirectoryRobust(string sourceDir, string destDir)
         {
-            string sourceRoot = Path.GetPathRoot(Path.GetFullPath(sourceDir)) ?? "";
-            string destRoot = Path.GetPathRoot(Path.GetFullPath(destDir)) ?? "";
+            string fullSource = Path.GetFullPath(sourceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullDest = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            // Guard against moving a backup into itself or beneath itself, which would
+            // recurse infinitely or corrupt the source during the copy/delete phases.
+            if (string.Equals(fullDest, fullSource, StringComparison.OrdinalIgnoreCase) ||
+                (fullDest.Length > fullSource.Length && fullDest.StartsWith(fullSource + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException("Cannot move a backup folder into itself or one of its subdirectories.");
+            }
+
+            string sourceRoot = Path.GetPathRoot(fullSource) ?? "";
+            string destRoot = Path.GetPathRoot(fullDest) ?? "";
 
             if (string.Equals(sourceRoot, destRoot, StringComparison.OrdinalIgnoreCase))
             {

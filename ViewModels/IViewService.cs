@@ -45,6 +45,10 @@ namespace LbpArchiveToolkit.ViewModels
         IProgressDialog ShowProgressWindow(string title);
         string? ShowOpenFileDialog(string filter, string title);
         string? ShowSaveFileDialog(string filter, string title, string defaultFileName);
+        string? ShowOpenFileDialog(string filter, string title, string? initialDirectory) =>
+            ShowOpenFileDialog(filter, title);
+        string? ShowSaveFileDialog(string filter, string title, string defaultFileName, string? initialDirectory) =>
+            ShowSaveFileDialog(filter, title, defaultFileName);
         string? ShowOpenFolderDialog(string title);
         string? ShowImageCropDialog(string imagePath);
         (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable);
@@ -56,6 +60,8 @@ namespace LbpArchiveToolkit.ViewModels
         object? LoadImage(string filePath);
         (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true);
         System.Threading.Tasks.Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName);
+        System.Threading.Tasks.Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName, System.Threading.CancellationToken token) =>
+            LoadCreatorPreviewAsync(creatorName);
         byte[] CreateIconFromImage(string filePath);
         void SaveImageToFile(object image, string filePath);
         void InvokeOnUIThread(System.Action action);
