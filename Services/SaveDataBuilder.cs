@@ -213,6 +213,7 @@ namespace LbpArchiveToolkit.Services
             string bkpDirName = (ps4 ? GetTitleIdPs4() + "x00" : GetTitleId(slotInfo.GameVersion)) + (slotInfo.IsAdventurePlanet ? "ADVLBP3AAZ" : "LEVEL") + lvl.Id.ToString("X8");
             string bkpPath = Path.Combine(backupDir, bkpDirName);
             Directory.CreateDirectory(bkpPath);
+            CleanStaleSaveArtifacts(bkpPath, ps4);
 
             if (ps4)
             {
@@ -239,6 +240,46 @@ namespace LbpArchiveToolkit.Services
                 byte[] pfd = Ps3SaveFormatter.MakePfd((ulong)(slotInfo.GameVersion == 3 ? 4 : 3), sfo, bkpPath);
                 await File.WriteAllBytesAsync(Path.Combine(bkpPath, "PARAM.PFD"), pfd, token).ConfigureAwait(false);
             }
+        }
+
+        // Removes stale chunk/metadata files left by a previous backup in the same directory so
+        // that a shrinking re-download or a switch between the PS3/PS4 formats can't leave extra
+        // chunk files behind (which would corrupt Far4Archive.ReadSaveArchive). Only deletes
+        // known save artifacts; anything else in the directory is left untouched.
+        private static void CleanStaleSaveArtifacts(string bkpPath, bool ps4)
+        {
+            for (int i = 0; ; i++)
+            {
+                string ps3Chunk = Path.Combine(bkpPath, i.ToString());
+                if (!File.Exists(ps3Chunk)) break;
+                try { File.Delete(ps3Chunk); } catch { break; }
+            }
+
+            for (int i = 0; ; i++)
+            {
+                string ps4Chunk = Path.Combine(bkpPath, "L" + i.ToString());
+                if (!File.Exists(ps4Chunk)) break;
+                try { File.Delete(ps4Chunk); } catch { break; }
+            }
+
+            if (ps4)
+            {
+                // Leftover PS3 metadata at the root confuses emulators reading this directory.
+                TryDeleteQuietly(() => File.Delete(Path.Combine(bkpPath, "PARAM.SFO")));
+                TryDeleteQuietly(() => File.Delete(Path.Combine(bkpPath, "PARAM.PFD")));
+                TryDeleteQuietly(() => File.Delete(Path.Combine(bkpPath, "ICON0.PNG")));
+            }
+            else
+            {
+                // Leftover PS4 metadata would make ReadSaveArchive treat the folder as a PS4 save.
+                TryDeleteQuietly(() => Directory.Delete(Path.Combine(bkpPath, "sce_sys"), true));
+            }
+        }
+
+        private static void TryDeleteQuietly(Action delete)
+        {
+            try { delete(); }
+            catch (Exception ex) { LogManager.Log("SaveDataBuilder.CleanStaleSaveArtifacts", ex); }
         }
 
         // 32768-byte blocks; ~16 MiB comfortably covers the ~15.7 MB level backups LBP3 uses on

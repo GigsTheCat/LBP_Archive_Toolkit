@@ -68,14 +68,22 @@ namespace LbpArchiveToolkit.ViewModels
         // Incremented every time a new search/restore starts; stale searches use it to
         // detect that they've been superseded and skip UI updates (status text, progress bar, button state).
         private long _searchGeneration;
-        private CancellationTokenSource? _iconCts;
+        // Single-slot icon fetch state (CTS, request id, cancellation) shared by the level and
+        // user detail panes; see CancellableIconLoader for the lifecycle contract.
+        private readonly CancellableIconLoader _iconLoader = new();
         private CancellationTokenSource? _detailsCts;
-        private long _currentIconRequestId = -1;
         private bool _isExtracting;
 
         // Set once teardown begins (SaveState(isShuttingDown: true)) so in-flight/detail operations
         // cannot start new background DB work against the service that is about to be disposed.
         private volatile bool _isShuttingDown = false;
+
+        // Cancelled once teardown is requested (SaveState(isShuttingDown: true)) so background
+        // queries started outside the search/detail CTS flow (heart toggles, contributor dialogs,
+        // genre load) unwind instead of blocking DatabaseService disposal until they finish.
+        // Only ever disposed in Dispose(), after every task holding its token has settled, so
+        // CreateLinkedTokenSource inside the DB layer can never observe a disposed CTS.
+        private readonly CancellationTokenSource _shutdownCts = new();
 
         // CTS lifecycle helpers: callers cancel the previous CTS when replacing it, but never
         // dispose it. The owning operation disposes its own CTS in its finally block, only after
@@ -93,7 +101,7 @@ namespace LbpArchiveToolkit.ViewModels
         private void CancelAllCts()
         {
             CancelCts(ref _searchCts);
-            CancelCts(ref _iconCts);
+            _iconLoader.CancelPending();
             CancelCts(ref _detailsCts);
             CancelCts(ref _autocompleteCts);
             CancelCts(ref _batchDownloadCts);
@@ -533,6 +541,12 @@ namespace LbpArchiveToolkit.ViewModels
                 // Teardown: keep the current service and only defer its disposal. Allocating a
                 // replacement connection just to drop it at process exit would be wasted work.
                 _isShuttingDown = true;
+
+                // Cancel-only: never disposed here (OnClosing does not call Dispose()), so
+                // unwinding tasks observing the token cannot hit ObjectDisposedException.
+                try { _shutdownCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+
                 DisposeDbServiceWhenIdle(_dbService, SnapshotActiveDbTasks());
                 return;
             }
@@ -556,7 +570,7 @@ namespace LbpArchiveToolkit.ViewModels
             CancelCts(ref _autocompleteCts);
             CancelCts(ref _batchDownloadCts);
             _searchGeneration++;
-            Interlocked.Increment(ref _currentIconRequestId);
+            _iconLoader.CancelPending();
             IsSearching = false;
             IsProgressVisible = false;
             IsProgressIndeterminate = false;
@@ -583,6 +597,12 @@ namespace LbpArchiveToolkit.ViewModels
             _isShuttingDown = true;
             CancelAllCts();
 
+            // Cancel-only so far: background tasks may still be unwinding with this token, so the
+            // CTS itself is only disposed after those tasks have settled (or in a plain Dispose
+            // below, where the wait has finished). No ObjectDisposedException window.
+            try { _shutdownCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+
             var pendingTasks = SnapshotActiveDbTasks();
             if (pendingTasks.Length > 0 && IsOnDispatcherThread())
             {
@@ -603,6 +623,7 @@ namespace LbpArchiveToolkit.ViewModels
                 catch { /* cancelled or timed out; dispose anyway */ }
             }
 
+            _shutdownCts.Dispose();
             _dbService.Dispose();
         }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -418,6 +419,245 @@ public class SearchCancellationAndDisposalTests : IDisposable
         Assert.Empty(_viewService.Alerts);
     }
 
+    /// <summary>
+    /// Heart-toggle DB queries must run on the shutdown token so SaveState(isShuttingDown: true)
+    /// can cancel them instead of waiting forever for DatabaseService disposal.
+    /// </summary>
+    [Fact]
+    public async Task HeartLevelCommand_ShutdownDuringQuery_FetchLevelDetailsReceivesCancelledShutdownToken()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var level = new LevelItem
+        {
+            Id = 42,
+            LevelName = "Cached Level",
+            Creator = "TestCreator",
+            Game = "LBP1",
+            Hash = "0102030405060708090a0b0c0d0e0f1011121314",
+            Description = "cached description",
+            IsObjectOrigin = false,
+            IconHash = ""
+        };
+        vm.SelectedLevel = level;
+        await Task.Delay(100); // let UpdateLevelDetailsAsync settle on its cached path
+
+        // Force the toggle down the FetchLevelDetailsAsync path.
+        level.Hash = null;
+        var commandTask = ((AsyncRelayCommand)vm.HeartLevelCommand).ExecuteAsync(null);
+        Assert.True(await gated.WaitQueryStarted(), "FetchLevelDetailsAsync was never reached.");
+
+        vm.SaveState(isShuttingDown: true);
+        Assert.True(gated.DetailFetchToken.IsCancellationRequested,
+            "FetchLevelDetailsAsync did not receive a token cancelled by SaveState(isShuttingDown: true).");
+
+        gated.ReleaseGate();
+        await commandTask;
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    [Fact]
+    public async Task HeartUserCommand_ShutdownDuringQuery_SearchUsersReceivesCancelledShutdownToken()
+    {
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedSearchDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var commandTask = ((AsyncRelayCommand)vm.HeartUserCommand).ExecuteAsync(new LevelItem { Creator = "CreatorAlpha" });
+        Assert.True(await gated.WaitQueryStarted(), "SearchUsersAsync was never reached.");
+
+        vm.SaveState(isShuttingDown: true);
+        Assert.True(gated.SearchQueryToken.IsCancellationRequested,
+            "SearchUsersAsync did not receive a token cancelled by SaveState(isShuttingDown: true).");
+
+        gated.ReleaseGate();
+        await commandTask;
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// Clearing SelectedUser while an icon fetch is in flight must cancel/suppress the fetch so a
+    /// late response can never repopulate UserIconSource (regression for the missing
+    /// CancelPending in UpdateUserDetails/LoadUserIconAsync).
+    /// </summary>
+    [Fact]
+    public async Task ClearingSelectedUser_WhileIconInFlight_UserIconSourceStaysNull()
+    {
+        const string iconHash = "0123456789abcdef0123456789abcdef01234567";
+        var stub = new StubViewService
+        {
+            HttpClientOverride = new HttpClient(new DelayedStubHandler(iconHash, TimeSpan.FromMilliseconds(300))),
+            DecodeImageToMarker = true
+        };
+        using var vm = new MainWindowViewModel(stub, _dbPath);
+
+        vm.SelectedUser = new UserItem { NpHandle = "IconGuy", IconHash = iconHash };
+        await Task.Delay(50); // ensure the icon fetch is in flight
+
+        vm.SelectedUser = null; // must cancel the in-flight fetch and suppress its result
+        await Task.Delay(500); // let the superseded fetch fully unwind past its delay
+
+        Assert.Null(vm.UserIconSource);
+        Assert.Equal("Select a creator\nto view details", vm.UserIconStatusText);
+    }
+
+    /// <summary>
+    /// Switching to a user with no icon while another user's fetch is in flight must cancel the
+    /// old fetch; the "No Icon Available" state must not be overwritten by the stale result.
+    /// </summary>
+    [Fact]
+    public async Task SwitchingToUserWithoutIcon_CancelsInFlightFetch_UserIconSourceStaysNull()
+    {
+        const string iconHash = "abcdef0123456789abcdef0123456789abcdef01";
+        var stub = new StubViewService
+        {
+            HttpClientOverride = new HttpClient(new DelayedStubHandler(iconHash, TimeSpan.FromMilliseconds(300))),
+            DecodeImageToMarker = true
+        };
+        using var vm = new MainWindowViewModel(stub, _dbPath);
+
+        vm.SelectedUser = new UserItem { NpHandle = "IconGuy", IconHash = iconHash };
+        await Task.Delay(50);
+
+        // Second selection has no icon: the loader must cancel the first fetch immediately.
+        vm.SelectedUser = new UserItem { NpHandle = "NoIconGuy", IconHash = "" };
+        await Task.Delay(500);
+
+        Assert.Null(vm.UserIconSource);
+        Assert.Equal("No Icon Available", vm.UserIconStatusText);
+    }
+
+    /// <summary>
+    /// Icon fetches never use the database, so a completed (or in-flight when it completes)
+    /// user-icon fetch must leave no tracked DB task behind; a leaked tracking task would block
+    /// Dispose() for up to 10s and keep the DatabaseService alive forever. Also asserts the icon
+    /// result is applied rather than dropped.
+    /// </summary>
+    [Fact]
+    public async Task UserIconFetch_Completes_WithoutLeakingDbTrackingTask()
+    {
+        const string iconHash = "1234567890abcdef1234567890abcdef123456";
+        var stub = new StubViewService
+        {
+            HttpClientOverride = new HttpClient(new DelayedStubHandler(iconHash, TimeSpan.FromMilliseconds(100))),
+            DecodeImageToMarker = true
+        };
+        using var vm = new MainWindowViewModel(stub, _dbPath);
+
+        vm.SelectedUser = new UserItem { NpHandle = "IconGuy", IconHash = iconHash };
+        await Task.Delay(500); // let the icon fetch finish well past its HTTP delay
+        Assert.NotNull(vm.UserIconSource); // sanity check: the fetch actually completed
+
+        var snapshotField = typeof(MainWindowViewModel).GetMethod("SnapshotActiveDbTasks",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(snapshotField);
+        var pending = (Task[])snapshotField!.Invoke(vm, Array.Empty<object>())!;
+        Assert.Empty(pending);
+        // vm.Dispose() runs at scope end; with a leaked tracking task it would block here.
+    }
+
+    /// <summary>
+    /// Closing the app must not clear the shutdown token, so background detail queries unwinding
+    /// with it must never surface a modal error alert. Regression for ShowContributorsAsync/
+    /// ShowObjectUsagesAsync alerting on OperationCanceledException.
+    /// </summary>
+    [Fact]
+    public async Task ShutdownDuringContributorsQuery_DoesNotAlert()
+    {
+        var vm = new MainWindowViewModel(_viewService, _dbPath);
+        var gated = new GatedContributorsDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var level = new LevelItem
+        {
+            Id = 77,
+            LevelName = "Gated Level",
+            Creator = "Tester",
+            Description = "d",
+            IsObjectOrigin = false,
+            IconHash = ""
+        };
+        vm.SelectedLevel = level;
+        await Task.Delay(100); // let UpdateLevelDetailsAsync settle
+
+        var contributorsTask = ((AsyncRelayCommand)vm.ShowContributorsCommand).ExecuteAsync(null);
+        Assert.True(await gated.WaitQueryStarted(), "GetContributorsAsync was never reached.");
+
+        vm.SaveState(isShuttingDown: true);
+        Assert.True(gated.ContributorsQueryToken.IsCancellationRequested,
+            "GetContributorsAsync did not receive a token cancelled by SaveState(isShuttingDown: true).");
+
+        gated.ReleaseGate();
+        await contributorsTask;
+        Assert.Empty(_viewService.Alerts);
+    }
+
+    /// <summary>
+    /// DatabaseService stub that blocks GetContributorsAsync until the test releases it,
+    /// recording the token so the test can assert shutdown cancellation reaches the query.
+    /// </summary>
+    private sealed class GatedContributorsDatabaseService : DatabaseService
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public CancellationToken ContributorsQueryToken { get; private set; }
+        public void ReleaseGate() => _release.TrySetResult();
+
+        public async Task<bool> WaitQueryStarted(int timeoutMs = 5000)
+        {
+            var completed = await Task.WhenAny(_started.Task, Task.Delay(timeoutMs));
+            return completed == _started.Task;
+        }
+
+        public GatedContributorsDatabaseService(string path) : base(path) { }
+
+        public override async Task<List<string>> GetContributorsAsync(long slotId, CancellationToken token = default)
+        {
+            ContributorsQueryToken = token;
+            _started.TrySetResult();
+            await _release.Task;
+            token.ThrowIfCancellationRequested();
+            return new List<string>();
+        }
+    }
+
+    /// <summary>
+    /// HTTP handler that delays matching icon URLs by a fixed amount, letting tests observe
+    /// in-flight icon fetches. Any other URL 404s immediately.
+    /// </summary>
+    private sealed class DelayedStubHandler : HttpMessageHandler
+    {
+        private readonly string _suffix;
+        private readonly TimeSpan _delay;
+
+        public DelayedStubHandler(string responseUrlSuffix, TimeSpan delay)
+        {
+            _suffix = responseUrlSuffix.ToLowerInvariant();
+            _delay = delay;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.AbsolutePath.ToLowerInvariant() ?? "";
+            if (url.Contains(_suffix))
+            {
+                await Task.Delay(_delay, cancellationToken);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(Enumerable.Repeat((byte)7, 64).ToArray())
+                };
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound)
+            {
+                Content = new ByteArrayContent(Array.Empty<byte>())
+            };
+        }
+    }
+
     private static void SwapDatabaseService(MainWindowViewModel vm, DatabaseService replacement)
     {
         var field = typeof(MainWindowViewModel).GetField("_dbService", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
@@ -454,9 +694,14 @@ public class SearchCancellationAndDisposalTests : IDisposable
             return SearchQueryStarted || DetailFetchStarted;
         }
 
+        // Tokens observed by each query kind; lets regression tests assert which CTS drives them.
+        public CancellationToken DetailFetchToken { get; private set; }
+        public CancellationToken SearchQueryToken { get; private set; }
+
         public override async Task<List<UserItem>> SearchUsersAsync(string keyword, bool exact, string? limitFilter, bool randomSingle = false, CancellationToken token = default)
         {
             SearchQueryStarted = true;
+            SearchQueryToken = token;
             await _gate.Task;
             return new List<UserItem>();
         }
@@ -464,6 +709,7 @@ public class SearchCancellationAndDisposalTests : IDisposable
         public override async Task FetchLevelDetailsAsync(LevelItem level, CancellationToken token = default, bool includeObjectOrigin = false)
         {
             DetailFetchStarted = true;
+            DetailFetchToken = token;
             await _gate.Task; // no disposal-timing swallowing: the gate is released by the test
         }
 
@@ -784,10 +1030,15 @@ public class SearchCancellationAndDisposalTests : IDisposable
     {
         public List<string> Alerts { get; } = new();
 
+        // Optional overrides for icon-loader regression tests.
+        public HttpClient? HttpClientOverride { get; set; }
+        public bool DecodeImageToMarker { get; set; }
+
         public bool HasContributorsTable => false;
         public bool HasObjectContributorsTable => false;
         public DatabaseService DatabaseService => throw new NotImplementedException();
-        public HttpClient HttpClient { get; } = new();
+        public HttpClient HttpClient => HttpClientOverride ?? _defaultHttpClient;
+        private readonly HttpClient _defaultHttpClient = new();
         public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
         public void InitiateCreatorSearch(string npHandle) { }
         public void InitiateContributionsSearch(string npHandle) { }
@@ -825,7 +1076,8 @@ public class SearchCancellationAndDisposalTests : IDisposable
         public void OpenUrl(string url) { }
         public void OpenDirectory(string path) { }
         public object? LoadImage(string filePath) => null;
-        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) => default;
+        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) =>
+            DecodeImageToMarker ? (new object(), 1, 1) : default;
         public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
         public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
         public void SaveImageToFile(object image, string filePath) { }

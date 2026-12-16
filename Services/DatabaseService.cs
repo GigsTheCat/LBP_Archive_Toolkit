@@ -350,25 +350,43 @@ namespace LbpArchiveToolkit.Services
             await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
             using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
 
+            string safePrefix = DatabaseQueryBuilder.SanitizeFts(prefix);
+            string orderBy = Schema.ColHeart != "NULL"
+                ? $"ORDER BY MAX(s.{Schema.ColHeart}) DESC"
+                : (Schema.ColPlay != "NULL" ? $"ORDER BY MAX(s.{Schema.ColPlay}) DESC" : "");
+
             string query;
+            bool useLike;
             if (isUserSearch)
             {
-                query = "SELECT npHandle FROM user WHERE npHandle LIKE @prefix GROUP BY npHandle ORDER BY MAX(heartCount) DESC LIMIT 10";
+                query = "SELECT npHandle FROM user WHERE npHandle LIKE @prefix ESCAPE '\\' GROUP BY npHandle ORDER BY MAX(heartCount) DESC LIMIT 10";
+                useLike = true;
+            }
+            else if (Schema.HasFtsTable)
+            {
+                // Everything stripped away (e.g. prefix of only punctuation) can't match an FTS
+                // prefix query; MATCH '^""*' would be meaningless, so return nothing early.
+                if (string.IsNullOrWhiteSpace(safePrefix)) return;
+                query = $"SELECT MIN(s.id), s.name, s.npHandle FROM slot s INNER JOIN slot_fts f ON s.id = f.id WHERE f.name MATCH '^\"' || @safePrefix || '\"*' GROUP BY s.name, s.npHandle {orderBy} LIMIT 10";
+                useLike = false;
             }
             else
             {
-                string orderBy = Schema.ColHeart != "NULL"
-                    ? $"ORDER BY MAX(s.{Schema.ColHeart}) DESC"
-                    : (Schema.ColPlay != "NULL" ? $"ORDER BY MAX(s.{Schema.ColPlay}) DESC" : "");
-
-                query = Schema.HasFtsTable
-                    ? $"SELECT MIN(s.id), s.name, s.npHandle FROM slot s INNER JOIN slot_fts f ON s.id = f.id WHERE f.name MATCH '^\"' || @safePrefix || '\"*' GROUP BY s.name, s.npHandle {orderBy} LIMIT 10"
-                    : $"SELECT MIN(s.id), s.name, s.npHandle FROM slot s WHERE s.name LIKE @prefix GROUP BY s.name, s.npHandle {orderBy} LIMIT 10";
+                query = $"SELECT MIN(s.id), s.name, s.npHandle FROM slot s WHERE s.name LIKE @prefix ESCAPE '\\' GROUP BY s.name, s.npHandle {orderBy} LIMIT 10";
+                useLike = true;
             }
 
             using var cmd = new SqliteCommand(query, conn);
-            cmd.Parameters.AddWithValue("@prefix", prefix + "%");
-            cmd.Parameters.AddWithValue("@safePrefix", DatabaseQueryBuilder.SanitizeFts(prefix));
+            if (useLike)
+            {
+                // Escape LIKE wildcards so literal % or _ in user input doesn't match everything.
+                string escaped = prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+                cmd.Parameters.AddWithValue("@prefix", escaped + "%");
+            }
+            else
+            {
+                cmd.Parameters.AddWithValue("@safePrefix", safePrefix);
+            }
 
             using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
             while (await reader.ReadAsync(token).ConfigureAwait(false))

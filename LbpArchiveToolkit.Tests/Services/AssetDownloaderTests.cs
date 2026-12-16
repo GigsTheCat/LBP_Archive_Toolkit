@@ -432,7 +432,10 @@ public class AssetDownloaderTests : IDisposable
         Directory.CreateDirectory(nestedDir);
         await File.WriteAllBytesAsync(Path.Combine(nestedDir, FlatHash), payload);
 
-        // The next call (within TTL) must detect the new top-level structure without explicit cleanup.
+        // The restructure cannot be observed via the directory write-time heuristic below
+        // (NTFS timestamps have coarse resolution on quick restructures), so invalidate the
+        // cache the same way settings changes do, then the next call must find the new layout.
+        AssetDownloader.InvalidateLayoutCache();
         Assert.Equal(payload, await AssetDownloader.ExtractLocalArchiveToMemoryAsync(FlatHash, archiveDir, CancellationToken.None));
     }
 
@@ -552,5 +555,57 @@ public class AssetDownloaderTests : IDisposable
         Assert.Equal(expectedHead, sltHead);
         Assert.Equal(expectedBranchId, sltBranchId);
         Assert.Equal(expectedBranchRev, sltBranchRev);
+    }
+
+    [Fact]
+    public async Task BuildAndWriteSaveDataAsync_OverwritingExistingBackup_RemovesStaleChunks()
+    {
+        var resources = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            ["0102030405060708090a0b0c0d0e0f1011121314"] = new byte[64]
+        };
+
+        var lvl = new LevelItem
+        {
+            Id = 0x5EED,
+            LevelName = "Stale Cleanup",
+            Creator = "Tester",
+            Description = "Desc",
+            Game = "LBP1",
+            Hash = ""
+        };
+
+        var slotInfo = new SlotInfo
+        {
+            NpHandle = "Tester",
+            Name = "Stale Cleanup",
+            Description = "Desc",
+            RootLevelHash = "",
+            GameVersion = 1
+        };
+
+        using var client = new HttpClient(new StubHttpMessageHandler(new Dictionary<string, (HttpStatusCode, byte[]?)>()));
+
+        // First write: creates the backup directory and its chunk files.
+        await SaveDataBuilder.BuildAndWriteSaveDataAsync(lvl, slotInfo, resources, _backupDir, client, CancellationToken.None);
+        string bkpDir = Assert.Single(Directory.GetDirectories(_backupDir));
+
+        // Simulate a larger previous backup: a stale PS3 chunk "1", a stale PS4 chunk "L0",
+        // and leftover PS4 metadata.
+        await File.WriteAllBytesAsync(Path.Combine(bkpDir, "1"), new byte[] { 0xDE, 0xAD });
+        await File.WriteAllBytesAsync(Path.Combine(bkpDir, "L0"), new byte[] { 0xBE, 0xEF });
+        Directory.CreateDirectory(Path.Combine(bkpDir, "sce_sys"));
+        await File.WriteAllBytesAsync(Path.Combine(bkpDir, "sce_sys", "param.sfo"), new byte[] { 0x01 });
+
+        // Second write over the existing directory: stale artifacts must be cleaned first.
+        await SaveDataBuilder.BuildAndWriteSaveDataAsync(lvl, slotInfo, resources, _backupDir, client, CancellationToken.None);
+
+        Assert.False(File.Exists(Path.Combine(bkpDir, "1")));
+        Assert.False(File.Exists(Path.Combine(bkpDir, "L0")));
+
+        // The rebuilt backup reads cleanly: a leftover chunk would have been concatenated
+        // (and decrypted) into the archive, corrupting ReadSaveArchive.
+        var (_, _, _, _, hashes) = Far4Archive.ReadSaveArchive(bkpDir);
+        Assert.NotEmpty(hashes);
     }
 }

@@ -21,6 +21,7 @@ namespace LbpArchiveToolkit
     {
         private MainWindowViewModel _viewModel;
         private CancellationTokenSource? _toastCts;
+        private CancellationTokenSource? _updateCheckCts;
 
         // --- IViewService & Passthroughs ---
         public HttpClient HttpClient => Services.SharedHttpClientProvider.Instance;
@@ -119,7 +120,8 @@ namespace LbpArchiveToolkit
                     LogManager.Log("MainWindow.MainWindow_Loaded.HasCompletionData", ex);
                 }
 
-                _ = Services.UpdateService.CheckForUpdatesAsync(this, HttpClient);
+                _updateCheckCts = new CancellationTokenSource();
+                _ = Services.UpdateService.CheckForUpdatesAsync(this, HttpClient, _updateCheckCts.Token);
             }
             catch (Exception ex)
             {
@@ -138,6 +140,13 @@ namespace LbpArchiveToolkit
                 _toastCts.Cancel();
                 _toastCts.Dispose();
                 _toastCts = null;
+            }
+
+            if (_updateCheckCts != null)
+            {
+                _updateCheckCts.Cancel();
+                _updateCheckCts.Dispose();
+                _updateCheckCts = null;
             }
             notificationToastPopup.PlacementTarget = null;
             _lastContextElement = null;

@@ -1,6 +1,7 @@
 using System;
 using System.Net.Http;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.ViewModels;
@@ -9,24 +10,28 @@ namespace LbpArchiveToolkit.Services
 {
     public static class UpdateService
     {
-        public static async Task CheckForUpdatesAsync(IViewService viewService, HttpClient httpClient)
+        public static async Task CheckForUpdatesAsync(IViewService viewService, HttpClient httpClient, CancellationToken token = default)
         {
             if ((DateTime.Now - ConfigManager.LastUpdateCheck).TotalHours < 12) return;
 
             try
             {
-                ConfigManager.LastUpdateCheck = DateTime.Now;
                 string url = "https://api.github.com/repos/GigsTheCat/LBP_Archive_Toolkit/releases/latest";
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.UserAgent.ParseAdd("LbpArchiveToolkit/1.0");
 
-                using var responseMessage = await httpClient.SendAsync(request);
+                using var responseMessage = await httpClient.SendAsync(request, token);
                 responseMessage.EnsureSuccessStatusCode();
 
-                string response = await responseMessage.Content.ReadAsStringAsync();
+                string response = await responseMessage.Content.ReadAsStringAsync(token);
                 var json = JsonNode.Parse(response);
-                
+
+                // Only mark the check as done once the response was received and parsed,
+                // so a failed/offline check can be retried on the next launch.
+                ConfigManager.LastUpdateCheck = DateTime.Now;
+                ConfigManager.SaveConfig();
+
                 string? tag = json?["tag_name"]?.ToString();
                 string? body = json?["body"]?.ToString(); // Extract the release notes
 
@@ -50,6 +55,8 @@ namespace LbpArchiveToolkit.Services
                             
                             message += "Would you like to download it now?";
 
+                            if (token.IsCancellationRequested) return;
+
                             // Use the injected viewService to show the prompt
                             bool update = viewService.Confirm(message, "Update Available");
                             if (update)
@@ -59,6 +66,10 @@ namespace LbpArchiveToolkit.Services
                         }
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancellation on window close is expected; don't log it as an error.
             }
             catch (Exception ex)
             {

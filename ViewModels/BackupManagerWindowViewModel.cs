@@ -628,10 +628,46 @@ namespace LbpArchiveToolkit.ViewModels
             }
             else
             {
-                CopyDirectoryRecursively(sourceDir, destDir);
-                Directory.Delete(sourceDir, true);
+                CopyMoveAcrossVolumes(sourceDir, destDir);
             }
         }
+
+        // Cross-volume copy+rename+delete kept separate from MoveDirectoryRobust so unit tests
+        // can exercise the transactional staging path on a single-drive CI machine.
+        internal void CopyMoveAcrossVolumes(string sourceDir, string destDir)
+        {
+            string fullSource = Path.GetFullPath(sourceDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullDest = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            // Copy to a staging folder on the destination drive first, then atomically rename
+            // it into place. A partial copy failure leaves no half-copied folder at destDir
+            // and the source untouched.
+            string destParent = Path.GetDirectoryName(fullDest)!;
+            Directory.CreateDirectory(destParent);
+
+            string stagingDir = Path.Combine(destParent, $".tmp_move_{Guid.NewGuid():N}");
+            try
+            {
+                (copyDirectory ?? CopyDirectoryRecursively)(sourceDir, stagingDir);
+                Directory.Move(stagingDir, fullDest);
+                Directory.Delete(fullSource, true);
+            }
+            catch
+            {
+                try
+                {
+                    if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true);
+                }
+                catch
+                {
+                    // Best-effort cleanup only; the original error must surface.
+                }
+                throw;
+            }
+        }
+
+        // Test seam: allows unit tests to simulate a failure mid-copy on cross-volume moves.
+        internal Action<string, string>? copyDirectory;
 
         private void CopyDirectoryRecursively(string sourceDir, string destDir)
         {

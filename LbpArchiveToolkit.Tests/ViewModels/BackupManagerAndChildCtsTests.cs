@@ -332,6 +332,62 @@ public class BackupManagerAndChildCtsTests : IDisposable
         vm.Cleanup();
     }
 
+    // --------------------------------------- MoveDirectoryRobust cross-volume transaction
+
+    [Fact]
+    public void MoveDirectoryRobust_CrossVolumeCopyFailure_LeavesSourceIntactAndNoPartialDest()
+    {
+        string root = Path.Combine(_tempDir, "backups");
+        string destRoot = Path.Combine(_tempDir, "dest");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(destRoot);
+        string source = CreateBackupFolder(root, 1, 0x00DD);
+        string dest = Path.Combine(destRoot, "ADVLBP-000009_000DDD");
+
+        // Copy fails partway through (simulated disk-full/locked-file style failure after some
+        // files were already copied into the staging folder).
+        var vm = new BackupManagerWindowViewModel(new StubViewService());
+        vm.copyDirectory = (src, dst) =>
+        {
+            Directory.CreateDirectory(dst);
+            File.Copy(Path.Combine(src, "payload.txt"), Path.Combine(dst, "payload.txt"));
+            throw new IOException("simulated copy failure");
+        };
+
+        Assert.Throws<IOException>(() => vm.CopyMoveAcrossVolumes(source, dest));
+
+        // No half-copied folder at the destination and no staging leftovers on the drive.
+        Assert.False(Directory.Exists(dest));
+        Assert.Empty(Directory.GetDirectories(destRoot));
+        Assert.Empty(Directory.GetFiles(destRoot));
+        // The source is untouched and the move is reported as an error (re-thrown).
+        Assert.True(File.Exists(Path.Combine(source, "payload.txt")));
+        Assert.True(File.Exists(Path.Combine(source, "nested", "deep", "inner.txt")));
+
+        vm.Cleanup();
+    }
+
+    [Fact]
+    public void MoveDirectoryRobust_CrossVolumeSuccess_CopiesThenDeletesSource()
+    {
+        string root = Path.Combine(_tempDir, "backups");
+        string destRoot = Path.Combine(_tempDir, "dest2");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(destRoot);
+        string source = CreateBackupFolder(root, 1, 0x00EE);
+        string dest = Path.Combine(destRoot, "ADVLBP-000009_000EEE");
+
+        var vm = new BackupManagerWindowViewModel(new StubViewService());
+        vm.CopyMoveAcrossVolumes(source, dest);
+
+        Assert.False(Directory.Exists(source));
+        Assert.True(File.Exists(Path.Combine(dest, "payload.txt")));
+        Assert.True(File.Exists(Path.Combine(dest, "nested", "deep", "inner.txt")));
+        Assert.Empty(Directory.GetDirectories(destRoot, ".tmp_move_*"));
+
+        vm.Cleanup();
+    }
+
     // ------------------------------------------------- CTS lifecycle tests
 
     private static LevelItem CreateLevel(long id, string iconHash) => new()

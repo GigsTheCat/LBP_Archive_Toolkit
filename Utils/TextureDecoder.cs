@@ -838,15 +838,31 @@ namespace LbpArchiveToolkit.Utils
             else if (format == FMT_DXT3 || format == FMT_DXT5) { bytesPerBlock = 16; blockWidth = 4; blockHeight = 4; }
             else return data;
 
-            int totalUnswizzledSize = 0;
-            for (int mip = 0; mip < mipCount; mip++)
+            // A corrupt GTF can carry a huge mipCount; C# shifts >= 32 wrap (mip & 31), which made
+            // the old loops balloon or overflow the allocation. Once a mip reaches 1x1 there is
+            // nothing left to unswizzle, so cap the loop count identically in both passes and
+            // break after the first 1x1 mip.
+            int effectiveMipCount = Math.Min(mipCount, 31);
+            long totalUnswizzledSizeLong = 0;
+            for (int mip = 0; mip < effectiveMipCount; mip++)
             {
                 int mipWidth = Math.Max(1, width >> mip);
                 int mipHeight = Math.Max(1, height >> mip);
                 int blocksX = (mipWidth + blockWidth - 1) / blockWidth;
                 int blocksY = (mipHeight + blockHeight - 1) / blockHeight;
-                totalUnswizzledSize += blocksX * blocksY * bytesPerBlock;
+                totalUnswizzledSizeLong += (long)blocksX * blocksY * bytesPerBlock;
+                if (mipWidth == 1 && mipHeight == 1)
+                {
+                    effectiveMipCount = mip + 1;
+                    break;
+                }
             }
+
+            // Sanity bound: real texture payloads fit well under 32 MiB; anything larger is a
+            // corrupt header, so hand back the original data instead of over-allocating.
+            const long MaxUnswizzledSize = 32L * 1024 * 1024;
+            if (totalUnswizzledSizeLong <= 0 || totalUnswizzledSizeLong > MaxUnswizzledSize) return data;
+            int totalUnswizzledSize = (int)totalUnswizzledSizeLong;
 
             byte[] unswizzled = System.Buffers.ArrayPool<byte>.Shared.Rent(totalUnswizzledSize);
             try
@@ -857,7 +873,7 @@ namespace LbpArchiveToolkit.Utils
                 ReadOnlySpan<byte> srcSpan = data;
                 Span<byte> destSpan = unswizzled;
 
-                for (int mip = 0; mip < mipCount; mip++)
+                for (int mip = 0; mip < effectiveMipCount; mip++)
                 {
                     int mipWidth = Math.Max(1, width >> mip);
                     int mipHeight = Math.Max(1, height >> mip);
@@ -931,6 +947,8 @@ namespace LbpArchiveToolkit.Utils
 
                     destOffset += blocksX * blocksY * bytesPerBlock;
                     srcOffset += paddedMipDataSize;
+
+                    if (mipWidth == 1 && mipHeight == 1) break;
                 }
 
                 return unswizzled;

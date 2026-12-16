@@ -26,6 +26,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 // Cancel any in-flight fetch without disposing it; the owning call disposes it.
                 CancelCts(ref _detailsCts);
+                _iconLoader.CancelPending();
                 IsMmPickVisible = false;
                 IsLevelHeartOverlayVisible = false;
                 IsIconLockVisible = false;
@@ -40,7 +41,6 @@ namespace LbpArchiveToolkit.ViewModels
             }
 
             var currentLevel = SelectedLevel;
-            long currentRequestId = Interlocked.Increment(ref _currentIconRequestId);
 
             IsMmPickVisible = currentLevel.IsMmPick;
             IsLevelHeartOverlayVisible = HeartedLevelsManager.IsHearted(currentLevel.Id);
@@ -173,7 +173,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
             
             IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
-            _ = LoadIconAsync(currentLevel.IconHash, currentRequestId);
+            _ = LoadLevelIconAsync(currentLevel);
             
             OnPropertyChanged(nameof(LevelCreatorText));
             OnPropertyChanged(nameof(LevelStatsText));
@@ -220,6 +220,9 @@ namespace LbpArchiveToolkit.ViewModels
         {
             if (SelectedUser == null)
             {
+                // Stop any in-flight icon fetch from the previously selected user so a slow
+                // response cannot repopulate UserIconSource after the selection was cleared.
+                _iconLoader.CancelPending();
                 UserIconSource = null;
                 UserIconStatusText = "Select a creator\nto view details";
                 IsUserHeartOverlayVisible = false;
@@ -229,8 +232,6 @@ namespace LbpArchiveToolkit.ViewModels
                 return;
             }
 
-            long currentRequestId = Interlocked.Increment(ref _currentIconRequestId);
-
             IsUserHeartOverlayVisible = HeartedCreatorsManager.IsHearted(SelectedUser.NpHandle);
             UserHeartButtonText = HeartedCreatorsManager.IsHearted(SelectedUser.NpHandle) ? "♡ UNHEART CREATOR" : "♥ HEART CREATOR";
             OnPropertyChanged(nameof(UserStatsText));
@@ -238,7 +239,7 @@ namespace LbpArchiveToolkit.ViewModels
             
             InvalidateCommands();
             
-            _ = RunSafeAsync(() => LoadUserIconAsync(SelectedUser.IconHash, SelectedUser.NpHandle, currentRequestId), "MainWindowViewModel.LoadUserIconAsync");
+            _ = RunSafeAsync(() => LoadUserIconAsync(SelectedUser.IconHash, SelectedUser.NpHandle), "MainWindowViewModel.LoadUserIconAsync");
         }
 
         private void ToggleTags()
@@ -262,7 +263,7 @@ namespace LbpArchiveToolkit.ViewModels
                 var completeTracking = BeginDbTracking();
                 try
                 {
-                    await dbService.FetchLevelDetailsAsync(level);
+                    await dbService.FetchLevelDetailsAsync(level, _shutdownCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -308,7 +309,7 @@ namespace LbpArchiveToolkit.ViewModels
                     var completeTracking = BeginDbTracking();
                     try
                     {
-                        var results = await dbService.SearchUsersAsync(creator, true, "1", false, CancellationToken.None);
+                        var results = await dbService.SearchUsersAsync(creator, true, "1", false, _shutdownCts.Token);
                         user = results.FirstOrDefault(u => u.NpHandle.Equals(creator, StringComparison.OrdinalIgnoreCase));
                     }
                     catch (OperationCanceledException)
@@ -348,79 +349,23 @@ namespace LbpArchiveToolkit.ViewModels
             lvl.Saved = str;
         }
 
-        private async Task LoadIconAsync(string? hash, long expectedRequestId)
-        {
-            LevelIconSource = null;
-            if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
-            {
-                // No icon for this level; stop any in-flight icon fetch from a previously
-                // selected level. Cancel-only: the owning call disposes its own CTS as it unwinds.
-                CancelCts(ref _iconCts);
-                IconStatusText = "No Icon Available";
-                return;
-            }
+        // Icon fetches only use HttpClient / local archive files and never touch _dbService, so
+        // neither icon path participates in DB tracking (matching the child window ViewModels).
+        private Task LoadLevelIconAsync(LevelItem level) =>
+            _iconLoader.LoadAsync(
+                level.IconHash,
+                _viewService,
+                bmp => LevelIconSource = bmp,
+                status => IconStatusText = status,
+                canApply: () => !_isShuttingDown && SelectedLevel == level);
 
-            IconStatusText = "Loading Icon...";
-            var iconCts = ReplaceCts(ref _iconCts);
-            var token = iconCts.Token;
-            var completeIconTracking = BeginDbTracking();
-            bool isCancelled = false;
-            object? bmp;
-            try
-            {
-                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
-                isCancelled = token.IsCancellationRequested;
-            }
-            catch (OperationCanceledException)
-            {
-                isCancelled = true;
-                return;
-            }
-            finally
-            {
-                ReleaseCts(ref _iconCts, iconCts);
-                completeIconTracking();
-            }
-            if (_currentIconRequestId != expectedRequestId || isCancelled) return;
-
-            if (bmp != null) { 
-                LevelIconSource = bmp;
-                IconStatusText = ""; 
-            }
-            else IconStatusText = "Icon offline\nor missing.";
-        }
-
-        private async Task LoadUserIconAsync(string? hash, string npHandle, long expectedRequestId)
-        {
-            UserIconSource = null;
-            if (string.IsNullOrEmpty(hash) || hash.Length <= 8) { UserIconStatusText = "No Icon Available"; return; }
-
-            UserIconStatusText = "Loading Icon...";
-            var iconCts = ReplaceCts(ref _iconCts);
-            var token = iconCts.Token;
-            var completeIconTracking = BeginDbTracking();
-            bool isCancelled = false;
-            object? bmp;
-            try
-            {
-                bmp = await IconLoaderService.LoadIconSourceAsync(hash, _viewService.HttpClient, _viewService, token);
-                isCancelled = token.IsCancellationRequested;
-            }
-            catch (OperationCanceledException)
-            {
-                isCancelled = true;
-                return;
-            }
-            finally
-            {
-                ReleaseCts(ref _iconCts, iconCts);
-                completeIconTracking();
-            }
-            if (_currentIconRequestId != expectedRequestId || isCancelled) return;
-
-            if (bmp != null) { UserIconSource = bmp; UserIconStatusText = ""; }
-            else UserIconStatusText = "Icon offline\nor missing.";
-        }
+        private Task LoadUserIconAsync(string? hash, string npHandle) =>
+            _iconLoader.LoadAsync(
+                hash,
+                _viewService,
+                bmp => UserIconSource = bmp,
+                status => UserIconStatusText = status,
+                canApply: () => !_isShuttingDown && SelectedUser?.NpHandle == npHandle && SelectedUser.IconHash == hash);
 
         private async Task ShowContributorsAsync()
         {
@@ -433,15 +378,19 @@ namespace LbpArchiveToolkit.ViewModels
             var completeTracking = BeginDbTracking();
             try
             {
-                var contributors = await dbService.GetContributorsAsync(level.Id);
-                var objectContributors = await dbService.GetObjectContributorsAsync(level.Id);
-                var objectOrigins = await dbService.GetObjectOriginsAsync(level.Id);
+                var contributors = await dbService.GetContributorsAsync(level.Id, _shutdownCts.Token);
+                var objectContributors = await dbService.GetObjectContributorsAsync(level.Id, _shutdownCts.Token);
+                var objectOrigins = await dbService.GetObjectOriginsAsync(level.Id, _shutdownCts.Token);
 
                 // Avoid popping a stale modal dialog if the user switched/cleared levels or the
                 // window is closing while the queries were in flight.
                 if (_isShuttingDown || SelectedLevel != level) return;
 
                 _viewService.ShowContributorsDialog(contributors, objectContributors, objectOrigins, level.Creator ?? "Unknown", InitiateUserSearch, InitiateLevelSearch);
+            }
+            catch (OperationCanceledException)
+            {
+                // Window closing while the query was in flight: nothing to report.
             }
             catch (Exception ex)
             {
@@ -464,13 +413,17 @@ namespace LbpArchiveToolkit.ViewModels
             var completeTracking = BeginDbTracking();
             try
             {
-                var levels = await dbService.GetLevelsUsingObjectsFromAsync(level.Id);
+                var levels = await dbService.GetLevelsUsingObjectsFromAsync(level.Id, _shutdownCts.Token);
 
                 // Avoid popping a stale modal dialog if the user switched/cleared levels or the
                 // window is closing while the query was in flight.
                 if (_isShuttingDown || SelectedLevel != level) return;
 
                 _viewService.ShowObjectUsagesDialog(levels, level.LevelName ?? "Unknown", InitiateLevelSearch);
+            }
+            catch (OperationCanceledException)
+            {
+                // Window closing while the query was in flight: nothing to report.
             }
             catch (Exception ex)
             {

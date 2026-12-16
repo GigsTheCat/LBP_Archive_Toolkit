@@ -502,4 +502,55 @@ public class DatabaseServiceTests : IDisposable
             Assert.Empty(buffer);
         }
     }
+
+    [Fact]
+    public async Task GetAutocompleteSuggestionsAsync_UserSearch_EscapesLikeWildcards()
+    {
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+ INSERT INTO user VALUES ('A%B', '01020304', 100, 0, 0, 0);
+ INSERT INTO user VALUES ('AXXB', '01020304', 99, 0, 0, 0);
+ INSERT INTO user VALUES ('S_per', '01020304', 98, 0, 0, 0);
+ INSERT INTO user VALUES ('S1per', '01020304', 97, 0, 0, 0);
+""";
+            cmd.ExecuteNonQuery();
+        }
+
+        using var db = new DatabaseService(_dbPath);
+
+        // A literal '%' in the prefix must not act as a wildcard: only handles starting
+        // with the literal text 'A%B' match, not 'AXXB' (which an unescaped 'A%B%' would).
+        var percentResults = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("A%B", isUserSearch: true, percentResults);
+        var percentUser = Assert.Single(percentResults);
+        Assert.Equal("A%B", percentUser.QueryText);
+
+        // Same for a literal '_': only 'S_per' matches, not 'S1per' (unescaped 'S_p%'
+        // would treat '_' as a single-character wildcard).
+        var underscoreResults = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("S_p", isUserSearch: true, underscoreResults);
+        var underscoreUser = Assert.Single(underscoreResults);
+        Assert.Equal("S_per", underscoreUser.QueryText);
+
+        // Wildcard + literal prefix: 'A%' matches only handles starting with literal 'A%'.
+        var mixedResults = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("A%", isUserSearch: true, mixedResults);
+        var mixedUser = Assert.Single(mixedResults);
+        Assert.Equal("A%B", mixedUser.QueryText);
+    }
+
+    [Fact]
+    public async Task GetAutocompleteSuggestionsAsync_FtsPunctuationOnlyPrefix_ReturnsEmptyWithoutThrowing()
+    {
+        using var db = new DatabaseService(_dbPath);
+
+        // A prefix whose FTS-sanitized form is empty must not build a meaningful MATCH
+        // pattern; it should return nothing rather than throwing.
+        var buffer = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("*#", isUserSearch: false, buffer);
+        Assert.Empty(buffer);
+    }
 }

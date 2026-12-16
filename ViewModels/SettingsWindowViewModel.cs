@@ -55,8 +55,35 @@ namespace LbpArchiveToolkit.ViewModels
         public ObservableCollection<string> AvailableRegions { get; } = new() { "US (NTSC-U)", "EU (PAL)", "JP (NTSC-J)" };
         
         public string SelectedRegion { get; set => SetProperty(ref field, value); } = "EU (PAL)";
-        public bool ForceLbp3Backups { get; set => SetProperty(ref field, value); }
-        public bool ForceLbp3Ps4Backups { get; set => SetProperty(ref field, value); }
+
+        // PS3/PS4 forced backups are mutually exclusive (SaveDataBuilder lets PS4 override PS3),
+        // so enabling one clears the other.
+        private bool _forceLbp3Backups;
+        private bool _forceLbp3Ps4Backups;
+
+        public bool ForceLbp3Backups
+        {
+            get => _forceLbp3Backups;
+            set
+            {
+                if (SetProperty(ref _forceLbp3Backups, value) && value)
+                {
+                    ForceLbp3Ps4Backups = false;
+                }
+            }
+        }
+
+        public bool ForceLbp3Ps4Backups
+        {
+            get => _forceLbp3Ps4Backups;
+            set
+            {
+                if (SetProperty(ref _forceLbp3Ps4Backups, value) && value)
+                {
+                    ForceLbp3Backups = false;
+                }
+            }
+        }
         public bool Lbp2BetaToRetail { get; set => SetProperty(ref field, value); }
         public bool UseMemoryMappedIO { get; set => SetProperty(ref field, value); }
         public bool LoadDbIntoRam { get; set => SetProperty(ref field, value); }
@@ -101,6 +128,11 @@ namespace LbpArchiveToolkit.ViewModels
             MaxParallelDownloads = ConfigManager.MaxParallelDownloads.ToString();
             ForceLbp3Backups = ConfigManager.ForceLbp3Backups;
             ForceLbp3Ps4Backups = ConfigManager.ForceLbp3Ps4Backups;
+            // Normalize legacy configs that had both enabled: PS4 wins (matches SaveDataBuilder precedence).
+            if (_forceLbp3Ps4Backups)
+            {
+                ForceLbp3Backups = false;
+            }
             Lbp2BetaToRetail = ConfigManager.Lbp2BetaToRetail;
             UseMemoryMappedIO = ConfigManager.UseMemoryMappedIO;
             LoadDbIntoRam = ConfigManager.LoadDbIntoRam;

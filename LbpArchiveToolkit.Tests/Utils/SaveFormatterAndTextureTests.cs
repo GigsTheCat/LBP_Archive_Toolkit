@@ -367,6 +367,61 @@ public class SaveFormatterAndTextureTests : IDisposable
     }
 
     [Fact]
+    public void Unswizzle_CorruptHugeMipCount_DoesNotThrowOrOverAllocate()
+    {
+        // A corrupt GTF claiming 255 mips on a 4x4 texture used to balloon the allocation via
+        // wrapped shift math. The loop now stops at the first 1x1 mip, so the result stays small.
+        byte[] data = new byte[80]; // mip0 (64) + mip1 (16) of an A8R8G8B8 4x4 texture
+        const byte FMT_A8R8G8B8 = 0x85;
+
+        byte[] unswizzled = TextureDecoder.Unswizzle(data, FMT_A8R8G8B8, width: 4, height: 4, mipCount: 255);
+
+        Assert.NotNull(unswizzled);
+        Assert.True(unswizzled.Length <= 128, $"Over-allocated for a 4x4 texture with mipCount=255: {unswizzled.Length} bytes.");
+    }
+
+    [Fact]
+    public void Unswizzle_CorruptMipCount_OverflowBoundReturnsOriginalData()
+    {
+        // 4096x8192 DXT5 with mipCount=255: the old size accumulation overflowed int (and would
+        // have attempted a multi-gigabyte rental). The 32 MiB sane bound returns the input instead.
+        byte[] data = new byte[64];
+        const byte FMT_DXT5 = 0x88;
+
+        byte[] result = TextureDecoder.Unswizzle(data, FMT_DXT5, width: 4096, height: 8192, mipCount: 255);
+
+        Assert.Same(data, result);
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfWithCorruptMipCount_DoesNotThrow()
+    {
+        // 4x4 FMT_A8R8G8B8 GTF whose header claims mipCount=255 while the payload only holds
+        // 2 mips worth of data: decoding must complete cleanly instead of throwing or over-allocating.
+        const int mip0Bytes = 4 * 4 * 4;
+        const int mip1Bytes = 2 * 2 * 4;
+        int payloadLen = mip0Bytes + mip1Bytes;
+
+        byte[] gtf = new byte[44 + 8 + payloadLen];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x85;    // FMT_A8R8G8B8 (swizzled)
+        gtf[0x15] = 255;     // corrupt mipCount
+        gtf[0x1C] = 0; gtf[0x1D] = 4;
+        gtf[0x1E] = 0; gtf[0x1F] = 4;
+        gtf[46] = 0; gtf[47] = 1; // numChunks = 1
+        gtf[48] = 0; gtf[49] = (byte)payloadLen;
+        gtf[50] = 0; gtf[51] = (byte)payloadLen;
+
+        // A throw here fails the test, matching the "does not throw" requirement.
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+
+        Assert.NotNull(pixels);
+        Assert.Equal(4, w);
+        Assert.Equal(4, h);
+        Assert.True(pixels!.Length <= 128, $"Over-allocated for a 4x4 GTF with mipCount=255: {pixels.Length} bytes.");
+    }
+
+    [Fact]
     public void DecodeToBgraRaw_GtfXrgb_SwapsEndiannessAndForcesOpaqueAlpha()
     {
         // GTF FMT_X8R8G8B8 (0x89): big-endian XRGB pixels must be byte-reversed to BGRA with A=255

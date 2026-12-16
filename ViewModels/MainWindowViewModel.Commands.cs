@@ -85,7 +85,7 @@ namespace LbpArchiveToolkit.ViewModels
                 var completeTracking = BeginDbTracking();
                 try
                 {
-                    await dbService.FetchLevelDetailsAsync(level);
+                    await dbService.FetchLevelDetailsAsync(level, _shutdownCts.Token);
                 }
                 finally
                 {
