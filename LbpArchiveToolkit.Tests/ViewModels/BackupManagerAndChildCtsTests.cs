@@ -536,6 +536,38 @@ public class BackupManagerAndChildCtsTests : IDisposable
         AssertNoNewObjectDisposedLogs();
     }
 
+    [Fact]
+    public async Task PlaylistsViewModel_ImportWithSurroundingWhitespace_Succeeds()
+    {
+        string dbDir = Path.Combine(_tempDir, "import_ws_db");
+        Directory.CreateDirectory(dbDir);
+        string dbPath = Path.Combine(dbDir, "import.db");
+        CreateImportDatabase(dbPath);
+
+        // Mimic ExecuteExport: url-safe base64 with padding trimmed, "LBP-" prefix.
+        string payload = BuildShareCode("Imported", new[] { 42L })
+            .Replace("+", "-").Replace("/", "_").TrimEnd('=');
+        // Copied codes often pick up leading/trailing spaces and newlines from the clipboard source.
+        string shareCode = "  LBP-" + payload + " \r\n";
+
+        using var db = new DatabaseService(dbPath);
+        var viewService = new StubViewService
+        {
+            DatabaseServiceOverride = db,
+            ImportCode = shareCode
+        };
+        var vm = new PlaylistsWindowViewModel(viewService);
+
+        await ((AsyncRelayCommand)vm.ImportCommand).ExecuteAsync(null);
+
+        Assert.Contains(viewService.Alerts, a => a.Contains("Success"));
+        Assert.DoesNotContain(viewService.Alerts, a => a.Contains("Error"));
+        Assert.Equal("Imported", vm.SelectedPlaylist?.Name);
+        Assert.Equal(42L, Assert.Single(vm.SelectedPlaylist!.Levels).Id);
+
+        vm.Cleanup();
+    }
+
     private static void CreateImportDatabase(string dbPath)
     {
         using var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");

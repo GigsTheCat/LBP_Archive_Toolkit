@@ -276,7 +276,8 @@ namespace LbpArchiveToolkit.ViewModels
                 try
                 {
                     if (string.IsNullOrWhiteSpace(code)) return;
-                    if (code.StartsWith("LBP-")) code = code.Substring(4);
+                    code = code.Trim();
+                    if (code.StartsWith("LBP-", StringComparison.OrdinalIgnoreCase)) code = code.Substring(4);
                     code = code.Replace("-", "+").Replace("_", "/");
                     switch (code.Length % 4)
                     {
@@ -392,7 +393,7 @@ namespace LbpArchiveToolkit.ViewModels
                 IsExtracting = true;
                 try
                 {
-                    string? fileName = _viewService.ShowSaveFileDialog("ZIP Archive (*.zip)|*.zip", "Download and Zip Playlist", playlistName + ".zip");
+                    string? fileName = _viewService.ShowSaveFileDialog("ZIP Archive (*.zip)|*.zip", "Download and Zip Playlist", SanitizeFileName(playlistName) + ".zip");
 
                     if (fileName != null)
                     {
@@ -437,6 +438,26 @@ namespace LbpArchiveToolkit.ViewModels
                     IsExtracting = false;
                 }
             }
+        }
+
+        /// <summary>
+        /// Sanitizes a playlist name for use as a default file name: replaces characters invalid
+        /// in Windows file names with '_', trims whitespace/trailing dots, and falls back to
+        /// "Playlist" when nothing valid remains.
+        /// </summary>
+        internal static string SanitizeFileName(string? name, string fallback = "Playlist")
+        {
+            string sanitized = name ?? "";
+            char[] invalid = Path.GetInvalidFileNameChars();
+            for (int i = 0; i < sanitized.Length; i++)
+            {
+                if (invalid.Contains(sanitized[i]))
+                    sanitized = sanitized.Remove(i, 1).Insert(i, "_");
+            }
+            // Trims whitespace first, then trailing dots/spaces in any combination
+            // (e.g. "foo . ." -> "foo"); TrimEnd loops until no matching char remains.
+            sanitized = sanitized.Trim().TrimEnd('.', ' ');
+            return sanitized is "" or "." or ".." ? fallback : sanitized;
         }
 
         private bool CanExecuteRemoveLevel(object? parameter) => !IsExtracting && parameter is IList items && items.Count > 0;

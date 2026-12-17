@@ -144,17 +144,10 @@ namespace LbpArchiveToolkit.ViewModels
             }
             catch (FileNotFoundException)
             {
-                if (_viewService.ShowMissingDatabaseDialog())
+                if (HandleMissingDatabase())
                 {
-                    if (_viewService.ShowSettingsDialog())
-                    {
-                        RefreshDatabaseService();
-                    }
-                    if (File.Exists(ConfigManager.DatabasePath))
-                    {
-                        _ = SearchAsync();
-                        return;
-                    }
+                    _ = SearchAsync();
+                    return;
                 }
                 if (!IsStillCurrentSearch()) return;
                 StatusText = "Search failed. Database missing.";
@@ -312,6 +305,16 @@ namespace LbpArchiveToolkit.ViewModels
                     };
                 }
             }
+            catch (FileNotFoundException)
+            {
+                if (HandleMissingDatabase())
+                {
+                    _ = SurpriseMeAsync();
+                    return;
+                }
+                if (!IsStillCurrentSearch()) return;
+                StatusText = "Search failed. Database missing.";
+            }
             catch (OperationCanceledException)
             {
                 // Ignore if a newer search has already taken over the UI state.
@@ -334,6 +337,28 @@ namespace LbpArchiveToolkit.ViewModels
                     IsProgressIndeterminate = false;
                 }
             }
+        }
+
+        /// <summary>
+        /// Shared handling for a search/surprise-me that hit a missing database file:
+        /// offers the missing-database dialog, optionally opens settings (refreshing the
+        /// database service when its path changes), and reports whether the database file
+        /// now exists so the caller can retry or report a failure.
+        /// </summary>
+        private bool HandleMissingDatabase()
+        {
+            if (_viewService.ShowMissingDatabaseDialog())
+            {
+                if (_viewService.ShowSettingsDialog())
+                {
+                    RefreshDatabaseService();
+                }
+                if (File.Exists(ConfigManager.DatabasePath))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>

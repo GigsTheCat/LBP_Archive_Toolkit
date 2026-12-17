@@ -105,6 +105,16 @@ public class AssetDownloaderTests : IDisposable
         }
     }
 
+    /// <summary>Synchronous IProgress collector for extraction progress reports.</summary>
+    private sealed class ProgressCollector : IProgress<(int processed, int total, string message)>
+    {
+        public List<string> Messages { get; } = new();
+        public void Report((int processed, int total, string message) value)
+        {
+            lock (Messages) Messages.Add(value.message);
+        }
+    }
+
     private static byte[] BuildMinimalLvlWithDependency(string depHashHex)
     {
         // Minimal 'LVLb' blob with REV_DEPENDENCIES (0x109) and 1 hash dependency at offset 12
@@ -281,6 +291,57 @@ public class AssetDownloaderTests : IDisposable
             ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None);
 
             Assert.IsType<ExtractionResult.Success>(result);
+        }
+        finally
+        {
+            AssetDownloader.CleanupLocalArchives();
+        }
+    }
+
+    [Fact]
+    public async Task RunExtractionProcessAsync_SingleWorkerRateLimit_ReportsPausedProgress()
+    {
+        AssetDownloader.CleanupLocalArchives();
+        try
+        {
+            byte[] depBytes = "unused_dep"u8.ToArray();
+            string depHash = Convert.ToHexStringLower(SHA1.HashData(depBytes));
+            byte[] rootBytes = BuildMinimalLvlWithDependency(depHash);
+            string rootHash = Convert.ToHexStringLower(SHA1.HashData(rootBytes));
+
+            CreateMinimalDb(421, rootHash, "01020304");
+
+            var lvl = new LevelItem
+            {
+                Id = 421,
+                LevelName = "Paused Progress Level",
+                Creator = "Tester",
+                Game = "LBP1",
+                Hash = rootHash,
+                IconHash = "01020304"
+            };
+
+            var collector = new ProgressCollector();
+            var progress = (IProgress<(int processed, int total, string message)>)collector;
+
+            var responses = new Dictionary<string, (HttpStatusCode, byte[]?)>(StringComparer.Ordinal)
+            {
+                [rootHash] = (HttpStatusCode.OK, rootBytes),
+                [depHash] = (HttpStatusCode.OK, depBytes)
+            };
+
+            // First attempt for every hash is a 429 with a short Retry-After; the retry returns 200.
+            using var client = new HttpClient(new RetryOnceRateLimitHandler(
+                responses, () => new RetryConditionHeaderValue(TimeSpan.FromSeconds(1))));
+            var config = new ExtractionConfig { DownloadServer = "zaprit", MaxParallelDownloads = 1 };
+
+            ExtractionResult result = await AssetDownloader.RunExtractionProcessAsync(lvl, _dbPath, _backupDir, client, config, CancellationToken.None, progress);
+
+            Assert.IsType<ExtractionResult.Success>(result);
+
+            // With a single worker the rate-limit wait happens inline, so the collector is
+            // guaranteed to have recorded the pause progress by the time the run finishes.
+            Assert.Contains(collector.Messages, m => m.Contains("Paused"));
         }
         finally
         {

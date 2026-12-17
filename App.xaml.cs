@@ -44,7 +44,7 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        const string mutexName = @"Global\LbpArchiveToolkit_SingleInstanceMutex";
+        const string mutexName = @"Local\LbpArchiveToolkit_SingleInstanceMutex";
 
         _ownsMutex = TryAcquireSingleInstanceMutex(mutexName, out _instanceMutex);
 

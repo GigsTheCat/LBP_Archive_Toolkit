@@ -37,12 +37,9 @@ namespace LbpArchiveToolkit.Services
 
                 if (!string.IsNullOrEmpty(tag))
                 {
-                    string versionStr = tag.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? tag.Substring(1) : tag;
-                    if (Version.TryParse(versionStr, out Version? latestVersion))
+                    var currentVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+                    if (IsNewerReleaseTag(tag, currentVersion))
                     {
-                        var currentVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-                        if (currentVersion != null && latestVersion > currentVersion)
-                        {
                             // Format the update message to include the patch notes
                             string message = $"A new version ({tag}) of LBP Archive Toolkit is available.\n\n";
                             
@@ -63,7 +60,6 @@ namespace LbpArchiveToolkit.Services
                             {
                                 viewService.OpenUrl("https://github.com/GigsTheCat/LBP_Archive_Toolkit/releases");
                             }
-                        }
                     }
                 }
             }
@@ -75,6 +71,61 @@ namespace LbpArchiveToolkit.Services
             {
                 LogManager.Log("UpdateService.CheckForUpdatesAsync", ex);
             }
+        }
+
+        /// <summary>
+        /// Determines whether a GitHub release tag (e.g. "v2.0.1") is newer than the running
+        /// version. Tolerates pre-release ("v2.0.1-beta") and build-metadata ("v2.0.1+b123")
+        /// suffixes: the numeric core is compared against the normalized current version.
+        /// A tag whose core equals the current version but which is a pre-release is NOT an
+        /// update (a user on 2.0.0 is not "upgraded" by 2.0.0-beta).
+        /// </summary>
+        internal static bool IsNewerReleaseTag(string? tag, Version? currentVersion)
+        {
+            if (string.IsNullOrWhiteSpace(tag) || currentVersion == null) return false;
+            if (!TryParseTagVersion(tag, out Version? coreVersion, out bool isPrerelease)) return false;
+            if (isPrerelease && CompareNormalized(coreVersion!, currentVersion) == 0) return false;
+            return CompareNormalized(coreVersion!, currentVersion) > 0;
+        }
+
+        /// <summary>
+        /// Parses a release tag into its numeric core version. Strips surrounding whitespace,
+        /// an optional leading 'v'/'V', any '+...' build metadata, and any '-...' pre-release
+        /// suffix. The core version is normalized so missing components compare as 0.
+        /// </summary>
+        internal static bool TryParseTagVersion(string? tag, out Version? version, out bool isPrerelease)
+        {
+            version = null;
+            isPrerelease = false;
+            if (string.IsNullOrWhiteSpace(tag)) return false;
+
+            string core = tag.Trim();
+            if (core.Length > 0 && (core[0] == 'v' || core[0] == 'V'))
+                core = core.Substring(1);
+
+            int plusIdx = core.IndexOf('+');
+            if (plusIdx >= 0) core = core.Substring(0, plusIdx);
+
+            int dashIdx = core.IndexOf('-');
+            if (dashIdx >= 0)
+            {
+                isPrerelease = true;
+                core = core.Substring(0, dashIdx);
+            }
+
+            if (!Version.TryParse(core, out Version? parsed)) return false;
+            version = NormalizeVersion(parsed);
+            return true;
+        }
+
+        private static Version NormalizeVersion(Version v) =>
+            new(Math.Max(0, v.Major), Math.Max(0, v.Minor), Math.Max(0, v.Build), Math.Max(0, v.Revision));
+
+        private static int CompareNormalized(Version a, Version b)
+        {
+            a = NormalizeVersion(a);
+            b = NormalizeVersion(b);
+            return a.CompareTo(b);
         }
     }
 }

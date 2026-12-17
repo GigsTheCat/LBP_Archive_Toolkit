@@ -663,8 +663,14 @@ namespace LbpArchiveToolkit.Services
                         // this lock.
                         if (pauseTask != activeDelayTask && !pauseTask.IsCompleted && !ctx.Token.IsCancellationRequested)
                         {
-                            try { await pauseTask.WaitAsync(ctx.Token).ConfigureAwait(false); }
+                            ctx.IncrementRetryingThreads();
+                            try
+                            {
+                                ctx.ReportProgress("Server Paused: Global rate limit active...");
+                                await pauseTask.WaitAsync(ctx.Token).ConfigureAwait(false);
+                            }
                             catch (OperationCanceledException) { }
+                            finally { ctx.DecrementRetryingThreads(); }
                         }
                     }
                     else if (response.StatusCode == System.Net.HttpStatusCode.NotFound || response.StatusCode == System.Net.HttpStatusCode.Forbidden)
