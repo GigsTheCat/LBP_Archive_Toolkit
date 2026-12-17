@@ -71,6 +71,31 @@ namespace LbpArchiveToolkit.Services
             });
         }
 
+        private static string BuildCreatorFtsPhrase(string handle)
+        {
+            // Replace FTS syntax characters with spaces rather than deleting them so
+            // FTS5 token boundaries (e.g. a"b -> "a b") still match the tokenized index.
+            string phrase = handle;
+            if (phrase.AsSpan().IndexOfAny(_ftsBadChars) != -1)
+            {
+                phrase = string.Create(phrase.Length, phrase, (span, state) =>
+                {
+                    for (int i = 0; i < state.Length; i++)
+                        span[i] = _ftsBadChars.Contains(state[i]) ? ' ' : state[i];
+                });
+            }
+
+            phrase = phrase.Trim();
+            foreach (char c in phrase)
+            {
+                if (char.IsLetterOrDigit(c)) return phrase;
+            }
+
+            // Pure punctuation (e.g. "---") produces zero FTS5 tokens and would always
+            // return 0 rows in MATCH; signal the caller to fall back to non-FTS.
+            return string.Empty;
+        }
+
         public static LevelSearchQueryPlan BuildLevelSearchQuery(
             DatabaseSchemaInfo schema,
             string keyword,
@@ -84,7 +109,8 @@ namespace LbpArchiveToolkit.Services
             bool isHashSearch,
             bool searchContributions,
             bool searchObjects,
-            bool randomSingle)
+            bool randomSingle,
+            bool searchByCreator = false)
         {
             bool hasKeyword = !string.IsNullOrWhiteSpace(keyword);
 
@@ -106,7 +132,12 @@ namespace LbpArchiveToolkit.Services
             bool useFtsForTags = hasTagsFilter && schema.HasTagsFtsTable && !hasKeyword && !isIdSearch && !isHashSearch;
             bool searchContribsActive = searchContributions && hasKeyword && !idSearchValid && !isHashSearch;
             bool searchObjectsActive = searchObjects && hasKeyword && !idSearchValid && !isHashSearch;
-            bool isFtsContext = (schema.HasFtsTable && hasKeyword && !isIdSearch && !isHashSearch) || useFtsForTags || searchContribsActive || searchObjectsActive;
+            bool searchByCreatorActive = searchByCreator && !isIdSearch && !isHashSearch;
+            string creatorHandle = hasKeyword ? keyword.Trim() : "";
+            string creatorFtsPhrase = searchByCreatorActive && hasKeyword ? BuildCreatorFtsPhrase(creatorHandle) : "";
+            bool useFtsForCreator = searchByCreatorActive && schema.HasFtsTable && creatorFtsPhrase.Length > 0;
+            bool isFtsContext = (schema.HasFtsTable && hasKeyword && !isIdSearch && !isHashSearch && (!searchByCreatorActive || useFtsForCreator))
+                                || useFtsForTags || searchContribsActive || searchObjectsActive;
             string pfx = isFtsContext ? "s." : "";
             string SafeCol(string col) => col == "NULL" ? "NULL" : $"{pfx}{col}";
 
@@ -117,7 +148,7 @@ namespace LbpArchiveToolkit.Services
             {
                 queryBuilder.Append("s ");
 
-                if (hasKeyword && !isIdSearch && !isHashSearch && !searchContribsActive && !searchObjectsActive)
+                if (hasKeyword && !isIdSearch && !isHashSearch && !searchContribsActive && !searchObjectsActive && (!searchByCreatorActive || useFtsForCreator))
                     queryBuilder.Append("INNER JOIN slot_fts f ON s.id = f.id ");
 
                 if (useFtsForTags)
@@ -143,6 +174,23 @@ namespace LbpArchiveToolkit.Services
                     {
                         queryBuilder.Append("AND ");
                         AppendHashCondition(queryBuilder, parameters, schema.ColHash, "s.", keyword);
+                    }
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
+                }
+                else if (searchByCreator)
+                {
+                    if (hasKeyword)
+                    {
+                        if (useFtsForCreator)
+                        {
+                            queryBuilder.Append("AND slot_fts MATCH @matchCreator ");
+                            parameters.Add(new SqliteParameter("@matchCreator", $"{{npHandle}} : (\"{creatorFtsPhrase}\")"));
+                        }
+                        queryBuilder.Append($"AND {pfx}npHandle = @creatorHandle COLLATE NOCASE ");
+                        parameters.Add(new SqliteParameter("@creatorHandle", creatorHandle));
                     }
                     else
                     {
@@ -223,6 +271,18 @@ namespace LbpArchiveToolkit.Services
                         queryBuilder.Append("AND 1=0 ");
                     }
                 }
+                else if (searchByCreator)
+                {
+                    if (hasKeyword)
+                    {
+                        queryBuilder.Append($"AND {pfx}npHandle = @creatorHandle COLLATE NOCASE ");
+                        parameters.Add(new SqliteParameter("@creatorHandle", keyword.Trim()));
+                    }
+                    else
+                    {
+                        queryBuilder.Append("AND 1=0 ");
+                    }
+                }
                 else if (hasKeyword)
                 {
                     queryBuilder.Append("AND ");
@@ -244,7 +304,7 @@ namespace LbpArchiveToolkit.Services
                 if (!needsCSharpFiltering)
                 {
                     string limitClause;
-                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
+                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch && !searchByCreatorActive)
                         limitClause = " ORDER BY f.rank LIMIT 20000";
                     else if (schema.ColHeart != "NULL")
                         limitClause = $" ORDER BY {SafeCol(schema.ColHeart)} DESC LIMIT 20000";
@@ -259,7 +319,7 @@ namespace LbpArchiveToolkit.Services
                 {
                     // No SQL LIMIT: PassesCSharpFilters must see candidates past the top 20,000
                     // rows. The cap is enforced post-filter via ParsedLimit instead.
-                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
+                    if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch && !searchByCreatorActive)
                         queryBuilder.Append(" ORDER BY f.rank");
                     else if (schema.ColHeart != "NULL")
                         queryBuilder.Append($" ORDER BY {SafeCol(schema.ColHeart)} DESC");
@@ -269,7 +329,7 @@ namespace LbpArchiveToolkit.Services
             }
             else
             {
-                if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch)
+                if (schema.HasFtsTable && hasKeyword && !searchContribsActive && !searchObjectsActive && !isIdSearch && !isHashSearch && !searchByCreatorActive)
                 {
                     if (isAllLimit || schema.ColHeart == "NULL")
                         queryBuilder.Append(" ORDER BY f.rank");

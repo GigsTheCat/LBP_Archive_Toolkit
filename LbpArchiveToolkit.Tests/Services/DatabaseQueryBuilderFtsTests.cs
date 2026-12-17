@@ -424,4 +424,156 @@ public class DatabaseQueryBuilderFtsTests
 
         Assert.Equal(1, rowCount);
     }
+
+    [Fact]
+    public void BuildLevelSearchQuery_SearchByCreator_MatchesNpHandleDirectlyWithoutFts()
+    {
+        using var conn = CreateFtsConnection();
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema: new DatabaseSchemaInfo(),
+            keyword: "  CreatorAlpha  ",
+            exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false,
+            searchByCreator: true);
+
+        // Strict handle equality replaces the FTS keyword search entirely.
+        Assert.Contains("npHandle = @creatorHandle COLLATE NOCASE", plan.Sql);
+        Assert.DoesNotContain("slot_fts f", plan.Sql);
+        Assert.DoesNotContain("ORDER BY f.rank", plan.Sql);
+        Assert.Equal("CreatorAlpha", plan.Parameters.Single(p => p.ParameterName == "@creatorHandle").Value as string);
+
+        // Blank keyword emits 1=0 instead of falling back to a text search.
+        var blankPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema: new DatabaseSchemaInfo(),
+            keyword: "   ",
+            exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false,
+            searchByCreator: true);
+
+        Assert.DoesNotContain("@creatorHandle", string.Join(",", blankPlan.Parameters.Select(p => p.ParameterName)));
+        Assert.DoesNotContain("slot_fts f", blankPlan.Sql);
+        Assert.DoesNotContain("MATCH", blankPlan.Sql);
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_SearchByCreator_CombinesWithAdvancedFiltersAndRandomSingle()
+    {
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT, heartCount INTEGER, mmpick INTEGER);
+                CREATE VIRTUAL TABLE slot_fts USING fts5(id UNINDEXED, name, npHandle);
+                INSERT INTO slot (id, npHandle, name, heartCount, mmpick) VALUES
+                    (1, 'CreatorAlpha', 'Team Pick Level', 300, 1),
+                    (2, 'CreatorAlpha', 'Plain Level', 200, 0),
+                    (3, 'CreatorBeta', 'Rival Title', 100, 0);
+                INSERT INTO slot_fts (id, name, npHandle) VALUES
+                    (1, 'Team Pick Level', 'CreatorAlpha'),
+                    (2, 'Plain Level', 'CreatorAlpha'),
+                    (3, 'Rival Title', 'CreatorBeta');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.True(schema.HasFtsTable);
+
+        // The randomSingle branch must not order by f.rank when searchByCreator is active.
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "CreatorAlpha", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: "500",
+            advanced: new AdvancedSearchCriteria { IsTeamPick = true },
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: true,
+            searchByCreator: true);
+
+        // slot_fts is used as an inverted-index pre-filter on npHandle, joined via the
+        // column-restricted MATCH, while ordering still comes from heartCount.
+        Assert.Contains("INNER JOIN slot_fts f ON s.id = f.id", plan.Sql);
+        Assert.Contains("slot_fts MATCH @matchCreator", plan.Sql);
+        Assert.Equal("{npHandle} : (\"CreatorAlpha\")", plan.Parameters.Single(p => p.ParameterName == "@matchCreator").Value as string);
+        Assert.Contains("s.npHandle = @creatorHandle COLLATE NOCASE", plan.Sql);
+        Assert.Contains("mmpick = 1", plan.Sql);
+        Assert.DoesNotContain("ORDER BY f.rank", plan.Sql);
+        Assert.Contains("ORDER BY s.heartCount DESC LIMIT 20000", plan.Sql);
+        Assert.Contains("ORDER BY RANDOM() LIMIT 1", plan.Sql);
+
+        // Execute the plan to confirm it returns only the team-pick level authored by CreatorAlpha.
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        long returnedId = -1;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read()) returnedId = reader.GetInt64(0);
+        }
+        Assert.Equal(1, returnedId);
+
+        conn.Dispose();
+    }
+
+    [Theory]
+    [InlineData("O'Brien")]
+    [InlineData("cool_player-99")]
+    public void BuildLevelSearchQuery_SearchByCreator_ResolvedFtsSchema_UsesFtsPreFilter(string handle)
+    {
+        using var conn = CreateFtsConnection();
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.True(schema.HasFtsTable);
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, handle, exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false,
+            searchByCreator: true);
+
+        // slot_fts acts only as an inverted-index pre-filter on the npHandle column;
+        // the exact NOCASE equality stays the authority and ordering ignores f.rank.
+        Assert.Contains("INNER JOIN slot_fts f ON s.id = f.id", plan.Sql);
+        Assert.Contains("slot_fts MATCH @matchCreator", plan.Sql);
+        Assert.Contains("s.npHandle = @creatorHandle COLLATE NOCASE", plan.Sql);
+        Assert.DoesNotContain("ORDER BY f.rank", plan.Sql);
+        Assert.Equal(handle, plan.Parameters.Single(p => p.ParameterName == "@creatorHandle").Value as string);
+    }
+
+    [Fact]
+    public void BuildLevelSearchQuery_SearchByCreator_PunctuationOnlyHandle_FallsBackWithoutFts()
+    {
+        using var conn = CreateFtsConnection();
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.True(schema.HasFtsTable);
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "---", exact: false, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false,
+            searchByCreator: true);
+
+        // A zero-token MATCH would always return 0 rows, so fall back to plain equality.
+        Assert.DoesNotContain("slot_fts f", plan.Sql);
+        Assert.DoesNotContain("MATCH", plan.Sql);
+        Assert.Contains("npHandle = @creatorHandle COLLATE NOCASE", plan.Sql);
+        Assert.Equal("---", plan.Parameters.Single(p => p.ParameterName == "@creatorHandle").Value as string);
+    }
 }

@@ -312,6 +312,7 @@
                                     <ComboBoxItem x:Name="cbiObjects" Content="Objects By" Visibility="{Binding IsObjectContributorsVisible, Converter={StaticResource BoolToVis}}"/>
                                     <ComboBoxItem Content="Level ID"/>
                                     <ComboBoxItem Content="Level Hash"/>
+                                    <ComboBoxItem Content="Creator Levels"/>
                                 </ComboBox>
 
                                 <StackPanel x:Name="panelLevelFilters" Orientation="Horizontal" VerticalAlignment="Center" Visibility="{Binding IsLevelFiltersVisible, Converter={StaticResource BoolToVis}}">

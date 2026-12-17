@@ -34,6 +34,11 @@ namespace LbpArchiveToolkit.ViewModels
                     _viewService.Alert("Level Hash search requires a Level Hash.\n\nEnter a Level Hash, or switch to a different search mode.", "Invalid Level Hash");
                     return;
                 }
+                else if (SearchTypeIndex == 6 && string.IsNullOrWhiteSpace(keyword))
+                {
+                    _viewService.Alert("Creator Levels search requires a creator name (PSN ID).\n\nEnter a creator name, or switch to a different search mode.", "Invalid Creator");
+                    return;
+                }
             }
 
             bool hasAdvancedFilters = _advancedCriteria.HasActiveFilters;
@@ -52,7 +57,7 @@ namespace LbpArchiveToolkit.ViewModels
             var current = _currentSearch;
             if (current != null)
             {
-                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5)
+                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5 || current.SearchTypeIndex == 6)
                     current.SelectedItem = SelectedLevel;
                 else
                     current.SelectedUser = SelectedUser;
@@ -83,7 +88,8 @@ namespace LbpArchiveToolkit.ViewModels
                     bool searchObjects = SearchTypeIndex == 3;
                     bool searchById = SearchTypeIndex == 4;
                     bool searchByHash = SearchTypeIndex == 5;
-                    await PerformLevelSearchAsync(dbService, keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, limitFilter, _advancedCriteria, searchToken, "Found", searchContribs, searchObjects, searchById, searchByHash);
+                    bool searchByCreator = SearchTypeIndex == 6;
+                    await PerformLevelSearchAsync(dbService, keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, limitFilter, _advancedCriteria, searchToken, "Found", searchContribs, searchObjects, searchById, searchByHash, searchByCreator);
 
                     if (!IsStillCurrentSearch()) return;
                     SelectedLevel = ResultsList.FirstOrDefault();
@@ -187,7 +193,7 @@ namespace LbpArchiveToolkit.ViewModels
             var current = _currentSearch;
             if (current != null)
             {
-                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5)
+                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5 || current.SearchTypeIndex == 6)
                     current.SelectedItem = SelectedLevel;
                 else
                     current.SelectedUser = SelectedUser;
@@ -229,7 +235,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                     await Task.Run(async () =>
                     {
-                        await foreach (var lvl in dbService.SearchLevelsAsync(keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, candidateLimit, savedIds, heartedIds, playlistLevelIds, _advancedCriteria, progressReporter, SearchTypeIndex == 2, SearchTypeIndex == 3, SearchTypeIndex == 4, SearchTypeIndex == 5, true, searchToken).ConfigureAwait(false))
+                        await foreach (var lvl in dbService.SearchLevelsAsync(keyword, ExactMatch, SearchDesc, GameIndex, genreFilter, candidateLimit, savedIds, heartedIds, playlistLevelIds, _advancedCriteria, progressReporter, SearchTypeIndex == 2, SearchTypeIndex == 3, SearchTypeIndex == 4, SearchTypeIndex == 5, true, searchByCreator: SearchTypeIndex == 6, token: searchToken).ConfigureAwait(false))
                         {
                             candidates.Add(lvl);
                         }
@@ -342,7 +348,7 @@ namespace LbpArchiveToolkit.ViewModels
                     PlaylistsManager.Playlists.SelectMany(p => p.Levels).Select(x => x.Id).ToHashSet());
         }
 
-        private async Task PerformLevelSearchAsync(DatabaseService dbService, string keyword, bool exact, bool searchDesc, int gameFilter, string? genreFilter, string? limitFilter, AdvancedSearchCriteria criteria, CancellationToken token, string statusPrefix, bool searchContributions, bool searchObjects, bool searchById, bool searchByHash)
+        private async Task PerformLevelSearchAsync(DatabaseService dbService, string keyword, bool exact, bool searchDesc, int gameFilter, string? genreFilter, string? limitFilter, AdvancedSearchCriteria criteria, CancellationToken token, string statusPrefix, bool searchContributions, bool searchObjects, bool searchById, bool searchByHash, bool searchByCreator = false)
         {
             int count = 0;
             var sw = Stopwatch.StartNew();
@@ -361,7 +367,7 @@ namespace LbpArchiveToolkit.ViewModels
                 bool isAllLimit = limitFilter == "All";
                 var allResults = isAllLimit ? new List<LevelItem>() : null;
 
-                await foreach (var lvl in dbService.SearchLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter, savedIds, heartedIds, playlistLevelIds, criteria, progressReporter, searchContributions, searchObjects, searchById, searchByHash, false, token).ConfigureAwait(false))
+                await foreach (var lvl in dbService.SearchLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter, savedIds, heartedIds, playlistLevelIds, criteria, progressReporter, searchContributions, searchObjects, searchById, searchByHash, false, searchByCreator: searchByCreator, token: token).ConfigureAwait(false))
                 {
                     if (isAllLimit)
                     {
@@ -466,7 +472,7 @@ namespace LbpArchiveToolkit.ViewModels
                 GameIndex = 0;
                 SelectedGenre = "All Genres";
                 _advancedCriteria = new AdvancedSearchCriteria();
-                SearchTypeIndex = 0;
+                SearchTypeIndex = 6;
             }
             finally
             {
@@ -563,7 +569,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             if (_searchHistory.Count > 0 && _currentSearch != null)
             {
-                if (IsLevelSearch) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
+                if (_currentSearch.SearchTypeIndex != 1) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
                 PushToHistory(_forwardHistory, _currentSearch);
                 
                 var previousState = _searchHistory[^1];
@@ -578,7 +584,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             if (_forwardHistory.Count > 0 && _currentSearch != null)
             {
-                if (IsLevelSearch) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
+                if (_currentSearch.SearchTypeIndex != 1) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
                 PushToHistory(_searchHistory, _currentSearch);
                 
                 var nextState = _forwardHistory[^1];
@@ -669,7 +675,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 string? limitFilter = LimitIndex == 4 ? "All" : (LimitIndex == 3 ? "1000" : (LimitIndex == 2 ? "500" : (LimitIndex == 1 ? "200" : "100")));
                 
-                if (state.IsSurpriseMe && state.SelectedItem != null && (state.SearchTypeIndex == 0 || state.SearchTypeIndex == 2 || state.SearchTypeIndex == 3 || state.SearchTypeIndex == 4 || state.SearchTypeIndex == 5))
+                if (state.IsSurpriseMe && state.SelectedItem != null && (state.SearchTypeIndex == 0 || state.SearchTypeIndex == 2 || state.SearchTypeIndex == 3 || state.SearchTypeIndex == 4 || state.SearchTypeIndex == 5 || state.SearchTypeIndex == 6))
                 {
                     ResultsList.Add(state.SelectedItem);
                     UpdateLevelSavedString(state.SelectedItem);
@@ -684,7 +690,7 @@ namespace LbpArchiveToolkit.ViewModels
                 }
                 else if (IsLevelSearch)
                 {
-                    await PerformLevelSearchAsync(dbService, state.SearchText, state.Exact, state.SearchDesc, state.GameIndex, state.Genre, limitFilter, state.AdvancedCriteria, restoreToken, "Restored", state.SearchTypeIndex == 2, state.SearchTypeIndex == 3, state.SearchTypeIndex == 4, state.SearchTypeIndex == 5);
+                    await PerformLevelSearchAsync(dbService, state.SearchText, state.Exact, state.SearchDesc, state.GameIndex, state.Genre, limitFilter, state.AdvancedCriteria, restoreToken, "Restored", state.SearchTypeIndex == 2, state.SearchTypeIndex == 3, state.SearchTypeIndex == 4, state.SearchTypeIndex == 5, searchByCreator: state.SearchTypeIndex == 6);
                     if (!IsStillCurrentSearch()) return;
                     var viewFirst = ResultsList.FirstOrDefault();
                     SelectedLevel = state.SelectedItem != null ? ResultsList.FirstOrDefault(x => x.Id == state.SelectedItem.Id) ?? viewFirst : viewFirst;
@@ -770,7 +776,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                     await Task.Run(async () =>
                     {
-                        await foreach (var lvl in dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", savedIds, heartedIds, playlistLevelIds, new AdvancedSearchCriteria(), progressReporter, token: token).ConfigureAwait(false))
+                        await foreach (var lvl in dbService.SearchLevelsAsync(selectedUser.NpHandle, true, false, 0, "All Genres", "All", savedIds, heartedIds, playlistLevelIds, new AdvancedSearchCriteria(), progressReporter, searchByCreator: true, token: token).ConfigureAwait(false))
                             creatorLevels.Add(lvl);
                     });
 

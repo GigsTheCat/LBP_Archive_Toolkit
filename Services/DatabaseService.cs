@@ -127,10 +127,11 @@ namespace LbpArchiveToolkit.Services
             bool searchById = false,
             bool searchByHash = false,
             bool randomSingle = false,
+            bool searchByCreator = false,
             CancellationToken token = default)
             => EnumerateLevelsAsync(keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter,
                 savedLevels, heartedLevels, playlistLevels, advanced, progress,
-                searchContributions, searchObjects, searchById, searchByHash, randomSingle, token);
+                searchContributions, searchObjects, searchById, searchByHash, randomSingle, searchByCreator, token);
 
         private async IAsyncEnumerable<LevelItem> EnumerateLevelsAsync(
             string keyword,
@@ -149,6 +150,7 @@ namespace LbpArchiveToolkit.Services
             bool searchById = false,
             bool searchByHash = false,
             bool randomSingle = false,
+            bool searchByCreator = false,
             [EnumeratorCancellation] CancellationToken token = default)
         {
             if (!File.Exists(_connManager.DbPath)) throw new FileNotFoundException($"Could not find '{_connManager.DbPath}'");
@@ -172,7 +174,7 @@ namespace LbpArchiveToolkit.Services
             var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
                 Schema, keyword, exact, searchDesc, gameFilter, genreFilter, limitFilter,
                 advanced, searchById, isHashSearch,
-                searchContributions, searchObjects, randomSingle);
+                searchContributions, searchObjects, randomSingle, searchByCreator);
 
             using var cmd = new SqliteCommand(plan.Sql, conn);
             foreach (var param in plan.Parameters) cmd.Parameters.Add(param);

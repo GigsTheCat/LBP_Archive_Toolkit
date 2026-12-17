@@ -132,6 +132,7 @@ public class BatchDownloadPreDialogConcurrencyTests : IDisposable
             bool searchById = false,
             bool searchByHash = false,
             bool randomSingle = false,
+            bool searchByCreator = false,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token = default)
         {
             CapturedProgress = progress;

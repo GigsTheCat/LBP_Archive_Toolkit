@@ -229,6 +229,42 @@ public class SearchCancellationAndDisposalTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// "View Creator's Levels" must switch to the Creator Levels search mode (index 6) and
+    /// match levels strictly by npHandle: levels named/titled after the creator by other
+    /// authors, and creators sharing the handle prefix, must not appear in the results.
+    /// </summary>
+    [Fact]
+    public async Task InitiateCreatorSearch_SwitchesToCreatorLevelsMode_AndReturnsOnlyAuthorsLevels()
+    {
+        // Give CreatorAlpha lookalikes: a level authored by someone else whose name is the
+        // creator's handle (FTS prefix match), plus another creator sharing the handle prefix.
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, genre, rootLevel, icon, heartCount)
+                VALUES (51, 'ImpostorCreator', 'CreatorAlpha', 1, 1700000051, 'Handle-named level by another author', 1, NULL, '01020304', 900),
+                       (52, 'CreatorAlpha2', 'Alpha Lookalike', 1, 1700000052, 'Prefix-sharing creator level', 1, NULL, '01020304', 900);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var vm = new MainWindowViewModel(_viewService, _dbPath);
+
+        vm.InitiateCreatorSearch("CreatorAlpha");
+        await WaitUntilAsync(() => !vm.IsSearching);
+
+        Assert.Equal(6, vm.SearchTypeIndex);
+        Assert.True(vm.IsLevelSearch);
+        Assert.NotEmpty(vm.ResultsList);
+        Assert.All(vm.ResultsList, lvl => Assert.Equal("CreatorAlpha", lvl.Creator));
+
+        Assert.DoesNotContain(_viewService.Alerts, a =>
+            a.Contains("Database Error") || a.Contains("Invalid Creator") || a.StartsWith("Search failed"));
+    }
+
     [Fact]
     public async Task RefreshDatabaseService_And_SaveState_WhileSearchInFlight_CleanUpWithoutDisposalErrors()
     {

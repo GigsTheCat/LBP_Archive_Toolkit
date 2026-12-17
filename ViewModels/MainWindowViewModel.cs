@@ -330,14 +330,14 @@ namespace LbpArchiveToolkit.ViewModels
         public int ProgressMaximum { get; set => SetProperty(ref field, value); } = 100;
         public int ProgressValue { get; set => SetProperty(ref field, value); } = 0;
 
-        public bool IsLevelSearch => SearchTypeIndex == 0 || SearchTypeIndex == 2 || SearchTypeIndex == 3 || SearchTypeIndex == 4 || SearchTypeIndex == 5;
+        public bool IsLevelSearch => SearchTypeIndex == 0 || SearchTypeIndex == 2 || SearchTypeIndex == 3 || SearchTypeIndex == 4 || SearchTypeIndex == 5 || SearchTypeIndex == 6;
         public bool IsLevelViewVisible => IsLevelSearch;
         public bool IsUserViewVisible => !IsLevelSearch;
         public bool IsSearchDescVisible => (SearchTypeIndex == 0);
         public bool IsAdvancedButtonVisible => (IsLevelSearch && SearchTypeIndex != 4 && SearchTypeIndex != 5);
         public bool IsLevelFiltersVisible => (IsLevelSearch && SearchTypeIndex != 4 && SearchTypeIndex != 5);
         public bool IsLimitVisible => (SearchTypeIndex != 4 && SearchTypeIndex != 5);
-        public bool IsExactMatchVisible => (SearchTypeIndex != 4 && SearchTypeIndex != 5);
+        public bool IsExactMatchVisible => (SearchTypeIndex != 4 && SearchTypeIndex != 5 && SearchTypeIndex != 6);
 
         // DB Dependent Visibilities
         public bool IsContributorsVisible => _dbService.HasContributorsTable;
@@ -526,7 +526,7 @@ namespace LbpArchiveToolkit.ViewModels
 
             if (_currentSearch != null)
             {
-                if (_currentSearch.SearchTypeIndex == 0 || _currentSearch.SearchTypeIndex == 2 || _currentSearch.SearchTypeIndex == 3 || _currentSearch.SearchTypeIndex == 4 || _currentSearch.SearchTypeIndex == 5)
+                if (_currentSearch.SearchTypeIndex == 0 || _currentSearch.SearchTypeIndex == 2 || _currentSearch.SearchTypeIndex == 3 || _currentSearch.SearchTypeIndex == 4 || _currentSearch.SearchTypeIndex == 5 || _currentSearch.SearchTypeIndex == 6)
                     _currentSearch.SelectedItem = SelectedLevel;
                 else
                     _currentSearch.SelectedUser = SelectedUser;

@@ -136,6 +136,14 @@ public class DatabaseServiceTests : IDisposable
             INSERT INTO object_origins VALUES (2, 1, 5);
             INSERT INTO user VALUES ('CreatorAlpha', '01020304', 5000, 10, 20, 30);
             INSERT INTO user VALUES ('CreatorBeta', '01020304', 1000, 1, 2, 3);
+            -- Level whose name matches CreatorAlpha's handle but is authored by someone else.
+            INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon)
+            VALUES (601, 'ImpostorCreator', 'CreatorAlpha', 0, 1700000010, 'Handle-named level by another author', '0601', '01020304');
+            INSERT INTO slot_fts (id, name, npHandle, description) VALUES (601, 'CreatorAlpha', 'ImpostorCreator', 'Handle-named level by another author');
+            -- A different creator whose handle shares the CreatorAlpha prefix.
+            INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon)
+            VALUES (602, 'CreatorAlpha2', 'Alpha Lookalike', 0, 1700000011, 'Prefix-sharing creator level', '0602', '01020304');
+            INSERT INTO slot_fts (id, name, npHandle, description) VALUES (602, 'Alpha Lookalike', 'CreatorAlpha2', 'Prefix-sharing creator level');
             """;
         extra.ExecuteNonQuery();
 
@@ -327,6 +335,62 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchLevelsAsync_SearchByCreator_MatchesNpHandleStrictly()
+    {
+        using var db = new DatabaseService(_dbPath);
+
+        // FTS-token-splitting lookalikes: "CreatorAlpha_2" tokenizes to
+        // creatoralpha/_2 and "CreatorAlpha Beta" to creatoralpha/beta, so the
+        // slot_fts pre-filter '{npHandle} : ("creatoralpha")' matches both even
+        // though neither equals the searched handle. The strict
+        // s.npHandle = @creatorHandle COLLATE NOCASE check must exclude them.
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var ins = conn.CreateCommand();
+            ins.CommandText = """
+                INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, heartCount, icon)
+                VALUES (903, 'CreatorAlpha_2', 'Underscore Split Lookalike', 0, 1700000012, 'FTS underscore-split candidate', 500, '0903'),
+                       (904, 'CreatorAlpha Beta', 'Space Split Lookalike', 0, 1700000013, 'FTS space-split candidate', 400, '0904');
+                INSERT INTO slot_fts (id, name, npHandle, description)
+                VALUES (903, 'Underscore Split Lookalike', 'CreatorAlpha_2', 'FTS underscore-split candidate'),
+                       (904, 'Space Split Lookalike', 'CreatorAlpha Beta', 'FTS space-split candidate');
+                """;
+            ins.ExecuteNonQuery();
+
+            // Confirm the FTS pre-filter really does pull these rows in as candidates.
+            using var chk = conn.CreateCommand();
+            chk.CommandText = """SELECT count(*) FROM slot_fts WHERE slot_fts MATCH '{npHandle} : ("creatoralpha")'""";
+            Assert.True(Convert.ToInt64(chk.ExecuteScalar()) >= 2);
+        }
+
+        // searchByCreator must match npHandle directly: levels merely named/titled
+        // "CreatorAlpha" by other authors, creators sharing the prefix
+        // (CreatorAlpha2), and FTS-token lookalikes ('CreatorAlpha_2',
+        // 'CreatorAlpha Beta') must not leak into the results.
+        var results = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            "creatoralpha", exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "1000",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(),
+            new AdvancedSearchCriteria(), searchByCreator: true))
+        {
+            results.Add(lvl);
+        }
+
+        Assert.NotEmpty(results);
+        Assert.All(results, lvl => Assert.Equal("CreatorAlpha", lvl.Creator));
+
+        // The 300 even-ids authored by CreatorAlpha (i % 2 == 0); nothing else.
+        var ids = results.Select(x => x.Id).OrderBy(x => x).ToList();
+        Assert.Equal(Enumerable.Range(1, 600).Where(i => i % 2 == 0).Select(i => (long)i).ToList(), ids);
+        Assert.DoesNotContain(601L, ids); // impostor level named 'CreatorAlpha' by ImpostorCreator
+        Assert.DoesNotContain(602L, ids); // 'CreatorAlpha2' does not equal the handle
+        Assert.DoesNotContain(903L, ids); // 'CreatorAlpha_2' matches FTS but fails exact equality
+        Assert.DoesNotContain(904L, ids); // 'CreatorAlpha Beta' matches FTS but fails exact equality
+    }
+
+    [Fact]
     public async Task SearchLevelsAsync_RandomSingleWithCSharpFiltering_DoesNotCutCandidatesAtSqlLimit()
     {
         using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
@@ -341,7 +405,7 @@ public class DatabaseServiceTests : IDisposable
             insFts.Transaction = tx;
             insFts.CommandText = "INSERT INTO slot_fts (id, name, npHandle) VALUES (@id, @name, 'CreatorAlpha');";
 
-            // 20,005 recent high-heart rows that fail a PublishedBefore date filter in C#,
+        // 20,005 recent high-heart rows that fail a PublishedBefore date filter in C#,
             // plus 3 matching old rows far below them in hearts order. The old SQL-side
             // LIMIT 20000 would have discarded every match before C# filtering ran.
             // Timestamps are Unix seconds; 1104537600 is 2005-01-01, before the 2010 cutoff.
