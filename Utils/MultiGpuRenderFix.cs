@@ -28,6 +28,7 @@ namespace LbpArchiveToolkit.Utils
             if (!HookedWindows.TryAdd(window, new object())) return;
 
             IntPtr lastMonitor = IntPtr.Zero;
+            RenderMode? lastDesiredMode = null;
 
             void UpdateRenderMode()
             {
@@ -36,20 +37,29 @@ namespace LbpArchiveToolkit.Utils
                     var handle = new WindowInteropHelper(window).Handle;
                     if (handle == IntPtr.Zero) return;
 
-                    IntPtr hMonitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
-                    if (hMonitor == IntPtr.Zero || hMonitor == lastMonitor) return;
-                    lastMonitor = hMonitor;
-
-                    if (PresentationSource.FromVisual(window) is not HwndSource hwndSource ||
+                    if ((PresentationSource.FromVisual(window) as HwndSource ?? HwndSource.FromHwnd(handle)) is not HwndSource hwndSource ||
                         hwndSource.IsDisposed ||
                         hwndSource.CompositionTarget is not HwndTarget hwndTarget)
                     {
                         return;
                     }
 
-                    RenderMode desiredMode = ShouldUseSoftwareRendering(hMonitor)
-                        ? RenderMode.SoftwareOnly
-                        : RenderMode.Default;
+                    IntPtr hMonitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+                    if (hMonitor == IntPtr.Zero) return;
+
+                    RenderMode desiredMode;
+                    if (hMonitor == lastMonitor && lastDesiredMode.HasValue)
+                    {
+                        desiredMode = lastDesiredMode.Value;
+                    }
+                    else
+                    {
+                        desiredMode = ShouldUseSoftwareRendering(hMonitor)
+                            ? RenderMode.SoftwareOnly
+                            : RenderMode.Default;
+                        lastMonitor = hMonitor;
+                        lastDesiredMode = desiredMode;
+                    }
 
                     if (hwndTarget.RenderMode != desiredMode)
                     {
@@ -63,17 +73,20 @@ namespace LbpArchiveToolkit.Utils
             }
 
             void OnSourceInitialized(object? s, EventArgs e) => UpdateRenderMode();
+            void OnLoaded(object? s, RoutedEventArgs e) => UpdateRenderMode();
             void OnLocationChanged(object? s, EventArgs e) => UpdateRenderMode();
             void OnSizeChanged(object? s, SizeChangedEventArgs e) => UpdateRenderMode();
             void OnClosed(object? s, EventArgs e)
             {
                 window.SourceInitialized -= OnSourceInitialized;
+                window.Loaded -= OnLoaded;
                 window.LocationChanged -= OnLocationChanged;
                 window.SizeChanged -= OnSizeChanged;
                 window.Closed -= OnClosed;
             }
 
             window.SourceInitialized += OnSourceInitialized;
+            window.Loaded += OnLoaded;
             window.LocationChanged += OnLocationChanged;
             window.SizeChanged += OnSizeChanged;
             window.Closed += OnClosed;
