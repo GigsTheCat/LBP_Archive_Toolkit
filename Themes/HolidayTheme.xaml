@@ -1,0 +1,182 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:themes="clr-namespace:LbpArchiveToolkit.Themes"
+                    xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                    mc:Ignorable="po">
+
+    <!-- ========================================================= -->
+    <!-- 1. ANIMATED HOLIDAY SNOWFALL & FAIRY LIGHTS BACKDROP      -->
+    <!-- ========================================================= -->
+
+    <ControlTemplate x:Key="AnimatedBgTemplate" TargetType="ContentControl">
+        <themes:HolidayBackground />
+    </ControlTemplate>
+
+    <!-- Deep Winter Midnight Sky & Evergreen Backdrop -->
+    <LinearGradientBrush x:Key="BgPrimary" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#0B1E2B" Offset="0.0"/>
+        <GradientStop Color="#09161D" Offset="0.55"/>
+        <GradientStop Color="#061013" Offset="1.0"/>
+    </LinearGradientBrush>
+
+    <!-- Opaque Frosted Pine Panels (avoids full-card alpha/shader recomposition over animated snow) -->
+    <SolidColorBrush x:Key="BgCard" Color="#13242B" po:Freeze="True"/>
+    <SolidColorBrush x:Key="BgCardDarker" Color="#0B161B" po:Freeze="True"/>
+
+    <!-- Crisp Snow & Winter Mist Typography -->
+    <SolidColorBrush x:Key="FgPrimary" Color="#F8FAFC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="FgSecondary" Color="#A8DADC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="BorderSubtle" Color="#2B515C" po:Freeze="True"/>
+
+    <!-- Festive Holiday Gradients (Matched to button text contrasts) -->
+    <!-- Champagne New Year Gold (paired with #4A2600 text on BtnSearch) -->
+    <LinearGradientBrush x:Key="LbpOrange" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#FFE082" Offset="0"/>
+        <GradientStop Color="#E5A100" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- Holly Berry Crimson (paired with white text) -->
+    <LinearGradientBrush x:Key="LbpPink" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#FF3355" Offset="0"/>
+        <GradientStop Color="#AD1438" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- Winter Frost Ice Cyan (paired with #002D3D text on BtnActionBlue) -->
+    <LinearGradientBrush x:Key="LbpCyan" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#8CEBFF" Offset="0"/>
+        <GradientStop Color="#22A8DF" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- Festive Evergreen Pine (paired with #003D2A text on BtnExtract) -->
+    <LinearGradientBrush x:Key="LbpEmerald" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#5DF2B2" Offset="0"/>
+        <GradientStop Color="#159A62" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- ========================================================= -->
+    <!-- 2. HOLIDAY POPIT CARD & BAUBLE BUTTON STYLES              -->
+    <!-- ========================================================= -->
+
+    <!-- Frosted Holiday Popit Card with Golden Star Ornaments (no shader BlurEffect to avoid layered-window offscreen churn) -->
+    <Style x:Key="PopitCard" TargetType="ContentControl">
+        <Setter Property="Background" Value="{DynamicResource BgCard}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContentControl">
+                    <Grid Margin="12">
+                        <!-- Layered Vector Drop Shadow (no BlurEffect scratch buffer) -->
+                        <Border CornerRadius="18" Background="#1A000000" Margin="0,5,-2,-7"/>
+                        <Border CornerRadius="17" Background="#2E000000" Margin="1,3,-1,-4"/>
+
+                        <!-- Main Frosted Pine Card Body with Gold-to-Ice Rim -->
+                        <Border Background="{TemplateBinding Background}"
+                                BorderThickness="1"
+                                CornerRadius="16">
+                            <Border.BorderBrush>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                    <GradientStop Color="#FFD166" Offset="0.0"/>
+                                    <GradientStop Color="#2B515C" Offset="0.5"/>
+                                    <GradientStop Color="#66E3FF" Offset="1.0"/>
+                                </LinearGradientBrush>
+                            </Border.BorderBrush>
+
+                            <Grid>
+                                <!-- Subtle Diagonal Frost Sheen -->
+                                <Border CornerRadius="15" Margin="1" Opacity="0.05">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                            <GradientStop Color="#FFFFFF" Offset="0"/>
+                                            <GradientStop Color="Transparent" Offset="0.42"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+
+                                <ContentPresenter Margin="{TemplateBinding Padding}"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- 8-Point Golden Holiday Star Ornaments in Corners -->
+                        <Grid HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-6,-6,0,0">
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="#45E5A100" Width="24" Height="24" Margin="-2" Stretch="Fill"/>
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="{DynamicResource LbpOrange}" Stroke="#FFF8E1" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
+                        </Grid>
+
+                        <Grid HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0">
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="#45E5A100" Width="24" Height="24" Margin="-2" Stretch="Fill"/>
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="{DynamicResource LbpOrange}" Stroke="#FFF8E1" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
+                        </Grid>
+
+                        <Grid HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-6,0,0,-6">
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="#45E5A100" Width="24" Height="24" Margin="-2" Stretch="Fill"/>
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="{DynamicResource LbpOrange}" Stroke="#FFF8E1" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
+                        </Grid>
+
+                        <Grid HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-6,-6">
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="#45E5A100" Width="24" Height="24" Margin="-2" Stretch="Fill"/>
+                            <Path Data="M 10.0,1.0 L 10.9,7.8 L 14.6,5.4 L 12.2,9.1 L 19.0,10.0 L 12.2,10.9 L 14.6,14.6 L 10.9,12.2 L 10.0,19.0 L 9.1,12.2 L 5.4,14.6 L 7.8,10.9 L 1.0,10.0 L 7.8,9.1 L 5.4,5.4 L 9.1,7.8 Z" Fill="{DynamicResource LbpOrange}" Stroke="#FFF8E1" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
+                        </Grid>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Glossy Ornament Bubble Buttons -->
+    <Style x:Key="BubbleButton" TargetType="Button">
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="Padding" Value="16,8"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="BorderBrush" Value="#45FFFFFF"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid>
+                        <Border x:Name="shadow" Background="#3A000000" CornerRadius="16" Margin="0,3,0,-3"/>
+
+                        <Border x:Name="bgBorder" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="16" RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
+
+                            <Grid>
+                                <Border CornerRadius="15,15,4,4" Margin="1" Height="14" VerticalAlignment="Top">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#70FFFFFF" Offset="0"/>
+                                            <GradientStop Color="#05FFFFFF" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="bgBorder" Property="RenderTransform">
+                                <Setter.Value><ScaleTransform ScaleX="1.03" ScaleY="1.03"/></Setter.Value>
+                            </Setter>
+                            <Setter TargetName="shadow" Property="Margin" Value="0,4,0,-4"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="bgBorder" Property="RenderTransform">
+                                <Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value>
+                            </Setter>
+                            <Setter TargetName="shadow" Property="Margin" Value="0,1,0,-1"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+</ResourceDictionary>

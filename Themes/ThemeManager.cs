@@ -13,6 +13,7 @@ namespace LbpArchiveToolkit.Themes
             { "CraftTheme", "Craft Theme" },
             { "SapphireTheme", "Sapphire Sparkles" },
             { "AuroraTheme", "Aurora Theme" },
+            { "HolidayTheme", "Holiday Snowfall" },
             { "OfficeTheme", "Modern Office" }
         };
 

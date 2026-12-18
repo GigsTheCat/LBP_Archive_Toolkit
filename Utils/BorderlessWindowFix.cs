@@ -8,6 +8,8 @@ namespace LbpArchiveToolkit.Utils
     {
         public static void Apply(Window window)
         {
+            MultiGpuRenderFix.EnsureApplied(window);
+
             HwndSource? hwndSource = null;
             HwndSourceHook? hook = null;
 

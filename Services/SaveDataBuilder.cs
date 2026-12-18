@@ -272,7 +272,11 @@ namespace LbpArchiveToolkit.Services
             else
             {
                 // Leftover PS4 metadata would make ReadSaveArchive treat the folder as a PS4 save.
-                TryDeleteQuietly(() => Directory.Delete(Path.Combine(bkpPath, "sce_sys"), true));
+                string sceSysDir = Path.Combine(bkpPath, "sce_sys");
+                if (Directory.Exists(sceSysDir))
+                {
+                    TryDeleteQuietly(() => Directory.Delete(sceSysDir, true));
+                }
             }
         }
 
