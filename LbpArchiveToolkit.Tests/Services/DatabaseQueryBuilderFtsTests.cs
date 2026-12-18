@@ -576,4 +576,138 @@ public class DatabaseQueryBuilderFtsTests
         Assert.Contains("npHandle = @creatorHandle COLLATE NOCASE", plan.Sql);
         Assert.Equal("---", plan.Parameters.Single(p => p.ParameterName == "@creatorHandle").Value as string);
     }
+
+    private static long SingleMatchedId(LevelSearchQueryPlan plan, SqliteConnection conn)
+    {
+        using var execCmd = conn.CreateCommand();
+        execCmd.CommandText = plan.Sql;
+        foreach (var p in plan.Parameters)
+            execCmd.Parameters.Add(p);
+
+        long id = -1;
+        bool seenSecond = false;
+        using (var reader = execCmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                if (id != -1) seenSecond = true;
+                id = reader.GetInt64(0);
+            }
+        }
+
+        Assert.False(seenSecond); // exactly one row must match
+        return id;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildLevelSearchQuery_NonFtsSearchCondition_EscapesLikeWildcards(bool exact)
+    {
+        // Without slot_fts the keyword search uses raw LIKE columns; '_' and '%' in the
+        // keyword must match literally instead of acting as single-character/any wildcards.
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT, description TEXT);
+                INSERT INTO slot (id, npHandle, name, description) VALUES
+                    (1, 'user_1', 'user_1 Level', 'built by user_1'),
+                    (2, 'userA1', 'userA1 Level', 'built by userA1'),
+                    (3, 'creator', '100% Done', 'a percent level'),
+                    (4, 'creator', '1000 Done', 'a thousand level');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.False(schema.HasFtsTable);
+        Assert.Equal("description", schema.ColDesc);
+
+        var plan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "user_1", exact: exact, searchDesc: true,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        // Only the literal 'user_1' slot matches; an unescaped '_' would also match 'userA1'.
+        Assert.Equal(1, SingleMatchedId(plan, conn));
+
+        var percentPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "100%", exact: exact, searchDesc: true,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: false, randomSingle: false);
+
+        // Only the literal '100% Done' slot matches; an unescaped '%' would also match '1000 Done'.
+        Assert.Equal(3, SingleMatchedId(percentPlan, conn));
+
+        conn.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildLevelSearchQuery_NonFtsContributorSearch_EscapesLikeWildcards(bool exact)
+    {
+        // level_contributors / object_contributors without their FTS tables fall back to
+        // LIKE subqueries; wildcards in the keyword must match literally.
+        var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TABLE slot (id INTEGER PRIMARY KEY, npHandle TEXT, name TEXT);
+                CREATE TABLE level_contributors (slot_id INTEGER, npHandle TEXT);
+                CREATE TABLE object_contributors (slot_id INTEGER, npHandle TEXT);
+                INSERT INTO slot (id, npHandle, name) VALUES (1, 'Creator', 'Contrib Level'), (2, 'Other', 'Other Level');
+                INSERT INTO level_contributors VALUES (1, 'user_1'), (2, 'userA1');
+                INSERT INTO object_contributors VALUES (1, '100%'), (2, '1000');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var schema = new DatabaseSchemaInfo();
+        schema.Resolve(conn);
+        Assert.True(schema.HasContribsTable);
+        Assert.False(schema.HasContribFtsTable);
+        Assert.True(schema.HasObjectContribsTable);
+        Assert.False(schema.HasObjectContribFtsTable);
+
+        var contribPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "user_1", exact: exact, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: true, searchObjects: false, randomSingle: false);
+
+        Assert.Contains("level_contributors", contribPlan.Sql);
+        Assert.Contains("ESCAPE", contribPlan.Sql);
+        Assert.Equal(1, SingleMatchedId(contribPlan, conn));
+
+        var objectPlan = DatabaseQueryBuilder.BuildLevelSearchQuery(
+            schema, "100%", exact: exact, searchDesc: false,
+            gameFilter: 0, genreFilter: null, limitFilter: null,
+            advanced: new AdvancedSearchCriteria(),
+            searchById: false, isHashSearch: false,
+            searchContributions: false, searchObjects: true, randomSingle: false);
+
+        Assert.Contains("object_contributors", objectPlan.Sql);
+        Assert.Contains("ESCAPE", objectPlan.Sql);
+        Assert.Equal(1, SingleMatchedId(objectPlan, conn));
+
+        conn.Dispose();
+    }
+
+    [Fact]
+    public void EscapeLike_EscapesBackslashPercentAndUnderscore()
+    {
+        Assert.Equal(@"a\\b\%c\_d", DatabaseQueryBuilder.EscapeLike(@"a\b%c_d"));
+    }
 }

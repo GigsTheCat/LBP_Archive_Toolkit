@@ -607,6 +607,35 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchUsersAsync_NonExact_EscapesLikeWildcards()
+    {
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO user VALUES ('S_per', '01020304', 98, 0, 0, 0);
+                INSERT INTO user VALUES ('S1per', '01020304', 97, 0, 0, 0);
+                INSERT INTO user VALUES ('A%B', '01020304', 96, 0, 0, 0);
+                INSERT INTO user VALUES ('AXXB', '01020304', 95, 0, 0, 0);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var db = new DatabaseService(_dbPath);
+
+        // A literal '_' in the keyword must not act as a single-character wildcard:
+        // only 'S_per' matches, not 'S1per' (unescaped '%S_p%' would match it).
+        var underscoreResults = await db.SearchUsersAsync("S_p", exact: false, "10");
+        Assert.Equal("S_per", Assert.Single(underscoreResults).NpHandle);
+
+        // A literal '%' must not act as an any-string wildcard: only 'A%B' matches,
+        // not 'AXXB' (unescaped '%A%B%' would match it).
+        var percentResults = await db.SearchUsersAsync("A%B", exact: false, "10");
+        Assert.Equal("A%B", Assert.Single(percentResults).NpHandle);
+    }
+
+    [Fact]
     public async Task GetAutocompleteSuggestionsAsync_FtsPunctuationOnlyPrefix_ReturnsEmptyWithoutThrowing()
     {
         using var db = new DatabaseService(_dbPath);

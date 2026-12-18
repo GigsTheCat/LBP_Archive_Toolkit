@@ -315,10 +315,16 @@ namespace LbpArchiveToolkit.ViewModels
             get;
             set
             {
-                SetProperty(ref field, value);
-                OnPropertyChanged(nameof(IsSearchButtonVisible));
-                OnPropertyChanged(nameof(IsSurpriseButtonVisible));
-                OnPropertyChanged(nameof(IsCancelButtonVisible));
+                if (SetProperty(ref field, value))
+                {
+                    OnPropertyChanged(nameof(IsSearchButtonVisible));
+                    OnPropertyChanged(nameof(IsSurpriseButtonVisible));
+                    OnPropertyChanged(nameof(IsCancelButtonVisible));
+                    // Back/Forward availability depends on IsSearching; refresh them so the
+                    // arrows grey out while a search (or its cancellation) is settling.
+                    (BackCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+                    (ForwardCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+                }
             }
         }
         public bool IsSearchButtonVisible => !IsSearching;

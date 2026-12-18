@@ -71,6 +71,11 @@ namespace LbpArchiveToolkit.Services
             });
         }
 
+        // Escapes LIKE wildcards (\, %, _) so user input matches literally.
+        // Note: ESCAPE '\' applies per LIKE expression, so every LIKE clause needs its own ESCAPE '\\'.
+        internal static string EscapeLike(string value) =>
+            value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
         private static string BuildCreatorFtsPhrase(string handle)
         {
             // Replace FTS syntax characters with spaces rather than deleting them so
@@ -682,8 +687,8 @@ namespace LbpArchiveToolkit.Services
         {
             if (exact)
             {
-                query.Append($"s.id IN (SELECT slot_id FROM {table} WHERE npHandle LIKE @k{paramTag}) ");
-                parameters.Add(new SqliteParameter($"@k{paramTag}", $"%{keyword}%"));
+                query.Append($"s.id IN (SELECT slot_id FROM {table} WHERE npHandle LIKE @k{paramTag} ESCAPE '\\') ");
+                parameters.Add(new SqliteParameter($"@k{paramTag}", $"%{EscapeLike(keyword)}%"));
             }
             else
             {
@@ -691,8 +696,8 @@ namespace LbpArchiveToolkit.Services
                 var conds = new List<string>(words.Length);
                 for (int i = 0; i < words.Length; i++)
                 {
-                    conds.Add($"npHandle LIKE @w{paramTag}{i}");
-                    parameters.Add(new SqliteParameter($"@w{paramTag}{i}", $"%{words[i]}%"));
+                    conds.Add($"npHandle LIKE @w{paramTag}{i} ESCAPE '\\'");
+                    parameters.Add(new SqliteParameter($"@w{paramTag}{i}", $"%{EscapeLike(words[i])}%"));
                 }
                 query.Append($"s.id IN (SELECT slot_id FROM {table} WHERE " + string.Join(" AND ", conds) + ") ");
             }
@@ -704,9 +709,9 @@ namespace LbpArchiveToolkit.Services
 
             if (exact)
             {
-                string cond = hasDesc ? $"(name LIKE @k OR npHandle LIKE @k OR {colDesc} LIKE @k)" : "(name LIKE @k OR npHandle LIKE @k)";
+                string cond = hasDesc ? $"(name LIKE @k ESCAPE '\\' OR npHandle LIKE @k ESCAPE '\\' OR {colDesc} LIKE @k ESCAPE '\\')" : "(name LIKE @k ESCAPE '\\' OR npHandle LIKE @k ESCAPE '\\')";
                 query.Append(cond);
-                parameters.Add(new SqliteParameter("@k", $"%{keyword}%"));
+                parameters.Add(new SqliteParameter("@k", $"%{EscapeLike(keyword)}%"));
             }
             else
             {
@@ -715,8 +720,8 @@ namespace LbpArchiveToolkit.Services
 
                 for (int i = 0; i < words.Length; i++)
                 {
-                    conds.Add(hasDesc ? $"(name LIKE @w{i} OR npHandle LIKE @w{i} OR {colDesc} LIKE @w{i})" : $"(name LIKE @w{i} OR npHandle LIKE @w{i})");
-                    parameters.Add(new SqliteParameter($"@w{i}", $"%{words[i]}%"));
+                    conds.Add(hasDesc ? $"(name LIKE @w{i} ESCAPE '\\' OR npHandle LIKE @w{i} ESCAPE '\\' OR {colDesc} LIKE @w{i} ESCAPE '\\')" : $"(name LIKE @w{i} ESCAPE '\\' OR npHandle LIKE @w{i} ESCAPE '\\')");
+                    parameters.Add(new SqliteParameter($"@w{i}", $"%{EscapeLike(words[i])}%"));
                 }
 
                 query.Append(string.Join(" AND ", conds));

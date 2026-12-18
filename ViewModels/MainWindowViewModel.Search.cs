@@ -14,7 +14,7 @@ namespace LbpArchiveToolkit.ViewModels
 {
     public partial class MainWindowViewModel
     {
-        private async Task SearchAsync()
+        private async Task SearchAsync(bool pushHistory = true)
         {
             if (IsExtracting) return; // block concurrent searches during the pre-dialog batch-download window
             string keyword = SearchText?.Trim() ?? "";
@@ -54,21 +54,32 @@ namespace LbpArchiveToolkit.ViewModels
             IsProgressVisible = true;
             IsProgressIndeterminate = true;
 
-            var current = _currentSearch;
-            if (current != null)
+            if (pushHistory)
             {
-                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5 || current.SearchTypeIndex == 6)
-                    current.SelectedItem = SelectedLevel;
-                else
-                    current.SelectedUser = SelectedUser;
+                var current = _currentSearch is { } outgoing ? CloneSearchState(outgoing) : null;
+                if (current != null)
+                {
+                    if (current.SearchTypeIndex != 1)
+                        current.SelectedItem = SelectedLevel;
+                    else
+                        current.SelectedUser = SelectedUser;
 
-                PushToHistory(_searchHistory, current);
+                    PushToHistory(_searchHistory, current);
+                }
             }
 
             ResultsList.Clear();
             UserResultsList = new List<UserItem>();
             _forwardHistory.Clear();
             InvalidateCommands();
+
+            // Point _currentSearch at Search B immediately, so that navigating or cancelling
+            // while this search is in flight pushes Search B onto the forward history
+            // without duplicating (or losing) Search A, which was just pushed above.
+            _currentSearch = CreateSearchState(
+                keyword,
+                SearchTypeIndex == 1 ? null : SelectedGenre,
+                SearchTypeIndex == 1 ? 1 : SearchTypeIndex);
 
             var searchCts = ReplaceCts(ref _searchCts);
             var searchToken = searchCts.Token;
@@ -94,40 +105,8 @@ namespace LbpArchiveToolkit.ViewModels
                     if (!IsStillCurrentSearch()) return;
                     SelectedLevel = ResultsList.FirstOrDefault();
 
-                    _currentSearch = new SearchState
-                    {
-                        SearchText = keyword, SearchTypeIndex = SearchTypeIndex, GameIndex = GameIndex,
-                        Genre = genreFilter ?? "All Genres", LimitIndex = LimitIndex, Exact = ExactMatch,
-                        SearchDesc = SearchDesc,
-                        AdvancedCriteria = new AdvancedSearchCriteria
-                        {
-                            MinHearts = _advancedCriteria.MinHearts, MinPlays = _advancedCriteria.MinPlays,
-                            MinHeartPercentage = _advancedCriteria.MinHeartPercentage,
-                            MinYayPercentage = _advancedCriteria.MinYayPercentage,
-                            MinClearPercentage = _advancedCriteria.MinClearPercentage,
-                            MaxClearPercentage = _advancedCriteria.MaxClearPercentage,
-                            IsTeamPick = _advancedCriteria.IsTeamPick,
-                            RequireLocked = _advancedCriteria.RequireLocked,
-                            RequireSubLevel = _advancedCriteria.RequireSubLevel,
-                            RequireShareable = _advancedCriteria.RequireShareable,
-                            RequiredLabels = _advancedCriteria.RequiredLabels.Count > 0 ? new List<string>(_advancedCriteria.RequiredLabels) : [],
-                            RequiredTags = _advancedCriteria.RequiredTags.Count > 0 ? new List<string>(_advancedCriteria.RequiredTags) : [],
-                            LabelMatchMode = _advancedCriteria.LabelMatchMode,
-                            ExcludedLabels = _advancedCriteria.ExcludedLabels.Count > 0 ? new List<string>(_advancedCriteria.ExcludedLabels) : [],
-                            ExcludedTags = _advancedCriteria.ExcludedTags.Count > 0 ? new List<string>(_advancedCriteria.ExcludedTags) : [],
-                            ExcludedCreators = _advancedCriteria.ExcludedCreators,
-                            ExcludedContributors = _advancedCriteria.ExcludedContributors,
-                            ExcludedObjectContributors = _advancedCriteria.ExcludedObjectContributors,
-                            PublishedBefore = _advancedCriteria.PublishedBefore,
-                            PublishedAfter = _advancedCriteria.PublishedAfter,
-                            ExcludeTeamPick = _advancedCriteria.ExcludeTeamPick,
-                            ExcludeLocked = _advancedCriteria.ExcludeLocked,
-                            ExcludeSubLevels = _advancedCriteria.ExcludeSubLevels,
-                            ExcludeShareable = _advancedCriteria.ExcludeShareable,
-                            MaxHearts = _advancedCriteria.MaxHearts,
-                            MaxPlays = _advancedCriteria.MaxPlays
-                            }
-                        };
+                    // _currentSearch was created upfront; only the selection needs a refresh.
+                    _currentSearch.SelectedItem = SelectedLevel;
                 }
                  else
                 {
@@ -135,18 +114,17 @@ namespace LbpArchiveToolkit.ViewModels
                     if (!IsStillCurrentSearch()) return;
                     if (UserResultsList.Count > 0) SelectedUser = UserResultsList[0];
 
-                    _currentSearch = new SearchState
-                    {
-                        SearchText = keyword, SearchTypeIndex = 1, LimitIndex = LimitIndex, Exact = ExactMatch,
-                        AdvancedCriteria = new AdvancedSearchCriteria()
-                    };
+                    // _currentSearch already represents creator search B; record the selection.
+                    _currentSearch.SelectedUser = SelectedUser;
                 }
             }
             catch (FileNotFoundException)
             {
                 if (HandleMissingDatabase())
                 {
-                    _ = SearchAsync();
+                    // The internal retry must not push Search B onto the history stack —
+                    // it is already the active _currentSearch.
+                    _ = SearchAsync(pushHistory: false);
                     return;
                 }
                 if (!IsStillCurrentSearch()) return;
@@ -175,7 +153,7 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task SurpriseMeAsync()
+        private async Task SurpriseMeAsync(bool pushHistory = true)
         {
             if (IsExtracting) return;
             IsSearching = true;
@@ -183,21 +161,31 @@ namespace LbpArchiveToolkit.ViewModels
             IsProgressVisible = true;
             IsProgressIndeterminate = true;
 
-            var current = _currentSearch;
-            if (current != null)
+            if (pushHistory)
             {
-                if (current.SearchTypeIndex == 0 || current.SearchTypeIndex == 2 || current.SearchTypeIndex == 3 || current.SearchTypeIndex == 4 || current.SearchTypeIndex == 5 || current.SearchTypeIndex == 6)
-                    current.SelectedItem = SelectedLevel;
-                else
-                    current.SelectedUser = SelectedUser;
+                var current = _currentSearch is { } outgoing ? CloneSearchState(outgoing) : null;
+                if (current != null)
+                {
+                    if (current.SearchTypeIndex != 1)
+                        current.SelectedItem = SelectedLevel;
+                    else
+                        current.SelectedUser = SelectedUser;
 
-                PushToHistory(_searchHistory, current);
+                    PushToHistory(_searchHistory, current);
+                }
             }
 
             ResultsList.Clear();
             UserResultsList = new List<UserItem>();
             _forwardHistory.Clear();
             InvalidateCommands();
+
+            // Point _currentSearch at the surprise search upfront so cancelling or
+            // navigating mid-search cannot duplicate Search A in the histories.
+            _currentSearch = CreateSearchState(
+                SearchText?.Trim() ?? "",
+                SearchTypeIndex == 1 ? null : (SelectedGenre ?? "All Genres"),
+                SearchTypeIndex == 1 ? 1 : SearchTypeIndex);
 
             var searchCts = ReplaceCts(ref _searchCts);
             var searchToken = searchCts.Token;
@@ -248,42 +236,10 @@ namespace LbpArchiveToolkit.ViewModels
                         StatusText = "No levels matched the random search criteria.";
                     }
 
-                    _currentSearch = new SearchState
-                    {
-                        SearchText = keyword, SearchTypeIndex = SearchTypeIndex, GameIndex = GameIndex,
-                        Genre = genreFilter ?? "All Genres", LimitIndex = LimitIndex, Exact = ExactMatch,
-                        SearchDesc = SearchDesc,
-                        SelectedItem = SelectedLevel,
-                        IsSurpriseMe = true,
-                        AdvancedCriteria = new AdvancedSearchCriteria
-                        {
-                            MinHearts = _advancedCriteria.MinHearts, MinPlays = _advancedCriteria.MinPlays,
-                            MinHeartPercentage = _advancedCriteria.MinHeartPercentage,
-                            MinYayPercentage = _advancedCriteria.MinYayPercentage,
-                            MinClearPercentage = _advancedCriteria.MinClearPercentage,
-                            MaxClearPercentage = _advancedCriteria.MaxClearPercentage,
-                            IsTeamPick = _advancedCriteria.IsTeamPick,
-                            RequireLocked = _advancedCriteria.RequireLocked,
-                            RequireSubLevel = _advancedCriteria.RequireSubLevel,
-                            RequireShareable = _advancedCriteria.RequireShareable,
-                            RequiredLabels = _advancedCriteria.RequiredLabels.Count > 0 ? new List<string>(_advancedCriteria.RequiredLabels) : [],
-                            RequiredTags = _advancedCriteria.RequiredTags.Count > 0 ? new List<string>(_advancedCriteria.RequiredTags) : [],
-                            LabelMatchMode = _advancedCriteria.LabelMatchMode,
-                            ExcludedLabels = _advancedCriteria.ExcludedLabels.Count > 0 ? new List<string>(_advancedCriteria.ExcludedLabels) : [],
-                            ExcludedTags = _advancedCriteria.ExcludedTags.Count > 0 ? new List<string>(_advancedCriteria.ExcludedTags) : [],
-                            ExcludedCreators = _advancedCriteria.ExcludedCreators,
-                            ExcludedContributors = _advancedCriteria.ExcludedContributors,
-                            ExcludedObjectContributors = _advancedCriteria.ExcludedObjectContributors,
-                            PublishedBefore = _advancedCriteria.PublishedBefore,
-                            PublishedAfter = _advancedCriteria.PublishedAfter,
-                            ExcludeTeamPick = _advancedCriteria.ExcludeTeamPick,
-                            ExcludeLocked = _advancedCriteria.ExcludeLocked,
-                            ExcludeSubLevels = _advancedCriteria.ExcludeSubLevels,
-                            ExcludeShareable = _advancedCriteria.ExcludeShareable,
-                            MaxHearts = _advancedCriteria.MaxHearts,
-                            MaxPlays = _advancedCriteria.MaxPlays
-                        }
-                    };
+                    // _currentSearch was created upfront; mark it as a surprise search
+                    // and record the randomly chosen level.
+                    _currentSearch.SelectedItem = SelectedLevel;
+                    _currentSearch.IsSurpriseMe = true;
                 }
                 else if (SearchTypeIndex == 1)
                 {
@@ -296,20 +252,17 @@ namespace LbpArchiveToolkit.ViewModels
                     else
                         StatusText = "Surprise! Found a random creator.";
 
-                    _currentSearch = new SearchState
-                    {
-                        SearchText = keyword, SearchTypeIndex = 1, LimitIndex = LimitIndex, Exact = ExactMatch,
-                        SelectedUser = SelectedUser,
-                        IsSurpriseMe = true,
-                        AdvancedCriteria = new AdvancedSearchCriteria()
-                    };
+                    // _currentSearch already represents the surprise creator search; mark it.
+                    _currentSearch.SelectedUser = SelectedUser;
+                    _currentSearch.IsSurpriseMe = true;
                 }
             }
             catch (FileNotFoundException)
             {
                 if (HandleMissingDatabase())
                 {
-                    _ = SurpriseMeAsync();
+                    // Retry must not push the upfront-created surprise search onto history.
+                    _ = SurpriseMeAsync(pushHistory: false);
                     return;
                 }
                 if (!IsStillCurrentSearch()) return;
@@ -592,6 +545,11 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void NavigateBack()
         {
+            // Defensive guard: navigating mid-search would snapshot the in-flight Search B
+            // as the active state and corrupt the histories (Search B is already represented
+            // there via the upfront _currentSearch assignment, and it cancels/replaces B).
+            if (IsExtracting || IsSearching) return;
+
             if (_searchHistory.Count > 0 && _currentSearch != null)
             {
                 if (_currentSearch.SearchTypeIndex != 1) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
@@ -607,6 +565,9 @@ namespace LbpArchiveToolkit.ViewModels
 
         private void NavigateForward()
         {
+            // See NavigateBack: never navigate while a search (or extraction) is in flight.
+            if (IsExtracting || IsSearching) return;
+
             if (_forwardHistory.Count > 0 && _currentSearch != null)
             {
                 if (_currentSearch.SearchTypeIndex != 1) _currentSearch.SelectedItem = SelectedLevel; else _currentSearch.SelectedUser = SelectedUser;
@@ -619,6 +580,77 @@ namespace LbpArchiveToolkit.ViewModels
                 InvalidateCommands();
             }
         }
+
+        /// <summary>
+        /// Builds the SearchState snapshot for an outgoing search: clones the heavy fields so
+        /// later UI edits to the live properties can't mutate it, but shares the same
+        /// AdvancedSearchCriteria instance as the old code (SaveState/HistoryClone pattern).
+        /// </summary>
+        private SearchState CloneSearchState(SearchState source)
+        {
+            var clone = new SearchState
+            {
+                SearchText = source.SearchText,
+                SearchTypeIndex = source.SearchTypeIndex,
+                GameIndex = source.GameIndex,
+                AdvancedCriteria = source.AdvancedCriteria,
+                Genre = source.Genre,
+                LimitIndex = source.LimitIndex,
+                Exact = source.Exact,
+                SearchDesc = source.SearchDesc,
+                SelectedItem = source.SelectedItem,
+                SelectedUser = source.SelectedUser,
+                IsSurpriseMe = source.IsSurpriseMe
+            };
+            return clone;
+        }
+
+        /// <summary>
+        /// Builds a fresh SearchState snapshot for the search that is starting now, cloning the
+        /// live AdvancedSearchCriteria so later filter edits under the same instance cannot
+        /// change a snapshot that is already referenced by _currentSearch.
+        /// Pass genreFilter: null to leave the default "All Genres" (creator searches).
+        /// </summary>
+        private SearchState CreateSearchState(string keyword, string? genreFilter, int searchTypeIndex = 0) => new()
+        {
+            SearchText = keyword,
+            SearchTypeIndex = searchTypeIndex,
+            GameIndex = GameIndex,
+            Genre = genreFilter ?? "All Genres",
+            LimitIndex = LimitIndex,
+            Exact = ExactMatch,
+            SearchDesc = SearchDesc,
+            AdvancedCriteria = CloneAdvancedCriteria(_advancedCriteria)
+        };
+
+        private static AdvancedSearchCriteria CloneAdvancedCriteria(AdvancedSearchCriteria criteria) => new()
+        {
+            MinHearts = criteria.MinHearts, MinPlays = criteria.MinPlays,
+            MinHeartPercentage = criteria.MinHeartPercentage,
+            MinYayPercentage = criteria.MinYayPercentage,
+            MinClearPercentage = criteria.MinClearPercentage,
+            MaxClearPercentage = criteria.MaxClearPercentage,
+            IsTeamPick = criteria.IsTeamPick,
+            RequireLocked = criteria.RequireLocked,
+            RequireSubLevel = criteria.RequireSubLevel,
+            RequireShareable = criteria.RequireShareable,
+            RequiredLabels = criteria.RequiredLabels.Count > 0 ? new List<string>(criteria.RequiredLabels) : [],
+            RequiredTags = criteria.RequiredTags.Count > 0 ? new List<string>(criteria.RequiredTags) : [],
+            LabelMatchMode = criteria.LabelMatchMode,
+            ExcludedLabels = criteria.ExcludedLabels.Count > 0 ? new List<string>(criteria.ExcludedLabels) : [],
+            ExcludedTags = criteria.ExcludedTags.Count > 0 ? new List<string>(criteria.ExcludedTags) : [],
+            ExcludedCreators = criteria.ExcludedCreators,
+            ExcludedContributors = criteria.ExcludedContributors,
+            ExcludedObjectContributors = criteria.ExcludedObjectContributors,
+            PublishedBefore = criteria.PublishedBefore,
+            PublishedAfter = criteria.PublishedAfter,
+            ExcludeTeamPick = criteria.ExcludeTeamPick,
+            ExcludeLocked = criteria.ExcludeLocked,
+            ExcludeSubLevels = criteria.ExcludeSubLevels,
+            ExcludeShareable = criteria.ExcludeShareable,
+            MaxHearts = criteria.MaxHearts,
+            MaxPlays = criteria.MaxPlays
+        };
 
         private static void PushToHistory(List<SearchState> history, SearchState state)
         {

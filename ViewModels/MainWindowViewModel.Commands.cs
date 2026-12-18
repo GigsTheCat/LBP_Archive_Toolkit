@@ -140,8 +140,8 @@ namespace LbpArchiveToolkit.ViewModels
             }, _ => !IsExtracting, allowReentrancy: true, onError: ex => _viewService.Alert($"Search failed: {ex.Message}", "Error"));
             CancelSearchCommand = new RelayCommand(_ => { CancelCts(ref _searchCts); StatusText = "Cancelling search..."; });
             SurpriseMeCommand = new AsyncRelayCommand(_ => SurpriseMeAsync(), _ => !IsExtracting, allowReentrancy: true, onError: ex => _viewService.Alert($"Random search failed: {ex.Message}", "Error"));
-            BackCommand = new RelayCommand(_ => NavigateBack(), _ => !IsExtracting && _searchHistory.Count > 0);
-            ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => !IsExtracting && _forwardHistory.Count > 0);
+            BackCommand = new RelayCommand(_ => NavigateBack(), _ => !IsExtracting && !IsSearching && _searchHistory.Count > 0);
+            ForwardCommand = new RelayCommand(_ => NavigateForward(), _ => !IsExtracting && !IsSearching && _forwardHistory.Count > 0);
             
             OpenAdvancedSearchCommand = new RelayCommand(_ =>
             {

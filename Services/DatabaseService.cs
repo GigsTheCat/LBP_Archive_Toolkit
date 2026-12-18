@@ -298,8 +298,8 @@ namespace LbpArchiveToolkit.Services
                     var conds = new List<string>(words.Length);
                     for (int i = 0; i < words.Length; i++)
                     {
-                        conds.Add("npHandle LIKE @w" + i);
-                        parameters.Add(new SqliteParameter("@w" + i, $"%{words[i]}%"));
+                        conds.Add($"npHandle LIKE @w{i} ESCAPE '\\'");
+                        parameters.Add(new SqliteParameter($"@w{i}", $"%{DatabaseQueryBuilder.EscapeLike(words[i])}%"));
                     }
                     queryBuilder.Append("(" + string.Join(" AND ", conds) + ")");
                 }
@@ -382,7 +382,7 @@ namespace LbpArchiveToolkit.Services
             if (useLike)
             {
                 // Escape LIKE wildcards so literal % or _ in user input doesn't match everything.
-                string escaped = prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+                string escaped = DatabaseQueryBuilder.EscapeLike(prefix);
                 cmd.Parameters.AddWithValue("@prefix", escaped + "%");
             }
             else
