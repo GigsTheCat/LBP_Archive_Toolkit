@@ -27,6 +27,14 @@ namespace LbpArchiveToolkit.ViewModels
         public bool? IsLocked { get; set => SetProperty(ref field, value); }
         public bool? IsSubLevel { get; set => SetProperty(ref field, value); }
         public bool? IsShareable { get; set => SetProperty(ref field, value); }
+
+        // Lazily populated by one ReadSaveArchive scan on first selection; cached so
+        // re-selecting the same backup never re-reads the archive from disk.
+        public bool IsHealthChecked { get; set; }
+        public bool IsArchiveReadable { get; set; } = true;
+        public int AssetCount { get; set; }
+        public IReadOnlyList<string> MissingAssetHashes { get; set; } = Array.Empty<string>();
+        public string? HealthError { get; set; }
     }
 
     public class BackupManagerWindowViewModel : ViewModelBase
@@ -50,7 +58,13 @@ namespace LbpArchiveToolkit.ViewModels
             (DeleteCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (MoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ChangeDirCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (RepairCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
         }
+
+        // Health severity: 0 = neutral/checking, 1 = healthy, 2 = missing assets, 3 = unreadable.
+        public string HealthStatusText { get; set => SetProperty(ref field, value); } = "";
+        public int HealthSeverity { get; set => SetProperty(ref field, value); }
+        public bool CanRepair { get; set => SetProperty(ref field, value); }
 
         public string StatusText { get; set => SetProperty(ref field, value); } = "Ready.";
         public string LevelTitle { get; set => SetProperty(ref field, value); } = "";
@@ -68,6 +82,7 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand DeleteCommand { get; }
         public ICommand MoveCommand { get; }
         public ICommand ChangeDirCommand { get; }
+        public ICommand RepairCommand { get; }
 
         public BackupManagerWindowViewModel(IViewService viewService) : base(viewService)
         {
@@ -79,12 +94,17 @@ namespace LbpArchiveToolkit.ViewModels
             DeleteCommand = new AsyncRelayCommand(ExecuteDeleteAsync, CanExecuteMultipleAction, ex => _viewService.Alert($"Failed to delete backup(s):\n{ex.Message}", "Error"));
             MoveCommand = new AsyncRelayCommand(ExecuteMoveAsync, CanExecuteMultipleAction, ex => _viewService.Alert($"Failed to move backup(s):\n{ex.Message}", "Error"));
             ChangeDirCommand = new RelayCommand(ExecuteChangeDir, _ => !_isBusy);
+            RepairCommand = new AsyncRelayCommand(ExecuteRepairAsync, CanExecuteRepair, ex => _viewService.Alert($"Repair failed:\n{ex.Message}", "Error"));
 
             _ = RunSafeAsync(LoadBackupsAsync, "BackupManagerWindowViewModel.LoadBackupsAsync", showErrorAlert: true);
         }
 
         private bool CanExecuteEdit(object? parameter) => !_isBusy && parameter is IList items && items.Count == 1;
         private bool CanExecuteMultipleAction(object? parameter) => !_isBusy && parameter is IList items && items.Count > 0;
+        private bool CanExecuteRepair(object? parameter) =>
+            !_isBusy && (parameter == null || (parameter is IList items && items.Count == 1))
+            && SelectedBackup != null && SelectedBackup.IsHealthChecked
+            && SelectedBackup.IsArchiveReadable && SelectedBackup.MissingAssetHashes.Count > 0;
 
         private async Task LoadBackupsAsync()
         {
@@ -213,49 +233,70 @@ namespace LbpArchiveToolkit.ViewModels
                 IsIconLockVisible = selected.IsLocked == true;
                 IconScale = (selected.IsSubLevel == true) ? 0.85 : 1.0;
 
-                if (!selected.IsLocked.HasValue)
+                if (selected.IsHealthChecked)
                 {
-                    // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
-                    var sltCts = ReplaceCts(ref _sltCts);
-                    var token = sltCts.Token;
-                    bool isCancelled = false;
+                    // Cached scan: apply health + slot flags immediately, no disk I/O.
+                    HealthStatusText = BuildHealthStatusText(selected.IsArchiveReadable, selected.AssetCount, selected.MissingAssetHashes, selected.HealthError);
+                    HealthSeverity = selected.IsArchiveReadable
+                        ? (selected.MissingAssetHashes.Count > 0 ? 2 : 1)
+                        : 3;
+                    CanRepair = selected.IsArchiveReadable && selected.MissingAssetHashes.Count > 0;
+                    InvalidateCommands();
+                    return;
+                }
 
-                    try
-                    {
-                        bool isLocked = false;
-                        bool isSubLevel = false;
-                        bool isShareable = true;
+                HealthStatusText = "Checking archive integrity...";
+                HealthSeverity = 0;
+                CanRepair = false;
+                InvalidateCommands();
 
-                        await Task.Run(() => {
-                            byte[]? sltData = Far4Archive.ReadSltbOnly(selected.FullPath!, token);
-                            if (sltData != null)
-                            {
-                                sltData = SltbProcessor.DecompressSltData(sltData);
-                                (isLocked, isSubLevel, isShareable) = SltbProcessor.ReadSlotBools(sltData!);
-                            }
-                        }, token);
+                // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
+                var sltCts = ReplaceCts(ref _sltCts);
+                var token = sltCts.Token;
 
-                        isCancelled = token.IsCancellationRequested;
-                        if (!isCancelled && !_isCleanedUp && SelectedBackup == selected)
+                try
+                {
+                    // One archive read serves both the slot flags and the health check.
+                    var (isLocked, isSubLevel, isShareable, report) = await Task.Run(() => {
+                        var (_, _, _, sltHash, hashes) = Far4Archive.ReadSaveArchive(selected.FullPath!, token);
+
+                        bool locked = false, subLevel = false;
+                        bool shareable = true;
+                        if (hashes.TryGetValue(Convert.ToHexStringLower(sltHash), out byte[]? sltData))
                         {
-                            selected.IsLocked = isLocked;
-                            selected.IsSubLevel = isSubLevel;
-                            selected.IsShareable = isShareable;
-
-                            IsIconLockVisible = isLocked;
-                            IconScale = isSubLevel ? 0.85 : 1.0;
-                            OnPropertyChanged(nameof(SelectedBackup)); // Triggers multi-converter UI refresh
+                            byte[]? decompressed = SltbProcessor.DecompressSltData(sltData);
+                            if (decompressed != null)
+                                (locked, subLevel, shareable) = SltbProcessor.ReadSlotBools(decompressed);
                         }
-                    }
-                    catch (OperationCanceledException) { isCancelled = true; }
-                    catch (Exception ex)
+
+                        return (locked, subLevel, shareable, BackupHealthService.InspectHashes(hashes, sltHash, token));
+                    }, token);
+
+                    if (!token.IsCancellationRequested && !_isCleanedUp && SelectedBackup == selected)
                     {
-                        LogManager.Log("BackupManagerWindowViewModel.UpdateSelectionDetailsAsync", ex);
+                        selected.IsLocked = isLocked;
+                        selected.IsSubLevel = isSubLevel;
+                        selected.IsShareable = isShareable;
+
+                        IsIconLockVisible = isLocked;
+                        IconScale = isSubLevel ? 0.85 : 1.0;
+                        OnPropertyChanged(nameof(SelectedBackup)); // Triggers multi-converter UI refresh
+
+                        ApplyHealthReport(selected, report);
                     }
-                    finally
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    LogManager.Log("BackupManagerWindowViewModel.UpdateSelectionDetailsAsync", ex);
+                    if (!token.IsCancellationRequested && !_isCleanedUp && SelectedBackup == selected)
                     {
-                        ReleaseCts(ref _sltCts, sltCts);
+                        ApplyHealthReport(selected, new BackupHealthReport(false, 0, Array.Empty<string>(), ex.Message));
                     }
+                }
+                finally
+                {
+                    ReleaseCts(ref _sltCts, sltCts);
                 }
             }
             else
@@ -268,7 +309,34 @@ namespace LbpArchiveToolkit.ViewModels
                 IsIconLockVisible = false;
                 IconScale = 1.0;
                 IconStatusText = "Select a backup\nto view details";
+                HealthStatusText = "";
+                HealthSeverity = 0;
+                CanRepair = false;
             }
+        }
+
+        private static string BuildHealthStatusText(bool isReadable, int totalAssets, IReadOnlyList<string> missingHashes, string? errorMessage)
+        {
+            if (!isReadable)
+                return string.IsNullOrEmpty(errorMessage) ? "Archive unreadable" : $"Archive unreadable: {errorMessage}";
+            if (missingHashes.Count > 0)
+                return $"Missing {missingHashes.Count} asset(s)";
+            return $"Assets: {totalAssets}/{totalAssets} complete";
+        }
+
+        private void ApplyHealthReport(BackupItemViewModel item, BackupHealthReport report)
+        {
+            item.IsHealthChecked = true;
+            item.IsArchiveReadable = report.IsReadable;
+            item.AssetCount = report.TotalAssets;
+            item.MissingAssetHashes = report.MissingHashes;
+            item.HealthError = report.ErrorMessage;
+
+            if (SelectedBackup != item) return;
+            HealthStatusText = BuildHealthStatusText(report.IsReadable, report.TotalAssets, report.MissingHashes, report.ErrorMessage);
+            HealthSeverity = !report.IsReadable ? 3 : (report.MissingHashes.Count > 0 ? 2 : 1);
+            CanRepair = report.IsReadable && report.MissingHashes.Count > 0;
+            InvalidateCommands();
         }
 
         private void LoadIconPreview(string? iconPath)
@@ -369,6 +437,14 @@ namespace LbpArchiveToolkit.ViewModels
                         // so re-resolve the path before refreshing the preview to avoid showing a stale "No icon".
                         backupToUpdate.IconPath = GetBackupIconPath(backupToUpdate.FullPath!);
 
+                        // The repack changed the archive on disk; force a fresh health scan
+                        // on the refresh below instead of reusing the stale cached report.
+                        backupToUpdate.IsHealthChecked = false;
+                        backupToUpdate.IsArchiveReadable = true;
+                        backupToUpdate.AssetCount = 0;
+                        backupToUpdate.MissingAssetHashes = Array.Empty<string>();
+                        backupToUpdate.HealthError = null;
+
                         // Force UI refresh
                         _ = RunSafeAsync(UpdateSelectionDetailsAsync, "BackupManagerWindowViewModel.ExecuteEditAsync.Refresh");
                         if (newIcon != null) LoadIconPreview(backupToUpdate.IconPath);
@@ -396,6 +472,158 @@ namespace LbpArchiveToolkit.ViewModels
                         }
                     }
                 }
+            }
+        }
+
+        private async Task ExecuteRepairAsync(object? parameter)
+        {
+            BackupItemViewModel? selected = SelectedBackup;
+            if (_isBusy || selected?.FullPath == null || selected.MissingAssetHashes.Count == 0) return;
+
+            List<string> missing = selected.MissingAssetHashes.ToList();
+            _isBusy = true;
+            InvalidateCommands();
+
+            try
+            {
+                var (head, branchId, branchRev, sltHash, hashes) = await Task.Run(
+                    () => Far4Archive.ReadSaveArchive(selected.FullPath!));
+
+                var confirmedMissing = missing
+                    .Where(h => !hashes.ContainsKey(h.ToLowerInvariant()))
+                    .ToList();
+                if (confirmedMissing.Count == 0)
+                {
+                    ApplyHealthReport(selected, new BackupHealthReport(true, hashes.Count, Array.Empty<string>()));
+                    StatusText = "Backup is already complete.";
+                    return;
+                }
+
+                BackupHealthReport report;
+                IReadOnlyDictionary<string, byte[]> newlyDownloaded;
+                bool wasCancelled = false;
+
+                using (var progressDialog = _viewService.ShowProgressWindow("Repairing Backup..."))
+                {
+                    var downloadProgress = new Progress<(int processed, int total, string message)>(r =>
+                        progressDialog.UpdateProgress(r.processed, r.total, "Repairing Backup...", $"{r.message}\nProgress: {r.processed} / {r.total}"));
+
+                    MissingAssetsDownloadResult downloadResult;
+                    try
+                    {
+                        downloadResult = await AssetDownloader.DownloadMissingDependenciesAsync(
+                            confirmedMissing,
+                            hashes.Keys.ToList(),
+                            _viewService.HttpClient,
+                            new ExtractionConfig
+                            {
+                                DownloadServer = ConfigManager.DownloadServer,
+                                LocalArchivePath = ConfigManager.LocalArchivePath,
+                                MaxParallelDownloads = ConfigManager.MaxParallelDownloads
+                            },
+                            progressDialog.Token,
+                            downloadProgress);
+                    }
+                    finally
+                    {
+                        AssetDownloader.CleanupLocalArchives();
+                    }
+
+                    newlyDownloaded = downloadResult.Resources;
+
+                    wasCancelled = progressDialog.Token.IsCancellationRequested;
+
+                    if (wasCancelled && newlyDownloaded.Count == 0)
+                    {
+                        StatusText = "Repair cancelled.";
+                        return;
+                    }
+
+                    if (newlyDownloaded.Count > 0)
+                    {
+                        foreach (var (hash, data) in newlyDownloaded)
+                            hashes[hash.ToLowerInvariant()] = data;
+
+                        progressDialog.UpdateProgress(newlyDownloaded.Count, newlyDownloaded.Count, "Repairing Backup...", "Encrypting and repacking save archive...");
+
+                        await Task.Run(() => SaveDataBuilder.RepackArchiveResources(
+                            selected.FullPath!, head, branchId, branchRev, sltHash, hashes,
+                            repairedHashes: newlyDownloaded.Keys.ToList()));
+
+                        try
+                        {
+                            report = BackupHealthService.InspectHashes(hashes, sltHash);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            LogManager.Log("BackupManagerWindowViewModel.ExecuteRepairAsync.ReInspect", ex);
+                            var stillMissing = downloadResult.MissingAssetHashes
+                                .Where(h => !hashes.ContainsKey(h.ToLowerInvariant()))
+                                .OrderBy(h => h, StringComparer.Ordinal)
+                                .ToList();
+                            report = new BackupHealthReport(true, hashes.Count, stillMissing);
+                        }
+                    }
+                    else
+                    {
+                        var stillMissing = downloadResult.MissingAssetHashes.Count > 0
+                            ? downloadResult.MissingAssetHashes
+                            : confirmedMissing;
+                        report = new BackupHealthReport(true, hashes.Count, stillMissing);
+                    }
+                }
+
+                int recoveredCount = newlyDownloaded.Count;
+                int remainingCount = report.MissingHashes.Count;
+
+                ApplyHealthReport(selected, report);
+                if (newlyDownloaded.Count > 0 && !_isCleanedUp && SelectedBackup == selected)
+                    LoadIconPreview(selected.IconPath);
+
+                string resultMessage;
+                string resultTitle;
+                if (wasCancelled)
+                {
+                    resultMessage = $"Cancelled! Recovered {recoveredCount} asset(s) before cancellation ({remainingCount} still missing).";
+                    resultTitle = "Repair Cancelled";
+                }
+                else if (recoveredCount == 0)
+                {
+                    resultMessage = $"Could not recover any missing assets from '{ConfigManager.DownloadServer}'.";
+                    resultTitle = "Repair Failed";
+                }
+                else if (remainingCount == 0)
+                {
+                    resultMessage = $"Repaired all {recoveredCount} missing asset(s)!";
+                    resultTitle = "Repair Complete";
+                }
+                else
+                {
+                    resultMessage = $"Recovered {recoveredCount} asset(s), but {remainingCount} asset(s) are still unavailable on the server.";
+                    resultTitle = "Repair Partial";
+                }
+
+                StatusText = resultMessage;
+                if (!_isCleanedUp) _viewService.Alert(resultMessage, resultTitle);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!_isCleanedUp) StatusText = "Repair cancelled.";
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("BackupManagerWindowViewModel.ExecuteRepairAsync", ex);
+                if (!_isCleanedUp)
+                {
+                    StatusText = "Repair failed.";
+                    _viewService.Alert($"Repair failed:\n{ex.Message}", "Error");
+                }
+            }
+            finally
+            {
+                _isBusy = false;
+                InvalidateCommands();
             }
         }
 

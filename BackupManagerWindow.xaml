@@ -40,6 +40,21 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+
+        <Style x:Key="HealthStatusStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HealthSeverity}" Value="1">
+                    <Setter Property="Foreground" Value="{DynamicResource LbpEmerald}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HealthSeverity}" Value="2">
+                    <Setter Property="Foreground" Value="{DynamicResource LbpOrange}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HealthSeverity}" Value="3">
+                    <Setter Property="Foreground" Value="{DynamicResource LbpPink}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
     </Window.Resources>
 
     <Border Background="{DynamicResource BgPrimary}">
@@ -160,6 +175,20 @@
                                 </DockPanel>
 
                                 <StackPanel Grid.Row="3" VerticalAlignment="Bottom">
+                                    <TextBlock Text="{Binding HealthStatusText}" Style="{StaticResource HealthStatusStyle}"
+                                               FontSize="12" FontWeight="SemiBold" TextAlignment="Center"
+                                               TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                    <Button Content="REPAIR MISSING ASSETS"
+                                            Visibility="{Binding CanRepair, Converter={StaticResource BoolToVis}}"
+                                            Command="{Binding RepairCommand}"
+                                            CommandParameter="{Binding SelectedItems, ElementName=lvBackups}"
+                                            Margin="0,0,0,8"
+                                            FontSize="11"
+                                            Style="{DynamicResource BubbleButton}"
+                                            Background="{DynamicResource LbpOrange}"
+                                            Foreground="#4A2600"/>
+
                                     <Grid Margin="0">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>

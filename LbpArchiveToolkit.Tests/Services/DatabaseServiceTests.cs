@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Services;
+using LbpArchiveToolkit.Utils;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
@@ -734,6 +735,149 @@ public class DatabaseServiceTests : IDisposable
         // not 'AXXB' (unescaped '%A%B%' would match it).
         var percentResults = await db.SearchUsersAsync("A%B", exact: false, "10");
         Assert.Equal("A%B", Assert.Single(percentResults).NpHandle);
+    }
+
+    private void InsertBitmaskLevel(long id, string keyword, byte[] authorLabels, byte[] communityLabels, byte[] tags)
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var insSlot = conn.CreateCommand();
+        insSlot.CommandText = """
+            INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon, authorLabels, labels, tags)
+            VALUES (@id, 'CreatorAlpha', @name, 0, 1700000000, @name, @hash, '01020304', @authorLabels, @communityLabels, @tags);
+            """;
+        insSlot.Parameters.AddWithValue("@id", id);
+        insSlot.Parameters.AddWithValue("@name", keyword);
+        insSlot.Parameters.AddWithValue("@hash", $"{id:x40}");
+        insSlot.Parameters.AddWithValue("@authorLabels", authorLabels);
+        insSlot.Parameters.AddWithValue("@communityLabels", communityLabels);
+        insSlot.Parameters.AddWithValue("@tags", tags);
+        insSlot.ExecuteNonQuery();
+
+        using var insFts = conn.CreateCommand();
+        insFts.CommandText = "INSERT INTO slot_fts (id, name, npHandle, description) VALUES (@id, @name, 'CreatorAlpha', @name);";
+        insFts.Parameters.AddWithValue("@id", id);
+        insFts.Parameters.AddWithValue("@name", keyword);
+        insFts.ExecuteNonQuery();
+    }
+
+    // Encodes names as a big-endian bitmask blob: bit i lives in byte (len - 1) - (i >> 3),
+    // at bit position (i & 7), matching LabelParser.ParseLabelHashes / TagParser.ParseTagNames.
+    private static byte[] BitmaskBlob(IReadOnlyCollection<string> names, IReadOnlyList<string> universe)
+    {
+        if (names.Count == 0) return Array.Empty<byte>();
+        int[] indices = names.Select(name =>
+        {
+            int index = -1;
+            for (int i = 0; i < universe.Count; i++)
+            {
+                if (universe[i] == name) { index = i; break; }
+            }
+            if (index < 0) throw new InvalidOperationException($"Unknown bitmask entry: {name}");
+            return index;
+        }).ToArray();
+
+        byte[] blob = new byte[indices.Max() / 8 + 1];
+        foreach (int index in indices)
+            blob[(blob.Length - 1) - (index >> 3)] |= (byte)(1 << (index & 7));
+        return blob;
+    }
+
+    private static byte[] LabelBlob(params string[] names) => BitmaskBlob(names, LabelParser.GetTags());
+    private static byte[] TagBlob(params string[] names) => BitmaskBlob(names, TagParser.GetNames());
+
+    [Fact]
+    public async Task SearchLevelsAsync_RequiredAndExcludedLabels_RespectLabelMatchMode()
+    {
+        const string reqLow = "LABEL_SinglePlayer"; // index 0 (< 64)
+        const string reqHigh = "LABEL_ODDSOCK"; // index 84 (>= 64)
+        const string exclLow = "LABEL_Funny"; // index 6 (< 64)
+        const string exclHigh = "LABEL_SACKBOY"; // index 81 (>= 64)
+
+        InsertBitmaskLevel(7001, "LabelTestAuthorClean", LabelBlob(reqLow, reqHigh), Array.Empty<byte>(), Array.Empty<byte>());
+        InsertBitmaskLevel(7002, "LabelTestAuthorExcludedLow", LabelBlob(reqLow, reqHigh, exclLow), Array.Empty<byte>(), Array.Empty<byte>());
+        InsertBitmaskLevel(7003, "LabelTestCommunityExcludedHigh", LabelBlob(reqLow, reqHigh), LabelBlob(reqLow, reqHigh, exclHigh), Array.Empty<byte>());
+        InsertBitmaskLevel(7004, "LabelTestSplitRequired", LabelBlob(reqLow), LabelBlob(reqHigh), Array.Empty<byte>());
+        InsertBitmaskLevel(7005, "LabelTestCommunityClean", Array.Empty<byte>(), LabelBlob(reqLow, reqHigh), Array.Empty<byte>());
+        InsertBitmaskLevel(7006, "LabelTestCommunityExcludedLow", Array.Empty<byte>(), LabelBlob(reqLow, reqHigh, exclLow), Array.Empty<byte>());
+        InsertBitmaskLevel(7007, "LabelTestAuthorExcludedHigh", LabelBlob(reqLow, reqHigh, exclHigh), Array.Empty<byte>(), Array.Empty<byte>());
+
+        // expected[mode][id]: 0 = Any, 1 = Author Only, 2 = Community Only.
+        var expected = new Dictionary<int, Dictionary<long, bool>>
+        {
+            [0] = new() { [7001] = true, [7002] = false, [7003] = false, [7004] = true, [7005] = true, [7006] = false, [7007] = false },
+            [1] = new() { [7001] = true, [7002] = false, [7003] = true, [7004] = false, [7005] = false, [7006] = false, [7007] = false },
+            [2] = new() { [7001] = false, [7002] = false, [7003] = false, [7004] = false, [7005] = true, [7006] = false, [7007] = false },
+        };
+        var keywords = new Dictionary<long, string>
+        {
+            [7001] = "LabelTestAuthorClean", [7002] = "LabelTestAuthorExcludedLow",
+            [7003] = "LabelTestCommunityExcludedHigh", [7004] = "LabelTestSplitRequired",
+            [7005] = "LabelTestCommunityClean", [7006] = "LabelTestCommunityExcludedLow",
+            [7007] = "LabelTestAuthorExcludedHigh",
+        };
+
+        using var db = new DatabaseService(_dbPath);
+        foreach (int mode in new[] { 0, 1, 2 })
+        {
+            var criteria = new AdvancedSearchCriteria
+            {
+                RequiredLabels = [reqLow, reqHigh],
+                ExcludedLabels = [exclLow, exclHigh],
+                LabelMatchMode = mode,
+            };
+            foreach (var (id, passes) in expected[mode])
+            {
+                var results = await SearchAsync(db, keywords[id], criteria);
+                if (passes)
+                    Assert.Equal(id, Assert.Single(results).Id);
+                else
+                    Assert.Empty(results);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SearchLevelsAsync_RequiredAndExcludedTags_ReturnsOnlyLevelsWithoutExcludedTags()
+    {
+        const string reqLow = "Brilliant"; // index 0 (< 64)
+        const string reqHigh = "Balancing"; // index 75 (>= 64)
+        const string exclLow = "Beautiful"; // index 1 (< 64)
+        const string exclHigh = "Gas"; // index 69 (>= 64)
+
+        InsertBitmaskLevel(7101, "TagTestClean", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(reqLow, reqHigh));
+        InsertBitmaskLevel(7102, "TagTestExcludedLow", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(reqLow, reqHigh, exclLow));
+        InsertBitmaskLevel(7103, "TagTestExcludedHigh", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(reqLow, reqHigh, exclHigh));
+        InsertBitmaskLevel(7104, "TagTestMissingHigh", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(reqLow));
+        InsertBitmaskLevel(7105, "TagTestMissingLow", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(reqHigh));
+        InsertBitmaskLevel(7106, "TagTestOnlyExcluded", Array.Empty<byte>(), Array.Empty<byte>(), TagBlob(exclLow, exclHigh));
+
+        var expected = new Dictionary<long, bool>
+        {
+            [7101] = true, [7102] = false, [7103] = false,
+            [7104] = false, [7105] = false, [7106] = false,
+        };
+        var keywords = new Dictionary<long, string>
+        {
+            [7101] = "TagTestClean", [7102] = "TagTestExcludedLow",
+            [7103] = "TagTestExcludedHigh", [7104] = "TagTestMissingHigh",
+            [7105] = "TagTestMissingLow", [7106] = "TagTestOnlyExcluded",
+        };
+
+        using var db = new DatabaseService(_dbPath);
+        var criteria = new AdvancedSearchCriteria
+        {
+            RequiredTags = [reqLow, reqHigh],
+            ExcludedTags = [exclLow, exclHigh],
+        };
+        foreach (var (id, passes) in expected)
+        {
+            var results = await SearchAsync(db, keywords[id], criteria);
+            if (passes)
+                Assert.Equal(id, Assert.Single(results).Id);
+            else
+                Assert.Empty(results);
+        }
     }
 
     [Fact]

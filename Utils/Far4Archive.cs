@@ -85,7 +85,7 @@ namespace LbpArchiveToolkit.Utils
                 throw new InvalidDataException("Save archive footer or FAT table is corrupted.");
         }
 
-        public static (uint head, ushort branchId, ushort branchRev, byte[] sltHash, SortedDictionary<string, byte[]> hashes) ReadSaveArchive(string bkpDir)
+        public static (uint head, ushort branchId, ushort branchRev, byte[] sltHash, SortedDictionary<string, byte[]> hashes) ReadSaveArchive(string bkpDir, CancellationToken token = default)
         {
             var layout = DetectArchiveLayout(bkpDir);
             if (layout.ChunkPaths.Length == 0)
@@ -94,6 +94,7 @@ namespace LbpArchiveToolkit.Utils
             using var msArchive = new MemoryStream();
             for (int i = 0; i < layout.ChunkPaths.Length; i++)
             {
+                token.ThrowIfCancellationRequested();
                 byte[] chunk = File.ReadAllBytes(layout.ChunkPaths[i]);
 
                 // The last chunk stores the archive magic unencrypted in its final 4 bytes,
@@ -159,6 +160,7 @@ namespace LbpArchiveToolkit.Utils
 
             for (int i = 0; i < entryCount; i++)
             {
+                token.ThrowIfCancellationRequested();
                 ms.ReadExactly(hashBuf);
                 string hash = Convert.ToHexStringLower(hashBuf);
                 

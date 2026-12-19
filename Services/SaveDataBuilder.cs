@@ -110,13 +110,30 @@ namespace LbpArchiveToolkit.Services
                     }
                 }
 
-                // Collect all existing chunks and target files so we can roll back cleanly on failure
-                var oldPathsToBackup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (_, finalDest) in filesToReplace)
-                {
-                    if (File.Exists(finalDest)) oldPathsToBackup.Add(finalDest);
-                }
+                SwapStagedFilesAtomically(bkpDir, tempPackDir, tempBackupDir, filesToReplace, includeAllExistingChunks: true);
+            }
+            finally
+            {
+                CleanRepackDirs(tempPackDir, tempBackupDir, "SaveDataBuilder.UpdateLevelInfo.Cleanup2");
+            }
+        }
 
+        // Rollback-safe swap of staged files: every existing destination (plus, when
+        // includeAllExistingChunks is set, every existing PS3/PS4 chunk in bkpDir) is
+        // moved to tempBackupDir first; if placing any staged file fails, placed files
+        // are deleted and all backups are restored before the exception propagates.
+        private static void SwapStagedFilesAtomically(string bkpDir, string tempPackDir, string tempBackupDir, List<(string sourceInTemp, string finalDest)> filesToReplace, bool includeAllExistingChunks)
+        {
+            _ = tempPackDir; // Staged sources live under tempPackDir; callers stage into it.
+
+            var oldPathsToBackup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (_, finalDest) in filesToReplace)
+            {
+                if (File.Exists(finalDest)) oldPathsToBackup.Add(finalDest);
+            }
+
+            if (includeAllExistingChunks)
+            {
                 int oldPs3Chunk = 0;
                 while (File.Exists(Path.Combine(bkpDir, oldPs3Chunk.ToString())))
                 {
@@ -130,44 +147,133 @@ namespace LbpArchiveToolkit.Services
                     oldPathsToBackup.Add(Path.Combine(bkpDir, $"L{oldPs4Chunk}"));
                     oldPs4Chunk++;
                 }
+            }
 
-                Directory.CreateDirectory(tempBackupDir);
-                var backedUpFiles = new List<(string originalPath, string backupPath)>();
-                var placedNewFiles = new List<string>();
+            Directory.CreateDirectory(tempBackupDir);
+            var backedUpFiles = new List<(string originalPath, string backupPath)>();
+            var placedNewFiles = new List<string>();
 
-                try
+            try
+            {
+                int backupIdx = 0;
+                foreach (string oldPath in oldPathsToBackup)
                 {
-                    int backupIdx = 0;
-                    foreach (string oldPath in oldPathsToBackup)
-                    {
-                        string backupPath = Path.Combine(tempBackupDir, $"{backupIdx++}_{Path.GetFileName(oldPath)}");
-                        File.Move(oldPath, backupPath, overwrite: true);
-                        backedUpFiles.Add((oldPath, backupPath));
-                    }
+                    string backupPath = Path.Combine(tempBackupDir, $"{backupIdx++}_{Path.GetFileName(oldPath)}");
+                    File.Move(oldPath, backupPath, overwrite: true);
+                    backedUpFiles.Add((oldPath, backupPath));
+                }
 
-                    foreach (var (sourceInTemp, finalDest) in filesToReplace)
-                    {
-                        File.Move(sourceInTemp, finalDest, overwrite: true);
-                        placedNewFiles.Add(finalDest);
-                    }
-                }
-                catch
+                foreach (var (sourceInTemp, finalDest) in filesToReplace)
                 {
-                    foreach (string placed in placedNewFiles)
-                    {
-                        try { if (File.Exists(placed)) File.Delete(placed); } catch { }
-                    }
-                    foreach (var (originalPath, backupPath) in backedUpFiles)
-                    {
-                        try { if (File.Exists(backupPath)) File.Move(backupPath, originalPath, overwrite: true); } catch { }
-                    }
-                    throw;
+                    File.Move(sourceInTemp, finalDest, overwrite: true);
+                    placedNewFiles.Add(finalDest);
                 }
+            }
+            catch
+            {
+                foreach (string placed in placedNewFiles)
+                {
+                    try { if (File.Exists(placed)) File.Delete(placed); } catch { }
+                }
+                foreach (var (originalPath, backupPath) in backedUpFiles)
+                {
+                    try { if (File.Exists(backupPath)) File.Move(backupPath, originalPath, overwrite: true); } catch { }
+                }
+                throw;
+            }
+        }
+
+        private static void CleanRepackDirs(string tempPackDir, string tempBackupDir, string logContext)
+        {
+            try { if (Directory.Exists(tempPackDir)) Directory.Delete(tempPackDir, true); } catch (Exception ex) { LogManager.Log(logContext, ex); }
+            try { if (Directory.Exists(tempBackupDir)) Directory.Delete(tempBackupDir, true); } catch (Exception ex) { LogManager.Log(logContext + ".Backup", ex); }
+        }
+
+        /// <summary>
+        /// Repacks only the FAR4 chunk files from <paramref name="hashes"/> with a
+        /// rollback-safe staged swap. PARAM.SFO / PARAM.PFD (and the PS4 sce_sys
+        /// metadata) are preserved, as is any existing ICON0.PNG / sce_sys/icon0.png
+        /// unless the SLTb's icon resource itself was among <paramref name="repairedHashes"/>.
+        /// If <paramref name="token"/> is cancelled during staging, the original
+        /// backup on disk is left completely untouched.
+        /// </summary>
+        public static void RepackArchiveResources(
+            string bkpDir,
+            uint head,
+            ushort branchId,
+            ushort branchRev,
+            byte[] sltHash,
+            SortedDictionary<string, byte[]> hashes,
+            CancellationToken token = default,
+            IReadOnlyCollection<string>? repairedHashes = null)
+        {
+            bool isPs4 = File.Exists(Path.Combine(bkpDir, "L0")) || File.Exists(Path.Combine(bkpDir, "sce_sys", "param.sfo"));
+
+            string tempPackDir = Path.Combine(bkpDir, "temp_repack");
+            string tempBackupDir = Path.Combine(bkpDir, "temp_backup");
+            CleanRepackDirs(tempPackDir, tempBackupDir, "SaveDataBuilder.RepackArchiveResources.Cleanup1");
+            Directory.CreateDirectory(tempPackDir);
+
+            try
+            {
+                Far4Archive.MakeSaveArchive(head, branchId, branchRev, sltHash, hashes, tempPackDir, isPs4, token);
+
+                var filesToReplace = new List<(string sourceInTemp, string finalDest)>();
+                int tempChunkIndex = 0;
+                while (true)
+                {
+                    string chunkName = isPs4 ? $"L{tempChunkIndex}" : tempChunkIndex.ToString();
+                    string staged = Path.Combine(tempPackDir, chunkName);
+                    if (!File.Exists(staged)) break;
+                    filesToReplace.Add((staged, Path.Combine(bkpDir, chunkName)));
+                    tempChunkIndex++;
+                }
+
+                // Generate an icon from a SLTb-referenced resource when none exists on
+                // disk, or when that resource itself was just repaired (which also
+                // replaces a gray placeholder written at extraction time). An existing
+                // icon file is otherwise never overwritten.
+                string iconDest = isPs4
+                    ? Path.Combine(bkpDir, "sce_sys", "icon0.png")
+                    : Path.Combine(bkpDir, "ICON0.PNG");
+                if (hashes.TryGetValue(Convert.ToHexStringLower(sltHash), out byte[]? sltData))
+                {
+                    try
+                    {
+                        byte[]? decompressed = SltbProcessor.DecompressSltData(sltData);
+                        if (decompressed != null)
+                        {
+                            foreach (string dep in SltbProcessor.GetDependenciesFast(decompressed))
+                            {
+                                bool wasRepaired = repairedHashes?.Contains(dep, StringComparer.OrdinalIgnoreCase) ?? false;
+                                if (repairedHashes != null && !wasRepaired) continue;
+                                if (File.Exists(iconDest) && !wasRepaired) continue;
+                                if (!hashes.TryGetValue(dep, out byte[]? iconResrc)) continue;
+                                byte[] png = WpfImageHelper.CreateIconFromBytes(iconResrc);
+                                if (png.Length == 0) continue;
+
+                                string stagedIcon = Path.Combine(tempPackDir, "__staged_icon0.png");
+                                File.WriteAllBytes(stagedIcon, png);
+                                filesToReplace.Add((stagedIcon, iconDest));
+                                break;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) { LogManager.Log("SaveDataBuilder.RepackArchiveResources.Icon", ex); }
+                }
+
+                if (filesToReplace.Any(f => f.finalDest.Equals(iconDest, StringComparison.OrdinalIgnoreCase)))
+                {
+                    string? iconDir = Path.GetDirectoryName(iconDest);
+                    if (!string.IsNullOrEmpty(iconDir)) Directory.CreateDirectory(iconDir);
+                }
+
+                SwapStagedFilesAtomically(bkpDir, tempPackDir, tempBackupDir, filesToReplace, includeAllExistingChunks: true);
             }
             finally
             {
-                try { if (Directory.Exists(tempPackDir)) Directory.Delete(tempPackDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.Cleanup2", ex); }
-                try { if (Directory.Exists(tempBackupDir)) Directory.Delete(tempBackupDir, true); } catch (Exception ex) { LogManager.Log("SaveDataBuilder.UpdateLevelInfo.CleanupBackup2", ex); }
+                CleanRepackDirs(tempPackDir, tempBackupDir, "SaveDataBuilder.RepackArchiveResources.Cleanup2");
             }
         }
 

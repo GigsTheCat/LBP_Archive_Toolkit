@@ -16,6 +16,9 @@ using Xunit;
 
 namespace LbpArchiveToolkit.Tests.Services;
 
+// Serial with BackupHealthAndRepairTests: AssetDownloader owns process-wide static
+// rate-limit state shared by every network download.
+[Collection("ConfigManager")]
 public class AssetDownloaderTests : IDisposable
 {
     private readonly string _tempDir;

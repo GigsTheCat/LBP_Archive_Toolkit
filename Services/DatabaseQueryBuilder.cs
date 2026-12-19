@@ -446,6 +446,9 @@ namespace LbpArchiveToolkit.Services
             in LevelSearchQueryPlan plan,
             byte[] sharedBlobBuffer)
         {
+            if (advanced.ExcludeTeamPick && !reader.IsDBNull(11) && reader.GetBoolean(11))
+                return false;
+
             if (plan.PublishedAfterUnix.HasValue || plan.PublishedBeforeUnix.HasValue)
             {
                 if (reader.IsDBNull(4)) return false;
@@ -469,43 +472,27 @@ namespace LbpArchiveToolkit.Services
                 }
             }
 
-            if (advanced.ExcludeTeamPick && !reader.IsDBNull(11) && reader.GetBoolean(11))
-                return false;
-
-            if (plan.ReqL0 != 0 || plan.ReqL1 != 0)
+            if (plan.ReqL0 != 0 || plan.ReqL1 != 0 || plan.ExL0 != 0 || plan.ExL1 != 0)
             {
-                ReadBitmask(reader, 12, sharedBlobBuffer, out long l0, out long l1);
-                long cL0 = 0, cL1 = 0;
-                if (schema.ColCommunityLabels != "NULL")
+                long l0 = 0, l1 = 0, cL0 = 0, cL1 = 0;
+                if (advanced.LabelMatchMode != 2)
+                    ReadBitmask(reader, 12, sharedBlobBuffer, out l0, out l1);
+                if (advanced.LabelMatchMode != 1 && schema.ColCommunityLabels != "NULL")
                     ReadBitmask(reader, 14, sharedBlobBuffer, out cL0, out cL1);
 
                 (long combinedL0, long combinedL1) = CombineLabelBitmasks(l0, l1, cL0, cL1, advanced.LabelMatchMode);
+
                 if ((combinedL0 & plan.ReqL0) != plan.ReqL0 || (combinedL1 & plan.ReqL1) != plan.ReqL1)
                     return false;
-            }
-
-            if ((plan.ReqT0 != 0 || plan.ReqT1 != 0) && schema.ColTags != "NULL")
-            {
-                ReadBitmask(reader, 13, sharedBlobBuffer, out long t0, out long t1);
-                if ((t0 & plan.ReqT0) != plan.ReqT0 || (t1 & plan.ReqT1) != plan.ReqT1)
-                    return false;
-            }
-
-            if (plan.ExL0 != 0 || plan.ExL1 != 0)
-            {
-                ReadBitmask(reader, 12, sharedBlobBuffer, out long l0, out long l1);
-                long cL0 = 0, cL1 = 0;
-                if (schema.ColCommunityLabels != "NULL")
-                    ReadBitmask(reader, 14, sharedBlobBuffer, out cL0, out cL1);
-
-                (long combinedL0, long combinedL1) = CombineLabelBitmasks(l0, l1, cL0, cL1, advanced.LabelMatchMode);
                 if ((combinedL0 & plan.ExL0) != 0 || (combinedL1 & plan.ExL1) != 0)
                     return false;
             }
 
-            if ((plan.ExT0 != 0 || plan.ExT1 != 0) && schema.ColTags != "NULL")
+            if ((plan.ReqT0 != 0 || plan.ReqT1 != 0 || plan.ExT0 != 0 || plan.ExT1 != 0) && schema.ColTags != "NULL")
             {
                 ReadBitmask(reader, 13, sharedBlobBuffer, out long t0, out long t1);
+                if ((t0 & plan.ReqT0) != plan.ReqT0 || (t1 & plan.ReqT1) != plan.ReqT1)
+                    return false;
                 if ((t0 & plan.ExT0) != 0 || (t1 & plan.ExT1) != 0)
                     return false;
             }

@@ -27,6 +27,15 @@ namespace LbpArchiveToolkit.Services
     }
 
     /// <summary>
+    /// Result of a repair download: only the newly fetched resources, the hashes that
+    /// still could not be fetched, and whether the run was cancelled.
+    /// </summary>
+    public sealed record MissingAssetsDownloadResult(
+        IReadOnlyDictionary<string, byte[]> Resources,
+        IReadOnlyList<string> MissingAssetHashes,
+        bool IsCancelled);
+
+    /// <summary>
     /// Orchestrates the fetching of LBP level assets via HTTP or Local Archives. 
     /// Manages concurrency, rate-limiting, and flat dependency queue processing.
     /// </summary>
@@ -257,22 +266,7 @@ namespace LbpArchiveToolkit.Services
 
                 ctx.ReportProgress("Starting extraction...");
 
-                // If no remote assets are queued (e.g. built-in level with a GUID), complete immediately
-                if (ctx.PendingItems == 0)
-                {
-                    channel.Writer.TryComplete();
-                }
-
-                await Task.Run(async () =>
-                {
-                    int workerCount = maxConcurrent;
-                    Task[] workers = new Task[workerCount];
-                    for (int i = 0; i < workerCount; i++)
-                    {
-                        workers[i] = ProcessQueueAsync(channel.Reader, ctx);
-                    }
-                    await Task.WhenAll(workers).ConfigureAwait(false);
-                }).ConfigureAwait(false);
+                await RunDownloadQueueAsync(channel, ctx, maxConcurrent).ConfigureAwait(false);
 
                 if (token.IsCancellationRequested) return new ExtractionResult.Error("Extraction was cancelled.");
 
@@ -296,6 +290,88 @@ namespace LbpArchiveToolkit.Services
                 cts.Cancel();
                 return new ExtractionResult.Error($"File saving or network error: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Downloads only <paramref name="seedMissingHashes"/> (plus any transitive
+        /// dependencies discovered in the newly fetched resources that are not already
+        /// present in <paramref name="existingHashes"/>), reusing the same worker pool,
+        /// rate limiting and retry logic as full extractions. Returns only the newly
+        /// fetched resources; cancellation is reported via
+        /// <see cref="MissingAssetsDownloadResult.IsCancelled"/> instead of throwing.
+        /// </summary>
+        public static async Task<MissingAssetsDownloadResult> DownloadMissingDependenciesAsync(
+            IEnumerable<string> seedMissingHashes,
+            IReadOnlyCollection<string> existingHashes,
+            HttpClient client,
+            ExtractionConfig config,
+            CancellationToken externalToken,
+            IProgress<(int processed, int total, string message)>? progress = null)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+            CancellationToken token = cts.Token;
+
+            int maxConcurrent = config.MaxParallelDownloads > 0 ? config.MaxParallelDownloads : 10;
+
+            var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+            {
+                SingleReader = false,
+                SingleWriter = false
+            });
+
+            var ctx = new DownloadContext(client, token, progress, channel.Writer, config);
+            ctx.SeedExistingHashes(existingHashes);
+
+            var seeded = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string seed in seedMissingHashes)
+            {
+                if (string.IsNullOrWhiteSpace(seed)) continue;
+                string hash = seed.ToLowerInvariant();
+                if (!IsValidHash(hash) || hash.Length <= 8 || !seeded.Add(hash)) continue;
+                if (ctx.AddDiscoveredHash(hash))
+                {
+                    ctx.IncrementPending();
+                    channel.Writer.TryWrite(hash);
+                }
+            }
+
+            try
+            {
+                ctx.ReportProgress("Repairing missing assets...");
+                await RunDownloadQueueAsync(channel, ctx, maxConcurrent).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Fall through: report what was fetched before cancellation.
+            }
+            catch (Exception ex)
+            {
+                LbpArchiveToolkit.LogManager.Log("AssetDownloader.DownloadMissingDependenciesAsync", ex);
+            }
+
+            return new MissingAssetsDownloadResult(
+                new Dictionary<string, byte[]>(ctx.Resources, StringComparer.Ordinal),
+                ctx.GetMissingAssetHashes(),
+                token.IsCancellationRequested);
+        }
+
+        private static async Task RunDownloadQueueAsync(Channel<string> channel, DownloadContext ctx, int maxConcurrent)
+        {
+            // If no remote assets are queued (e.g. built-in level with a GUID), complete immediately.
+            if (ctx.PendingItems == 0)
+            {
+                channel.Writer.TryComplete();
+            }
+
+            await Task.Run(async () =>
+            {
+                Task[] workers = new Task[maxConcurrent];
+                for (int i = 0; i < maxConcurrent; i++)
+                {
+                    workers[i] = ProcessQueueAsync(channel.Reader, ctx);
+                }
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }).ConfigureAwait(false);
         }
 
         private static async Task ProcessQueueAsync(ChannelReader<string> reader, DownloadContext ctx)
@@ -763,6 +839,18 @@ namespace LbpArchiveToolkit.Services
                     return true;
                 }
                 return false;
+            }
+
+            // Registers hashes already present in a backup so discovered transitive
+            // dependencies that are already on disk are skipped, without inflating
+            // _totalDiscovered (progress) or _pendingItems.
+            public void SeedExistingHashes(IEnumerable<string> existingHashes)
+            {
+                foreach (string hash in existingHashes)
+                {
+                    if (string.IsNullOrWhiteSpace(hash) || !IsValidHash(hash)) continue;
+                    _downloadedHashes.TryAdd(hash.ToLowerInvariant(), 0);
+                }
             }
 
             public void AddResource(string hashStr, byte[] data)
