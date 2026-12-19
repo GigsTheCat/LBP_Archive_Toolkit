@@ -306,6 +306,87 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         Assert.Same(level, view.PlaylistDialogLevel);
     }
 
+    [Theory]
+    [InlineData(5, "🎁 OBJECT USAGES (5)")]
+    [InlineData(501, "🎁 OBJECT USAGES (500+)")]
+    [InlineData(0, "🎁 OBJECT USAGES")]
+    public async Task ObjectUsagesButtonText_CachedLevel_ReflectsObjectUsageCount(int usageCount, string expected)
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+
+        var level = CreateLevel(10, objectOrigin: usageCount > 0);
+        level.Hash = "";
+        level.Description = "";
+        level.ObjectUsageCount = usageCount;
+        vm.SelectedLevel = level;
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (vm.ObjectUsagesButtonText != expected && sw.ElapsedMilliseconds < 3000)
+            await Task.Delay(10);
+        Assert.Equal(expected, vm.ObjectUsagesButtonText);
+
+        vm.SelectedLevel = null;
+        sw = System.Diagnostics.Stopwatch.StartNew();
+        while (vm.ObjectUsagesButtonText != "🎁 OBJECT USAGES" && sw.ElapsedMilliseconds < 3000)
+            await Task.Delay(10);
+        Assert.Equal("🎁 OBJECT USAGES", vm.ObjectUsagesButtonText);
+    }
+
+    [Fact]
+    public async Task UpdateLevelDetailsAsync_SelectionSwitchedMidFetch_DoesNotOverwriteButtonTextWithStaleCount()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+        var gated = new GatedDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var original = CreateLevel(1); // Hash/Description/IsObjectOrigin null: forces the fetch path
+        original.ObjectUsageCount = 5; // stale value the in-flight fetch would have produced
+        vm.SelectedLevel = original;
+        Assert.True(await gated.WaitStageReached(1), "FetchLevelDetailsAsync was never reached.");
+
+        var other = CreateLevel(2, objectOrigin: false);
+        other.Hash = "";
+        other.Description = "";
+        other.ObjectUsageCount = 0;
+        vm.SelectedLevel = other;
+        Assert.Equal("🎁 OBJECT USAGES", vm.ObjectUsagesButtonText);
+
+        gated.ReleaseGate();
+        Assert.True(await gated.WaitFetchCompleted(), "Gated FetchLevelDetailsAsync never completed.");
+
+        // The stale fetch must bail at the SelectedLevel guard instead of overwriting the
+        // badge with the previous level's count.
+        Assert.Equal("🎁 OBJECT USAGES", vm.ObjectUsagesButtonText);
+    }
+
+    [Fact]
+    public async Task ShowObjectUsagesAsync_PassesCreatorAndLevelCallbacksToViewService()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+        var gated = new GatedDatabaseService(_dbPath);
+        SwapDatabaseService(vm, gated);
+
+        var level = CreateLevel(1, objectOrigin: true);
+        vm.SelectedLevel = level;
+        var commandTask = ((AsyncRelayCommand)vm.ShowObjectUsagesCommand).ExecuteAsync(null);
+        Assert.True(await gated.WaitStageReached(1), "GetLevelsUsingObjectsLineageAsync was never reached.");
+        gated.ReleaseGate();
+        await AwaitCompletion(commandTask);
+
+        Assert.NotNull(view.ObjectUsagesDialogCalls);
+        var call = view.ObjectUsagesDialogCalls!.Value;
+        Assert.False(call.hasMore);
+
+        call.onCreatorClicked("CreatorAlpha");
+        Assert.Equal("CreatorAlpha", vm.SearchText);
+
+        call.onLevelClicked(42);
+        Assert.Equal("42", vm.SearchText);
+    }
+
     /// <summary>
     /// DatabaseService whose contributors/usages/details queries block on a gate the test
     /// controls, recording every queried slot id so cross-level mix-ups are observable.
@@ -316,6 +397,7 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         private readonly List<long> _queriedSlotIds = new();
         private readonly List<long> _fetchedDetailLevelIds = new();
         private int _stage;
+        private int _fetchCompletions;
 
         public GatedDatabaseService(string dbPath) : base(dbPath) { }
 
@@ -347,6 +429,18 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
             lock (_fetchedDetailLevelIds) _fetchedDetailLevelIds.Add(levelId);
             System.Threading.Interlocked.Increment(ref _stage);
             await _gate.Task;
+            System.Threading.Interlocked.Increment(ref _fetchCompletions);
+        }
+
+        public async Task<bool> WaitFetchCompleted(int expected = 1, int timeoutMs = 5000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (Volatile.Read(ref _fetchCompletions) < expected)
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs) return false;
+                await Task.Delay(10);
+            }
+            return true;
         }
 
         public override async Task<List<string>> GetContributorsAsync(long slotId, System.Threading.CancellationToken token = default)
@@ -373,6 +467,18 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
             return new List<(long, string)>();
         }
 
+        public override async Task<List<ObjectLineageItem>> GetObjectOriginLineageAsync(long slotId, System.Threading.CancellationToken token = default)
+        {
+            await TrackQueryAsync(slotId);
+            return new List<ObjectLineageItem>();
+        }
+
+        public override async Task<(List<ObjectLineageItem> Items, bool HasMore)> GetLevelsUsingObjectsLineageAsync(long originSlotId, System.Threading.CancellationToken token = default)
+        {
+            await TrackQueryAsync(originSlotId);
+            return (new List<ObjectLineageItem>(), false);
+        }
+
         public override Task FetchLevelDetailsAsync(LevelItem level, System.Threading.CancellationToken token = default, bool includeObjectOrigin = false)
             => TrackFetchAsync(level.Id);
     }
@@ -380,13 +486,29 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
     private readonly struct ContributorsCall
     {
         public readonly string creator;
-        public ContributorsCall(string creator) => this.creator = creator;
+        public readonly Action<string> onCreatorClicked;
+        public readonly Action<long> onLevelClicked;
+        public ContributorsCall(string creator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        {
+            this.creator = creator;
+            this.onCreatorClicked = onCreatorClicked;
+            this.onLevelClicked = onLevelClicked;
+        }
     }
 
     private readonly struct ObjectUsagesCall
     {
         public readonly string originLevelName;
-        public ObjectUsagesCall(string originLevelName) => this.originLevelName = originLevelName;
+        public readonly bool hasMore;
+        public readonly Action<string> onCreatorClicked;
+        public readonly Action<long> onLevelClicked;
+        public ObjectUsagesCall(string originLevelName, bool hasMore, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        {
+            this.originLevelName = originLevelName;
+            this.hasMore = hasMore;
+            this.onCreatorClicked = onCreatorClicked;
+            this.onLevelClicked = onLevelClicked;
+        }
     }
 
     /// <summary>Minimal IViewService stub that records dialog invocations and alerts.</summary>
@@ -414,9 +536,13 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties) => null;
         public void ShowToast(string message, string targetElementName) { }
         public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
-            => ContributorsDialogCalls = new ContributorsCall(levelCreator);
+            => ContributorsDialogCalls = new ContributorsCall(levelCreator, onCreatorClicked, onLevelClicked);
         public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
-            => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName);
+            => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName, false, _ => { }, onLevelClicked);
+        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<ObjectLineageItem> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+            => ContributorsDialogCalls = new ContributorsCall(levelCreator, onCreatorClicked, onLevelClicked);
+        public void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+            => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName, hasMoreThanLimit, onCreatorClicked, onLevelClicked);
         public bool Confirm(string message, string title) => true;
         public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked) { isChecked = false; return false; }
         public void Alert(string message, string title) => Alerts.Add($"{title}: {message}");

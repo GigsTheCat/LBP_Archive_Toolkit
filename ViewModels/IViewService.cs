@@ -30,6 +30,31 @@ namespace LbpArchiveToolkit.ViewModels
         void ShowToast(string message, string targetElementName);
         void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, System.Action<string> onCreatorClicked, System.Action<long> onLevelClicked);
         void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, System.Action<long> onLevelClicked);
+        void ShowContributorsDialog(
+            List<string> contributors,
+            List<string> objectContributors,
+            List<ObjectLineageItem> objectOrigins,
+            string levelCreator,
+            System.Action<string> onCreatorClicked,
+            System.Action<long> onLevelClicked) =>
+            ShowContributorsDialog(
+                contributors,
+                objectContributors,
+                objectOrigins.ConvertAll(o => (o.LevelId, o.LevelName)),
+                levelCreator,
+                onCreatorClicked,
+                onLevelClicked);
+
+        void ShowObjectUsagesDialog(
+            List<ObjectLineageItem> levels,
+            bool hasMoreThanLimit,
+            string originLevelName,
+            System.Action<string> onCreatorClicked,
+            System.Action<long> onLevelClicked) =>
+            ShowObjectUsagesDialog(
+                levels.ConvertAll(l => (l.LevelId, l.LevelName)),
+                originLevelName,
+                onLevelClicked);
         bool Confirm(string message, string title);
         bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked);
         void Alert(string message, string title);

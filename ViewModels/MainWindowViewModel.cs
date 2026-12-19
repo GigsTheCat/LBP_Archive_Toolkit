@@ -379,6 +379,8 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
+        public string ObjectUsagesButtonText { get; set => SetProperty(ref field, value); } = "🎁 OBJECT USAGES";
+
         private bool _showingLbp1Tags = false;
 
         // In-flight background DB operations. Used by RefreshDatabaseService/SaveState to defer
@@ -586,7 +588,7 @@ namespace LbpArchiveToolkit.ViewModels
             _dbService = new DatabaseService(ConfigManager.DatabasePath);
             DisposeDbServiceWhenIdle(oldDb, pendingTasks);
 
-            foreach (var item in ResultsList) item.IsObjectOrigin = null;
+            foreach (var item in ResultsList) { item.IsObjectOrigin = null; item.ObjectUsageCount = null; }
             if (SelectedLevel != null) _ = RunSafeAsync(UpdateLevelDetailsAsync, "MainWindowViewModel.RefreshDatabaseService.UpdateLevelDetailsAsync");
             OnPropertyChanged(nameof(IsContributorsVisible));
             OnPropertyChanged(nameof(IsObjectContributorsVisible));

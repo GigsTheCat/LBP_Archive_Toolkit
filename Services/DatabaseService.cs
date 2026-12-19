@@ -84,7 +84,9 @@ namespace LbpArchiveToolkit.Services
             await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
             using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
 
-            string originExpr = (needOrigin && Schema.HasObjectOriginsTable) ? "EXISTS(SELECT 1 FROM object_origins WHERE origin_slot_id = @id)" : "0";
+            string originExpr = (needOrigin && Schema.HasObjectOriginsTable)
+                ? "(SELECT COUNT(*) FROM (SELECT 1 FROM object_origins WHERE origin_slot_id = @id LIMIT 501))"
+                : "0";
             string q = $"SELECT {Schema.ColHash}, {Schema.ColIcon}, {Schema.ColLabels}, {Schema.ColTags}, {Schema.ColCommunityLabels}, {Schema.ColDesc}, {originExpr} FROM slot WHERE id = @id";
             using var cmd = new SqliteCommand(q, conn);
             cmd.Parameters.AddWithValue("@id", level.Id);
@@ -103,7 +105,9 @@ namespace LbpArchiveToolkit.Services
                 }
                 if (needOrigin)
                 {
-                    level.IsObjectOrigin = !r.IsDBNull(6) && r.GetBoolean(6);
+                    int usageCount = r.IsDBNull(6) ? 0 : r.GetInt32(6);
+                    level.ObjectUsageCount = usageCount;
+                    level.IsObjectOrigin = usageCount > 0;
                 }
             }
         }
@@ -451,6 +455,53 @@ namespace LbpArchiveToolkit.Services
                 list.Add((reader.GetInt64(0), reader.IsDBNull(1) ? "Unknown" : reader.GetString(1)));
             }
             return list;
+        }
+
+        public virtual async Task<List<ObjectLineageItem>> GetObjectOriginLineageAsync(long slotId, CancellationToken token = default)
+        {
+            await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
+            var list = new List<ObjectLineageItem>();
+            if (!Schema.HasObjectOriginsTable) return list;
+
+            using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
+            using var cmd = new SqliteCommand("SELECT s.id, s.name, s.npHandle, oo.object_count FROM object_origins oo JOIN slot s ON oo.origin_slot_id = s.id WHERE oo.slot_id = @id ORDER BY oo.object_count DESC", conn);
+            cmd.Parameters.AddWithValue("@id", slotId);
+
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                list.Add(new ObjectLineageItem(
+                    reader.GetInt64(0),
+                    reader.IsDBNull(1) ? "Unknown" : reader.GetString(1),
+                    reader.IsDBNull(2) ? "Unknown" : reader.GetString(2),
+                    reader.IsDBNull(3) ? 0 : reader.GetInt32(3)));
+            }
+            return list;
+        }
+
+        public virtual async Task<(List<ObjectLineageItem> Items, bool HasMore)> GetLevelsUsingObjectsLineageAsync(long originSlotId, CancellationToken token = default)
+        {
+            await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
+            var items = new List<ObjectLineageItem>();
+            if (!Schema.HasObjectOriginsTable) return (items, false);
+
+            using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
+            using var cmd = new SqliteCommand("SELECT s.id, s.name, s.npHandle, oo.object_count FROM object_origins oo JOIN slot s ON oo.slot_id = s.id WHERE oo.origin_slot_id = @id ORDER BY oo.object_count DESC LIMIT 501", conn);
+            cmd.Parameters.AddWithValue("@id", originSlotId);
+
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                items.Add(new ObjectLineageItem(
+                    reader.GetInt64(0),
+                    reader.IsDBNull(1) ? "Unknown" : reader.GetString(1),
+                    reader.IsDBNull(2) ? "Unknown" : reader.GetString(2),
+                    reader.IsDBNull(3) ? 0 : reader.GetInt32(3)));
+            }
+
+            bool hasMore = items.Count > 500;
+            if (hasMore) items.RemoveAt(500);
+            return (items, hasMore);
         }
 
         public Task<HashSet<string>> GetGenresAsync() =>

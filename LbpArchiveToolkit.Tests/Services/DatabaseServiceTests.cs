@@ -641,6 +641,124 @@ public class DatabaseServiceTests : IDisposable
         Assert.Equal("1", suggestions[0].QueryText);
     }
 
+    private void InsertOriginRows(IEnumerable<(long slotId, long originSlotId, int count)> rows)
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO object_origins (slot_id, origin_slot_id, object_count) VALUES (@slot, @origin, @count);";
+        foreach (var (slotId, originSlotId, count) in rows)
+        {
+            cmd.Parameters.Clear();
+            cmd.Parameters.AddWithValue("@slot", slotId);
+            cmd.Parameters.AddWithValue("@origin", originSlotId);
+            cmd.Parameters.AddWithValue("@count", count);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    [Fact]
+    public async Task GetObjectOriginLineageAsync_ReturnsRichDataOrderedByObjectCountDesc()
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using (var insertNullSlot = conn.CreateCommand())
+        {
+            insertNullSlot.CommandText = "INSERT INTO slot (id, npHandle, name) VALUES (900, NULL, NULL);";
+            insertNullSlot.ExecuteNonQuery();
+        }
+        // Existing row (2, 1, 5) is in the fixture.
+        InsertOriginRows([(2, 3, 10), (2, 601, 2), (2, 900, 1)]);
+
+        using var db = new DatabaseService(_dbPath);
+        var lineage = await db.GetObjectOriginLineageAsync(2);
+
+        Assert.Equal([3L, 1L, 601L, 900L], lineage.Select(l => l.LevelId));
+        Assert.Equal("Test Level 3", lineage[0].LevelName);
+        Assert.Equal("CreatorBeta", lineage[0].Creator);
+        Assert.Equal(10, lineage[0].ObjectCount);
+        Assert.Equal("ImpostorCreator", lineage[2].Creator);
+        Assert.Equal("Unknown", lineage[3].LevelName);
+        Assert.Equal("Unknown", lineage[3].Creator);
+        Assert.Equal(1, lineage[3].ObjectCount);
+    }
+
+    [Fact]
+    public async Task GetLevelsUsingObjectsLineageAsync_SmallResult_HasMoreIsFalse()
+    {
+        using var db = new DatabaseService(_dbPath);
+        var (items, hasMore) = await db.GetLevelsUsingObjectsLineageAsync(1);
+
+        Assert.False(hasMore);
+        var item = Assert.Single(items);
+        Assert.Equal(2L, item.LevelId);
+        Assert.Equal("Test Level 2", item.LevelName);
+        Assert.Equal("CreatorAlpha", item.Creator); // level 2 is even, per the fixture
+        Assert.Equal(5, item.ObjectCount);
+    }
+
+    [Fact]
+    public async Task GetLevelsUsingObjectsLineageAsync_MoreThan500_HasMoreIsTrueAndTruncatesTo500()
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        for (long i = 2000; i < 2505; i++) // 505 using levels
+        {
+            using var insert = conn.CreateCommand();
+            insert.CommandText = "INSERT INTO slot (id, npHandle, name, description) VALUES (@id, 'BulkCreator', @name, 'bulk');";
+            insert.Parameters.AddWithValue("@id", i);
+            insert.Parameters.AddWithValue("@name", $"Bulk Level {i}");
+            insert.ExecuteNonQuery();
+        }
+        InsertOriginRows(Enumerable.Range(0, 505).Select(i => (2000L + i, 999L, 505 - i)));
+
+        using var db = new DatabaseService(_dbPath);
+        var (items, hasMore) = await db.GetLevelsUsingObjectsLineageAsync(999);
+
+        Assert.True(hasMore);
+        Assert.Equal(500, items.Count);
+        Assert.Equal(505, items[0].ObjectCount);
+        Assert.Equal("BulkCreator", items[0].Creator);
+        Assert.Equal(6, items[^1].ObjectCount); // 5 and 6th-lowest (5) excluded by the 501 cap
+        Assert.True(items.Zip(items.Skip(1)).All(p => p.First.ObjectCount >= p.Second.ObjectCount));
+    }
+
+    [Fact]
+    public async Task FetchLevelDetailsAsync_IncludeObjectOrigin_PopulatesObjectUsageCount()
+    {
+        using var db = new DatabaseService(_dbPath);
+
+        var used = new LevelItem { Id = 1 }; // level 2 uses objects from level 1
+        await db.FetchLevelDetailsAsync(used, includeObjectOrigin: true);
+        Assert.Equal(1, used.ObjectUsageCount);
+        Assert.True(used.IsObjectOrigin);
+
+        var unused = new LevelItem { Id = 42 };
+        await db.FetchLevelDetailsAsync(unused, includeObjectOrigin: true);
+        Assert.Equal(0, unused.ObjectUsageCount);
+        Assert.False(unused.IsObjectOrigin);
+    }
+
+    [Fact]
+    public async Task FetchLevelDetailsAsync_IncludeObjectOrigin_CapsUsageCountAt501()
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using (var insert = conn.CreateCommand())
+        {
+            insert.CommandText = "INSERT INTO slot (id, npHandle, name, description, rootLevel, icon) VALUES (888, 'OriginOwner', 'Capped Origin', 'desc', '0888', '01020304');";
+            insert.ExecuteNonQuery();
+        }
+        InsertOriginRows(Enumerable.Range(1, 505).Select(i => ((long)i, 888L, i)));
+
+        using var db = new DatabaseService(_dbPath);
+        var level = new LevelItem { Id = 888 };
+        await db.FetchLevelDetailsAsync(level, includeObjectOrigin: true);
+
+        Assert.Equal(501, level.ObjectUsageCount);
+        Assert.True(level.IsObjectOrigin);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

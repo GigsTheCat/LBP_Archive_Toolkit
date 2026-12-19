@@ -34,6 +34,7 @@ namespace LbpArchiveToolkit.ViewModels
                 LevelTags.Clear();
                 IsToggleTagsButtonVisible = false;
                 IsObjectOriginVisible = false;
+                ObjectUsagesButtonText = "🎁 OBJECT USAGES";
                 LevelIconSource = null;
                 IconStatusText = "Select a level\nto view details";
                 InvalidateCommands();
@@ -173,6 +174,10 @@ namespace LbpArchiveToolkit.ViewModels
             }
             
             IsObjectOriginVisible = currentLevel.IsObjectOrigin ?? false;
+            // Covers both the cached-hit path and the path where FetchLevelDetailsAsync just
+            // populated ObjectUsageCount. Placed after the stale-selection guard above so a
+            // mid-flight selection change/clear cannot overwrite the badge with stale data.
+            ObjectUsagesButtonText = FormatObjectUsagesButtonText(currentLevel.ObjectUsageCount);
             _ = LoadLevelIconAsync(currentLevel);
             
             OnPropertyChanged(nameof(LevelCreatorText));
@@ -367,6 +372,13 @@ namespace LbpArchiveToolkit.ViewModels
                 status => UserIconStatusText = status,
                 canApply: () => !_isShuttingDown && SelectedUser?.NpHandle == npHandle && SelectedUser.IconHash == hash);
 
+        private static string FormatObjectUsagesButtonText(int? usageCount) => usageCount switch
+        {
+            > 500 => "🎁 OBJECT USAGES (500+)",
+            > 0 and int c => $"🎁 OBJECT USAGES ({c:N0})",
+            _ => "🎁 OBJECT USAGES"
+        };
+
         private async Task ShowContributorsAsync()
         {
             // Snapshot before any await: the selected level can change (or be cleared) while the
@@ -380,7 +392,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 var contributors = await dbService.GetContributorsAsync(level.Id, _shutdownCts.Token);
                 var objectContributors = await dbService.GetObjectContributorsAsync(level.Id, _shutdownCts.Token);
-                var objectOrigins = await dbService.GetObjectOriginsAsync(level.Id, _shutdownCts.Token);
+                var objectOrigins = await dbService.GetObjectOriginLineageAsync(level.Id, _shutdownCts.Token);
 
                 // Avoid popping a stale modal dialog if the user switched/cleared levels or the
                 // window is closing while the queries were in flight.
@@ -413,13 +425,13 @@ namespace LbpArchiveToolkit.ViewModels
             var completeTracking = BeginDbTracking();
             try
             {
-                var levels = await dbService.GetLevelsUsingObjectsFromAsync(level.Id, _shutdownCts.Token);
+                var (levels, hasMore) = await dbService.GetLevelsUsingObjectsLineageAsync(level.Id, _shutdownCts.Token);
 
                 // Avoid popping a stale modal dialog if the user switched/cleared levels or the
                 // window is closing while the query was in flight.
                 if (_isShuttingDown || SelectedLevel != level) return;
 
-                _viewService.ShowObjectUsagesDialog(levels, level.LevelName ?? "Unknown", InitiateLevelSearch);
+                _viewService.ShowObjectUsagesDialog(levels, hasMore, level.LevelName ?? "Unknown", InitiateUserSearch, InitiateLevelSearch);
             }
             catch (OperationCanceledException)
             {

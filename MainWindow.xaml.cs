@@ -467,7 +467,45 @@ namespace LbpArchiveToolkit
             catch (TaskCanceledException) { }
         }
 
+        private void AppendObjectLineageEntry(InlineCollection inlines, ObjectLineageItem entry, Window dialog, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        {
+            var levelLink = new Hyperlink(new Run("• " + entry.LevelName)) { Foreground = (Brush)FindResource("LbpEmerald"), Cursor = Cursors.Hand, TextDecorations = null };
+            levelLink.MouseEnter += (s, ev) => levelLink.TextDecorations = TextDecorations.Underline;
+            levelLink.MouseLeave += (s, ev) => levelLink.TextDecorations = null;
+            long id = entry.LevelId;
+            levelLink.Click += (s, ev) => { dialog.Close(); onLevelClicked(id); };
+            inlines.Add(levelLink);
+
+            if (!string.IsNullOrWhiteSpace(entry.Creator) && !string.Equals(entry.Creator, "Unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                inlines.Add(new Run(" by ") { Foreground = (Brush)FindResource("FgSecondary") });
+                var creatorLink = new Hyperlink(new Run(entry.Creator)) { Foreground = (Brush)FindResource("LbpCyan"), Cursor = Cursors.Hand, TextDecorations = null };
+                creatorLink.MouseEnter += (s, ev) => creatorLink.TextDecorations = TextDecorations.Underline;
+                creatorLink.MouseLeave += (s, ev) => creatorLink.TextDecorations = null;
+                string creator = entry.Creator;
+                creatorLink.Click += (s, ev) => { dialog.Close(); onCreatorClicked(creator); };
+                LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetCreatorName(creatorLink, creator);
+                LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(creatorLink, this);
+                inlines.Add(creatorLink);
+            }
+
+            if (entry.ObjectCount > 0)
+            {
+                inlines.Add(new Run($" ({entry.ObjectCount:N0} {(entry.ObjectCount == 1 ? "object" : "objects")})") { Foreground = (Brush)FindResource("FgSecondary") });
+            }
+            inlines.Add(new Run("\n"));
+        }
+
         public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+            => ShowContributorsDialog(
+                contributors,
+                objectContributors,
+                objectOrigins.ConvertAll(o => new ObjectLineageItem(o.id, o.name, "", 0)),
+                levelCreator,
+                onCreatorClicked,
+                onLevelClicked);
+
+        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<ObjectLineageItem> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
         {
             if (contributors.Count == 0 && objectContributors.Count == 0 && objectOrigins.Count == 0)
             {
@@ -501,19 +539,11 @@ namespace LbpArchiveToolkit
                 }
             }
 
-            void PopulateLevelLinks(string header, List<(long id, string name)> levels)
+            void PopulateLevelLinks(string header, List<ObjectLineageItem> levels)
             {
                 dialog.txtMessage.Inlines.Add(new Run(header + "\n") { FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("LbpOrange") });
-                foreach (var l in levels)
-                {
-                    var link = new Hyperlink(new Run("• " + l.name)) { Foreground = (Brush)FindResource("LbpEmerald"), Cursor = Cursors.Hand, TextDecorations = null };
-                    link.MouseEnter += (s, ev) => link.TextDecorations = TextDecorations.Underline;
-                    link.MouseLeave += (s, ev) => link.TextDecorations = null;
-                    long id = l.id;
-                    link.Click += (s, ev) => { dialog.Close(); onLevelClicked(id); };
-                    dialog.txtMessage.Inlines.Add(link);
-                    dialog.txtMessage.Inlines.Add(new Run("\n"));
-                }
+                foreach (var entry in levels)
+                    AppendObjectLineageEntry(dialog.txtMessage.Inlines, entry, dialog, onCreatorClicked, onLevelClicked);
             }
 
             if (contributors.Count > 0)
@@ -528,32 +558,45 @@ namespace LbpArchiveToolkit
             }
             if (objectOrigins.Count > 0)
             {
-                PopulateLevelLinks("Uses objects from these levels:", objectOrigins);
+                string header = objectOrigins.Any(o => o.ObjectCount > 0)
+                    ? $"Uses {objectOrigins.Sum(o => o.ObjectCount):N0} object(s) from these levels:"
+                    : "Uses objects from these levels:";
+                PopulateLevelLinks(header, objectOrigins);
             }
 
             dialog.ShowDialog();
         }
 
         public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
+            => ShowObjectUsagesDialog(
+                levels.ConvertAll(l => new ObjectLineageItem(l.id, l.name, "", 0)),
+                false,
+                originLevelName,
+                _ => { },
+                onLevelClicked);
+
+        public void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
         {
             var dialog = new CustomDialog("", "Object Usages", false, viewService: this) { Owner = this };
-            
+
             // Expand the generic dialog for the usages view
             dialog.Width = 650;
             dialog.scrollMessage.MaxHeight = 600;
 
             dialog.txtMessage.Inlines.Clear();
-            dialog.txtMessage.Inlines.Add(new Run($"This is the possible origin for objects used in the following levels:\n\n") { FontSize = 14, Foreground = (Brush)FindResource("FgPrimary") });
-
-            foreach (var l in levels)
+            if (levels.Count == 0)
             {
-                var link = new Hyperlink(new Run("• " + l.name)) { Foreground = (Brush)FindResource("LbpEmerald"), Cursor = Cursors.Hand, TextDecorations = null };
-                link.MouseEnter += (s, ev) => link.TextDecorations = TextDecorations.Underline;
-                link.MouseLeave += (s, ev) => link.TextDecorations = null;
-                long id = l.id;
-                link.Click += (s, ev) => { dialog.Close(); onLevelClicked(id); };
-                dialog.txtMessage.Inlines.Add(link);
-                dialog.txtMessage.Inlines.Add(new Run("\n"));
+                dialog.txtMessage.Inlines.Add(new Run("No levels were found using objects from this level.") { FontSize = 14, Foreground = (Brush)FindResource("FgPrimary") });
+            }
+            else
+            {
+                string header = hasMoreThanLimit
+                    ? "Showing the top 500 levels using objects from this level (sorted by object count):"
+                    : $"Found {levels.Count:N0} {(levels.Count == 1 ? "level" : "levels")} using objects from this level (sorted by object count):";
+                dialog.txtMessage.Inlines.Add(new Run(header + "\n\n") { FontSize = 14, FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("LbpOrange") });
+
+                foreach (var entry in levels)
+                    AppendObjectLineageEntry(dialog.txtMessage.Inlines, entry, dialog, onCreatorClicked, onLevelClicked);
             }
 
             dialog.ShowDialog();
