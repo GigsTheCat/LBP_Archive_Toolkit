@@ -690,6 +690,49 @@ public class BackupManagerAndChildCtsTests : IDisposable
     }
 
     [Fact]
+    public async Task SelectLockedSubLevelBackup_PopulatesSlotFlagsFromSaveArchive()
+    {
+        string root = Path.Combine(_tempDir, "slot_flag_backups");
+        string backupPath = Path.Combine(root, "CUSA00063LEVEL00000042");
+        string sceSysDir = Path.Combine(backupPath, "sce_sys");
+        Directory.CreateDirectory(sceSysDir);
+
+        var info = new SlotInfo
+        {
+            NpHandle = "SlotFlagAuthor",
+            Name = "Flags Level",
+            Description = "Flags Desc",
+            RootLevelHash = Convert.ToHexStringLower(SHA1.HashData("root"u8)),
+            GameVersion = 3,
+            InitiallyLocked = true,
+            IsSubLevel = true,
+            Shareable = false
+        };
+        byte[] slt = SltbProcessor.MakeSlotList(LbpConstants.HEAD_LBP3_BASE, 0, 0, info);
+        byte[] sltHash = SHA1.HashData(slt);
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_BASE, 0, 0, sltHash,
+            new SortedDictionary<string, byte[]>(StringComparer.Ordinal) { [Convert.ToHexStringLower(sltHash)] = slt },
+            backupPath, isPs4: true);
+        File.WriteAllBytes(Path.Combine(sceSysDir, "param.sfo"),
+            Ps4SaveFormatter.MakeSfo("Flags Level", Path.GetFileName(backupPath), "SlotFlagAuthor", "Flags Desc", "CUSA00063", 512));
+
+        var vm = await CreateLoadedBackupManagerAsync(root);
+        var selected = Assert.Single(vm.BackupList);
+
+        // LoadBackupsAsync auto-selects the first backup, whose selection triggers the
+        // ReadSltbOnly-based populate of the slot flags.
+        await WaitUntilAsync(() => selected.IsLocked.HasValue);
+
+        Assert.True(selected.IsLocked);
+        Assert.True(selected.IsSubLevel);
+        Assert.False(selected.IsShareable);
+        Assert.True(vm.IsIconLockVisible);
+        Assert.Equal(0.85, vm.IconScale);
+
+        vm.Cleanup();
+    }
+
+    [Fact]
     public async Task ParseBackupFolder_Ps4Backup_ResolvesSceSysIconPath()
     {
         string root = Path.Combine(_tempDir, "icon_backups_ps4");

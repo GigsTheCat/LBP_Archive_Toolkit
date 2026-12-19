@@ -227,9 +227,9 @@ namespace LbpArchiveToolkit.ViewModels
                         bool isShareable = true;
 
                         await Task.Run(() => {
-                            var (_, _, _, sltHash, hashes) = Far4Archive.ReadSaveArchive(selected.FullPath!);
-                            string oldHashHex = Convert.ToHexStringLower(sltHash);
-                            if (hashes.TryGetValue(oldHashHex, out byte[]? sltData)) {
+                            byte[]? sltData = Far4Archive.ReadSltbOnly(selected.FullPath!, token);
+                            if (sltData != null)
+                            {
                                 sltData = SltbProcessor.DecompressSltData(sltData);
                                 (isLocked, isSubLevel, isShareable) = SltbProcessor.ReadSlotBools(sltData!);
                             }
@@ -312,9 +312,9 @@ namespace LbpArchiveToolkit.ViewModels
                     try
                     {
                         await Task.Run(() => {
-                            var (_, _, _, sltHash, hashes) = Far4Archive.ReadSaveArchive(selected.FullPath);
-                            string oldHashHex = Convert.ToHexStringLower(sltHash);
-                            if (hashes.TryGetValue(oldHashHex, out byte[]? sltData)) {
+                            byte[]? sltData = Far4Archive.ReadSltbOnly(selected.FullPath);
+                            if (sltData != null)
+                            {
                                 sltData = SltbProcessor.DecompressSltData(sltData);
                                 (isLocked, isSubLevel, isShareable) = SltbProcessor.ReadSlotBools(sltData!);
                             }

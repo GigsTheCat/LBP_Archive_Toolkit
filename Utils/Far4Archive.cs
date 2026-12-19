@@ -13,27 +13,100 @@ namespace LbpArchiveToolkit.Utils
 {
     public static class Far4Archive
     {
+        // Shared FAR4/FAR5 archive layout metadata detected from the chunk file names in a
+        // backup directory. ReadSaveArchive and ReadSltbOnly use this so their platform
+        // detection cannot drift between the two readers.
+        private sealed class ArchiveLayout
+        {
+            public string[] ChunkPaths = Array.Empty<string>();
+            public bool IsPs4;
+        }
+
+        private static ArchiveLayout DetectArchiveLayout(string bkpDir)
+        {
+            bool isPs4 = File.Exists(Path.Combine(bkpDir, "L0")) || File.Exists(Path.Combine(bkpDir, "sce_sys", "param.sfo"));
+            var paths = new List<string>();
+            for (int i = 0; ; i++)
+            {
+                string path = Path.Combine(bkpDir, isPs4 ? $"L{i}" : i.ToString());
+                if (!File.Exists(path)) break;
+                paths.Add(path);
+            }
+            return new ArchiveLayout { ChunkPaths = paths.ToArray(), IsPs4 = isPs4 };
+        }
+
+        // Validates the FAR4/FAR5 footer located at the end of a save archive.
+        // archiveTail holds the last 12 bytes of the archive; totalLength is the full
+        // archive size. Returns (isVita, rawEntryCount, rawFragments) or throws InvalidDataException.
+        private static (bool isVita, uint rawEntryCount, uint rawFragments) ValidateSaveFooter(long totalLength, ReadOnlySpan<byte> archiveTail)
+        {
+            // Minimum non-Vita archive size: 132 saveKey + 20 HMAC-SHA1 MAC + 8 footer.
+            if (totalLength < 160)
+                throw new InvalidDataException($"Save archive is truncated or corrupted ({totalLength} bytes; expected at least 160 bytes).");
+
+            uint magic = BinaryPrimitives.ReadUInt32BigEndian(archiveTail[^4..]);
+            if (magic != 0x46415234 && magic != 0x46415235)
+                throw new InvalidDataException("Invalid save archive header/footer magic (expected FAR4 or FAR5).");
+            bool isVita = magic == 0x46415235;
+
+            // Minimum Vita archive size: 140 saveKey + 20 MAC + 12 footer.
+            if (isVita && totalLength < 172)
+                throw new InvalidDataException($"Vita save archive is truncated or corrupted ({totalLength} bytes; expected at least 172 bytes).");
+
+            uint rawEntryCount = BinaryPrimitives.ReadUInt32BigEndian(archiveTail[^8..^4]);
+            uint rawFragments = 0;
+            if (isVita)
+                rawFragments = BinaryPrimitives.ReadUInt32LittleEndian(archiveTail[^12..^8]);
+
+            return (isVita, rawEntryCount, rawFragments);
+        }
+
+        // Computes long-armed archive region offsets from the validated footer values.
+        // All offsets computed with long arithmetic so crafted/corrupted values cannot wrap around in int.
+        // (Maximum rawFragments * 4 is ~16 GiB and rawEntryCount * 0x1c is ~78 GiB, both
+        // far below long.MaxValue, so these products cannot overflow in 64 bits.)
+        private static (bool isVita, long saveKeyOffset, long fatOffset, long hashOffset) ComputeArchiveOffsets(long totalLength, bool isVita, uint rawEntryCount, uint rawFragments)
+        {
+            long footerSize = isVita ? 12L : 8L;
+            long saveKeySize = isVita ? (140L + 4L * rawFragments) : 132L;
+            long fatOffset = totalLength - footerSize - 20L - (rawEntryCount * 0x1cL);
+            long saveKeyOffset = fatOffset - saveKeySize;
+            long hashOffset = (isVita ? 0x50L : 0x48L) + (saveKeySize - (isVita ? 140L : 132L));
+            return (isVita, saveKeyOffset, fatOffset, hashOffset);
+        }
+
+        // Shared bounds check so ReadSaveArchive and ReadSltbOnly cannot drift on validation rules.
+        private static void ValidateArchiveOffsets(long totalLength, bool isVita, long saveKeyOffset, long fatOffset, long hashOffset, uint rawEntryCount)
+        {
+            long footerSize = isVita ? 12L : 8L;
+            if (rawEntryCount > int.MaxValue
+                || saveKeyOffset < 0 || saveKeyOffset + hashOffset + 20L > fatOffset
+                || fatOffset < 0 || fatOffset > totalLength - footerSize - 20)
+                throw new InvalidDataException("Save archive footer or FAT table is corrupted.");
+        }
+
         public static (uint head, ushort branchId, ushort branchRev, byte[] sltHash, SortedDictionary<string, byte[]> hashes) ReadSaveArchive(string bkpDir)
         {
-            using var msArchive = new MemoryStream();
-            int chunkIndex = 0;
-            bool isPs4 = File.Exists(Path.Combine(bkpDir, "L0")) || File.Exists(Path.Combine(bkpDir, "sce_sys", "param.sfo"));
-            
-            while (File.Exists(Path.Combine(bkpDir, isPs4 ? $"L{chunkIndex}" : chunkIndex.ToString())))
-            {
-                byte[] chunk = File.ReadAllBytes(Path.Combine(bkpDir, isPs4 ? $"L{chunkIndex}" : chunkIndex.ToString()));
+            var layout = DetectArchiveLayout(bkpDir);
+            if (layout.ChunkPaths.Length == 0)
+                throw new InvalidDataException("Backup directory does not contain a valid FAR4 save archive (missing chunk files).");
 
-                bool isLast = !File.Exists(Path.Combine(bkpDir, isPs4 ? $"L{chunkIndex + 1}" : (chunkIndex + 1).ToString()));
+            using var msArchive = new MemoryStream();
+            for (int i = 0; i < layout.ChunkPaths.Length; i++)
+            {
+                byte[] chunk = File.ReadAllBytes(layout.ChunkPaths[i]);
+
+                // The last chunk stores the archive magic unencrypted in its final 4 bytes,
+                // so decrypt everything except those bytes.
                 int xxteaEnd = chunk.Length;
-                if (isLast) xxteaEnd -= 4;
+                if (i == layout.ChunkPaths.Length - 1) xxteaEnd -= 4;
 
                 Far4Crypto.XxteaDecrypt(chunk, xxteaEnd);
 
                 msArchive.Write(chunk, 0, chunk.Length);
-                chunkIndex++;
             }
 
-            if (chunkIndex == 0 || msArchive.Length == 0)
+            if (msArchive.Length == 0)
                 throw new InvalidDataException("Backup directory does not contain a valid FAR4 save archive (missing chunk files).");
 
             if (!msArchive.TryGetBuffer(out ArraySegment<byte> bufferSegment))
@@ -43,46 +116,12 @@ namespace LbpArchiveToolkit.Utils
             byte[] buffer = bufferSegment.Array!;
             int bufferLength = bufferSegment.Count;
 
-            // Minimum non-Vita archive size: 132 saveKey + 20 HMAC-SHA1 MAC + 8 footer.
-            if (bufferLength < 160)
-                throw new InvalidDataException($"Save archive is truncated or corrupted ({bufferLength} bytes; expected at least 160 bytes).");
+            var (isVita, rawEntryCount, rawFragments) = ValidateSaveFooter(bufferLength, new ReadOnlySpan<byte>(buffer, bufferSegment.Offset, bufferLength));
+            var (_, saveKeyOffset, fatOffset, hashOffset) = ComputeArchiveOffsets(bufferLength, isVita, rawEntryCount, rawFragments);
+            ValidateArchiveOffsets(bufferLength, isVita, saveKeyOffset, fatOffset, hashOffset, rawEntryCount);
 
             using var ms = new MemoryStream(buffer, bufferSegment.Offset, bufferLength, writable: false);
             using var br = new BinaryReader(ms);
-
-            ms.Position = bufferLength - 4;
-            uint magic = BinaryPrimitives.ReadUInt32BigEndian(br.ReadBytes(4));
-            if (magic != 0x46415234 && magic != 0x46415235)
-                throw new InvalidDataException("Invalid save archive header/footer magic (expected FAR4 or FAR5).");
-            bool isVita = magic == 0x46415235;
-
-            // Minimum Vita archive size: 140 saveKey + 20 MAC + 12 footer.
-            if (isVita && bufferLength < 172)
-                throw new InvalidDataException($"Vita save archive is truncated or corrupted ({bufferLength} bytes; expected at least 172 bytes).");
-
-            ms.Position = bufferLength - 8;
-            uint rawEntryCount = BinaryPrimitives.ReadUInt32BigEndian(br.ReadBytes(4));
-
-            uint rawFragments = 0;
-            if (isVita) {
-                ms.Position = bufferLength - 12;
-                rawFragments = BinaryPrimitives.ReadUInt32LittleEndian(br.ReadBytes(4));
-            }
-
-            // All offsets computed with long arithmetic so crafted/corrupted values cannot wrap around in int.
-            // (Maximum rawFragments * 4 is ~16 GiB and rawEntryCount * 0x1c is ~78 GiB, both
-            // far below long.MaxValue, so these products cannot overflow in 64 bits.)
-            long footerSize = isVita ? 12 : 8;
-            long saveKeySize = isVita ? (140L + 4L * rawFragments) : 132L;
-            long fatOffset = (long)bufferLength - footerSize - 20L - (rawEntryCount * 0x1cL);
-            long saveKeyOffset = fatOffset - saveKeySize;
-            long hashOffset = (isVita ? 0x50L : 0x48L) + (saveKeySize - (isVita ? 140L : 132L));
-
-            if (rawEntryCount > int.MaxValue
-                || saveKeySize < 132 || saveKeyOffset < 0
-                || fatOffset < 0 || fatOffset > (long)bufferLength - footerSize - 20
-                || saveKeyOffset + hashOffset + 20L > fatOffset)
-                throw new InvalidDataException("Save archive footer or FAT table is corrupted.");
 
             int entryCount = (int)rawEntryCount;
             int fatOffsetInt = (int)fatOffset;
@@ -138,6 +177,157 @@ namespace LbpArchiveToolkit.Utils
             }
 
             return (head, branchId, branchRev, sltHash, hashes);
+        }
+
+        // Lazily reads and XXTEA-decrypts each chunk at most once per ReadSltbOnly call,
+        // so only the chunks touched by the read ranges pay for decryption. Decrypted
+        // payloads are cached by chunk index for the lifetime of the call.
+        private sealed class LazyChunkReader
+        {
+            private readonly string[] _chunkPaths;
+            private readonly long[] _startOffsets;
+            private readonly int[] _lengths;
+            private readonly byte[]?[] _decrypted;
+
+            public LazyChunkReader(string[] chunkPaths, long[] startOffsets, int[] lengths)
+            {
+                _chunkPaths = chunkPaths;
+                _startOffsets = startOffsets;
+                _lengths = lengths;
+                _decrypted = new byte[]?[chunkPaths.Length];
+            }
+
+            private ReadOnlySpan<byte> GetChunk(int index)
+            {
+                byte[]? cached = _decrypted[index];
+                if (cached != null) return cached;
+
+                byte[] chunk = File.ReadAllBytes(_chunkPaths[index]);
+                int chunkLength = chunk.Length;
+
+                // The last chunk stores the archive magic unencrypted in its final 4 bytes,
+                // so decrypt everything except those bytes (same rule as ReadSaveArchive).
+                bool isLast = index == _chunkPaths.Length - 1;
+                int xxteaEnd = isLast ? chunkLength - 4 : chunkLength;
+                Far4Crypto.XxteaDecrypt(chunk, xxteaEnd);
+
+                _decrypted[index] = chunk;
+                return chunk;
+            }
+
+            // Copies bytes [archiveOffset, archiveOffset + destination.Length) from the
+            // (virtual) contiguous archive into destination, transparently spanning the
+            // PS3 0x240000 chunk boundaries.
+            public void Copy(long archiveOffset, Span<byte> destination)
+            {
+                long remaining = destination.Length;
+                long cursor = archiveOffset;
+                int written = 0;
+
+                while (remaining > 0)
+                {
+                    int index = _startOffsets.Length - 1;
+                    while (index > 0 && cursor < _startOffsets[index]) index--;
+
+                    int relative = (int)(cursor - _startOffsets[index]);
+                    int available = _lengths[index] - relative;
+                    if (available <= 0)
+                        throw new InvalidDataException($"Save archive is truncated ({Path.GetFileName(_chunkPaths[index])}).");
+
+                    int take = (int)Math.Min(available, remaining);
+                    ReadOnlySpan<byte> chunk = GetChunk(index);
+                    chunk[relative..(relative + take)].CopyTo(destination.Slice(written, take));
+                    cursor += take;
+                    written += take;
+                    remaining -= take;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Reads only the SLTb resource bytes from a save archive: validates the shared
+        /// FAR4/FAR5 footer, locates the matching FAT entry via the save-key SLTb hash,
+        /// and decrypts/copies just those bytes. Unlike <see cref="ReadSaveArchive"/>,
+        /// no resource dictionary, hex-string keys, or unrelated resource payloads are
+        /// allocated. Returns <c>null</c> when no valid FAT entry matches the SLTb hash.
+        /// </summary>
+        public static byte[]? ReadSltbOnly(string bkpDir, CancellationToken token = default)
+        {
+            var layout = DetectArchiveLayout(bkpDir);
+            if (layout.ChunkPaths.Length == 0)
+                throw new InvalidDataException("Backup directory does not contain a valid FAR4 save archive (missing chunk files).");
+
+            // Collect chunk metadata without reading the payloads up front; token is checked
+            // per chunk so a large multi-chunk archive can be cancelled mid-enumeration.
+            var chunkPaths = new List<string>(layout.ChunkPaths.Length);
+            var startOffsets = new List<long>(layout.ChunkPaths.Length);
+            var lengths = new List<int>(layout.ChunkPaths.Length);
+            long totalLength = 0;
+            foreach (string path in layout.ChunkPaths)
+            {
+                token.ThrowIfCancellationRequested();
+                FileInfo info = new(path);
+                if (!info.Exists || info.Length == 0)
+                    throw new InvalidDataException($"Save archive is truncated or corrupted ({info.Name}; missing or empty chunk).");
+
+                chunkPaths.Add(path);
+                startOffsets.Add(totalLength);
+                if (info.Length > int.MaxValue)
+                    throw new InvalidDataException($"Save archive chunk is too large ({info.Name}).");
+                lengths.Add((int)info.Length);
+                totalLength += info.Length;
+            }
+
+            if (totalLength < 160)
+                throw new InvalidDataException($"Save archive is truncated or corrupted ({totalLength} bytes; expected at least 160 bytes).");
+
+            var chunks = new LazyChunkReader(chunkPaths.ToArray(), startOffsets.ToArray(), lengths.ToArray());
+
+            // 1. Validate footer magic, entry count, fragment count and compute offsets.
+            Span<byte> tailBuffer = stackalloc byte[12];
+            chunks.Copy(totalLength - 12, tailBuffer);
+            var (isVita, rawEntryCount, rawFragments) = ValidateSaveFooter(totalLength, tailBuffer);
+            var (_, saveKeyOffset, fatOffset, hashOffset) = ComputeArchiveOffsets(totalLength, isVita, rawEntryCount, rawFragments);
+            ValidateArchiveOffsets(totalLength, isVita, saveKeyOffset, fatOffset, hashOffset, rawEntryCount);
+
+            // 2. Read the 20-byte SLTb hash from the save key.
+            Span<byte> sltHash = stackalloc byte[20];
+            chunks.Copy(saveKeyOffset + hashOffset, sltHash);
+
+            // 3. Scan FAT entries (28 bytes each: 20-byte hash, 4-byte BE offset, 4-byte BE size)
+            //    without allocating strings or byte arrays per entry. On a duplicate hash the
+            //    last matching entry wins, matching ReadSaveArchive's hashes[hash] = data semantics.
+            int entryCount = (int)rawEntryCount;
+            Span<byte> entryBuf = stackalloc byte[28];
+            Span<byte> hash = entryBuf[..20];
+            Span<byte> values = entryBuf[20..];
+            bool found = false;
+            uint foundOffset = 0, foundSize = 0;
+
+            for (int i = 0; i < entryCount; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                chunks.Copy(fatOffset + (long)i * 28, entryBuf);
+
+                uint offset = BinaryPrimitives.ReadUInt32BigEndian(values);
+                uint size = BinaryPrimitives.ReadUInt32BigEndian(values[4..]);
+
+                // Cast to long before adding so overflowing offsets/sizes cannot wrap around uint addition.
+                if ((long)offset + size > saveKeyOffset) continue;
+                if (!hash.SequenceEqual(sltHash)) continue;
+
+                foundOffset = offset;
+                foundSize = size;
+                found = true;
+            }
+
+            if (!found) return null;
+
+            // 4. Read the SLTb payload in one allocation.
+            byte[] data = foundSize == 0 ? Array.Empty<byte>() : new byte[foundSize];
+            if (data.Length > 0)
+                chunks.Copy(foundOffset, data);
+            return data;
         }
 
         public static void MakeSaveArchive(uint head, ushort branchId, ushort branchRev, byte[] sltHash, SortedDictionary<string, byte[]> hashes, string bkpDir, bool isPs4 = false, CancellationToken token = default)

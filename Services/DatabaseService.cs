@@ -180,7 +180,7 @@ namespace LbpArchiveToolkit.Services
             foreach (var param in plan.Parameters) cmd.Parameters.Add(param);
 
             var creatorCache = new Dictionary<string, string>();
-            var dateCache = new Dictionary<string, string>();
+            var dateCache = new DatabaseQueryBuilder.DateCache();
             var nameCache = new Dictionary<string, string>();
 
             using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
@@ -231,7 +231,7 @@ namespace LbpArchiveToolkit.Services
 
             var uniqueIds = levelIds.Distinct().ToList();
             var creatorCache = new Dictionary<string, string>();
-            var dateCache = new Dictionary<string, string>();
+            var dateCache = new DatabaseQueryBuilder.DateCache();
             var nameCache = new Dictionary<string, string>();
 
             const int batchSize = 500;

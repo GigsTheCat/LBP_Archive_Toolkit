@@ -21,10 +21,46 @@ namespace LbpArchiveToolkit.Services
         long ExL1,
         long ExT0,
         long ExT1,
-        int ParsedLimit);
+        int ParsedLimit,
+        long? PublishedAfterUnix,
+        long? PublishedBeforeUnix);
 
     internal static class DatabaseQueryBuilder
     {
+        private static readonly long MinUnixSeconds = DateTimeOffset.MinValue.ToUnixTimeSeconds();
+        private static readonly long MaxUnixSeconds = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+
+        internal sealed class DateCache
+        {
+            private readonly Dictionary<long, string> _dayCache = new();
+            private readonly Dictionary<string, string> _stringCache = new();
+
+            public string Resolve(SqliteDataReader reader, int colIndex)
+            {
+                if (reader.GetFieldType(colIndex) == typeof(string))
+                {
+                    string strVal = reader.GetString(colIndex);
+                    string truncated = strVal.Length <= 10 ? strVal : strVal.Substring(0, 10);
+                    if (_stringCache.TryGetValue(truncated, out string? cached) && cached != null)
+                        return cached;
+                    _stringCache[truncated] = truncated;
+                    return truncated;
+                }
+
+                if (!TryReadUnixSeconds(reader, colIndex, out long unixSeconds))
+                    return "Unknown";
+
+                long dayBucket = Math.DivRem(unixSeconds, 86400L, out long rem);
+                if (rem < 0) dayBucket--;
+                if (_dayCache.TryGetValue(dayBucket, out string? cachedDate) && cachedDate != null)
+                    return cachedDate;
+
+                string date = DateTimeOffset.FromUnixTimeSeconds(dayBucket * 86400L).ToString("yyyy-MM-dd");
+                _dayCache[dayBucket] = date;
+                return date;
+            }
+        }
+
         private static readonly FrozenDictionary<string, int> _genreToIntMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         {
             {"Platformer", 1}, {"Versus", 2}, {"Arcade", 3}, {"Cinematic", 4}, {"Fighter", 5},
@@ -124,6 +160,13 @@ namespace LbpArchiveToolkit.Services
             long searchIdVal = 0;
             bool isIdSearch = searchById;
             bool idSearchValid = searchById && hasKeyword && long.TryParse(keyword.Trim(), out searchIdVal);
+
+            long? publishedAfterUnix = advanced.PublishedAfter.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(advanced.PublishedAfter.Value, DateTimeKind.Utc)).ToUnixTimeSeconds()
+                : null;
+            long? publishedBeforeUnix = advanced.PublishedBefore.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(advanced.PublishedBefore.Value, DateTimeKind.Utc)).ToUnixTimeSeconds()
+                : null;
 
             (long reqL0, long reqL1) = BuildLabelBitmask(advanced.RequiredLabels);
             (long reqT0, long reqT1) = BuildTagBitmask(advanced.RequiredTags);
@@ -365,7 +408,9 @@ namespace LbpArchiveToolkit.Services
                 reqT0, reqT1,
                 exL0, exL1,
                 exT0, exT1,
-                parsedLimit);
+                parsedLimit,
+                publishedAfterUnix,
+                publishedBeforeUnix);
         }
 
         public static void AppendLevelSelectColumns(StringBuilder queryBuilder, DatabaseSchemaInfo schema, string pfx)
@@ -401,6 +446,32 @@ namespace LbpArchiveToolkit.Services
             in LevelSearchQueryPlan plan,
             byte[] sharedBlobBuffer)
         {
+            if (plan.PublishedAfterUnix.HasValue || plan.PublishedBeforeUnix.HasValue)
+            {
+                if (reader.IsDBNull(4)) return false;
+
+                if (reader.GetFieldType(4) == typeof(string))
+                {
+                    string rawStr = reader.GetString(4);
+                    string trimmed = rawStr.Length <= 10 ? rawStr : rawStr.Substring(0, 10);
+                    if (!DateTime.TryParse(trimmed, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out DateTime parsedDate))
+                        return false;
+
+                    if (advanced.PublishedAfter.HasValue && parsedDate < advanced.PublishedAfter.Value) return false;
+                    if (advanced.PublishedBefore.HasValue && parsedDate > advanced.PublishedBefore.Value) return false;
+                }
+                else
+                {
+                    if (!TryReadUnixSeconds(reader, 4, out long unixSeconds)) return false;
+
+                    if (plan.PublishedAfterUnix.HasValue && unixSeconds < plan.PublishedAfterUnix.Value) return false;
+                    if (plan.PublishedBeforeUnix.HasValue && unixSeconds > plan.PublishedBeforeUnix.Value) return false;
+                }
+            }
+
+            if (advanced.ExcludeTeamPick && !reader.IsDBNull(11) && reader.GetBoolean(11))
+                return false;
+
             if (plan.ReqL0 != 0 || plan.ReqL1 != 0)
             {
                 ReadBitmask(reader, 12, sharedBlobBuffer, out long l0, out long l1);
@@ -439,20 +510,6 @@ namespace LbpArchiveToolkit.Services
                     return false;
             }
 
-            if (advanced.PublishedAfter.HasValue || advanced.PublishedBefore.HasValue)
-            {
-                if (reader.IsDBNull(4)) return false;
-
-                string? rawDate = FormatDate(reader.GetValue(4));
-                if (!DateTime.TryParse(rawDate, out DateTime parsedDate)) return false;
-
-                if (advanced.PublishedAfter.HasValue && parsedDate < advanced.PublishedAfter.Value) return false;
-                if (advanced.PublishedBefore.HasValue && parsedDate > advanced.PublishedBefore.Value) return false;
-            }
-
-            if (advanced.ExcludeTeamPick && !reader.IsDBNull(11) && reader.GetBoolean(11))
-                return false;
-
             return true;
         }
 
@@ -463,7 +520,7 @@ namespace LbpArchiveToolkit.Services
             HashSet<long>? heartedLevels,
             HashSet<long>? playlistLevels,
             Dictionary<string, string> creatorCache,
-            Dictionary<string, string> dateCache,
+            DateCache dateCache,
             Dictionary<string, string> nameCache)
         {
             bool isSaved = savedLevels != null && savedLevels.Contains(id);
@@ -487,23 +544,7 @@ namespace LbpArchiveToolkit.Services
                 _ => "Unk"
             };
 
-            string date = "Unknown";
-            if (!reader.IsDBNull(4))
-            {
-                string? raw = FormatDate(reader.GetValue(4));
-                if (raw != null)
-                {
-                    if (dateCache.TryGetValue(raw, out var cachedDate) && cachedDate != null)
-                    {
-                        date = cachedDate;
-                    }
-                    else
-                    {
-                        dateCache[raw] = raw;
-                        date = raw;
-                    }
-                }
-            }
+            string date = !reader.IsDBNull(4) ? dateCache.Resolve(reader, 4) : "Unknown";
 
             return new LevelItem
             {
@@ -888,20 +929,29 @@ namespace LbpArchiveToolkit.Services
             return names;
         }
 
-        private static string FormatDate(object val)
+        private static bool TryNormalizeUnixSeconds(long raw, out long unixSeconds)
         {
-            if (val == null || val is DBNull) return "Unknown";
+            unixSeconds = raw > 9999999999L ? raw / 1000L : raw;
+            return unixSeconds >= MinUnixSeconds && unixSeconds <= MaxUnixSeconds;
+        }
+
+        private static bool TryReadUnixSeconds(SqliteDataReader reader, int colIndex, out long unixSeconds)
+        {
+            if (reader.GetFieldType(colIndex) == typeof(long))
+            {
+                return TryNormalizeUnixSeconds(reader.GetInt64(colIndex), out unixSeconds);
+            }
+
             try
             {
-                if (val is string strVal) return strVal.Length <= 10 ? strVal : strVal.Substring(0, 10);
-                long v = Convert.ToInt64(val);
-                if (v > 9999999999) v /= 1000;
-                return DateTimeOffset.FromUnixTimeSeconds(v).ToString("yyyy-MM-dd");
+                long raw = Convert.ToInt64(reader.GetValue(colIndex));
+                return TryNormalizeUnixSeconds(raw, out unixSeconds);
             }
             catch (Exception ex)
             {
-                LogManager.Log("DatabaseQueryBuilder.FormatDate", ex);
-                return "Unknown";
+                LogManager.Log("DatabaseQueryBuilder.TryReadUnixSeconds", ex);
+                unixSeconds = 0;
+                return false;
             }
         }
 

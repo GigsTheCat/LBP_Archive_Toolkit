@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Threading;
+using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Utils;
 using Xunit;
 
@@ -291,5 +293,193 @@ public class Far4CryptoAndArchiveTests : IDisposable
         Assert.NotEqual(0u, head);
         Assert.Equal(20, sltHash.Length);
         Assert.Empty(hashes);
+    }
+
+    // ------------------------------------------------------------- ReadSltbOnly
+
+    [Theory]
+    [InlineData(false)] // PS3 single-chunk
+    [InlineData(true)]  // PS4 single-chunk
+    public void ReadSltbOnly_SingleChunk_ReturnsExactSltbPayload(bool isPs4)
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_single_" + (isPs4 ? "ps4" : "ps3"));
+        Directory.CreateDirectory(saveDir);
+
+        byte[] sltPayload = SltbProcessor.MakeSlotList(
+            isPs4 ? LbpConstants.HEAD_LBP3_PS4_BASE : LbpConstants.HEAD_LBP3_BASE, 0x1234, 0x7,
+            // PS4 backups also use GameVersion = 3 in the slot list.
+            new SlotInfo { NpHandle = "Author", Name = "Sltb Only Test", GameVersion = 3 });
+        byte[] sltHash = SHA1.HashData(sltPayload);
+
+        Far4Archive.MakeSaveArchive(
+            isPs4 ? LbpConstants.HEAD_LBP3_PS4_BASE : LbpConstants.HEAD_LBP3_BASE,
+            0x1234, 0x7, sltHash,
+            new SortedDictionary<string, byte[]>(StringComparer.Ordinal) { [Convert.ToHexStringLower(sltHash)] = sltPayload },
+            saveDir, isPs4);
+
+        Assert.Equal(sltPayload, Far4Archive.ReadSltbOnly(saveDir));
+    }
+
+    [Fact]
+    public void ReadSltbOnly_Ps3MultiChunk_SltbInFirstChunk_ReturnsExactSltbPayload()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_multichunk_first");
+        Directory.CreateDirectory(saveDir);
+
+        byte[] sltPayload = SltbProcessor.MakeSlotList(LbpConstants.HEAD_LBP3_BASE, 0, 0,
+            new SlotInfo { NpHandle = "Author", Name = "Multi A", GameVersion = 3 });
+        byte[] sltHash = SHA1.HashData(sltPayload);
+
+        // Sorts after the SLTb hash, so sltPayload stays at offset 0 in chunk 0 while the
+        // blob (sized past the 0x240000 chunk size) spans into chunk 1 with the
+        // saveKey/FAT/footer following it in chunk 1.
+        byte[] largeBlob = new byte[2_500_000];
+        Random.Shared.NextBytes(largeBlob);
+
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_BASE, 0, 0, sltHash,
+            new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                ["ffffffffffffffffffffffffffffffffffffffff"] = largeBlob,
+                [Convert.ToHexStringLower(sltHash)] = sltPayload
+            },
+            saveDir, isPs4: false);
+
+        Assert.True(File.Exists(Path.Combine(saveDir, "0")));
+        Assert.True(File.Exists(Path.Combine(saveDir, "1")));
+        Assert.Equal(sltPayload, Far4Archive.ReadSltbOnly(saveDir));
+    }
+
+    [Fact]
+    public void ReadSltbOnly_Ps3MultiChunk_SltbCrossingBoundary_ReturnsExactSltbPayload()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_multichunk_second");
+        Directory.CreateDirectory(saveDir);
+
+        byte[] sltPayload = SltbProcessor.MakeSlotList(LbpConstants.HEAD_LBP3_BASE, 0, 0,
+            new SlotInfo { NpHandle = "Author", Name = "Multi B", GameVersion = 3 });
+        byte[] sltHash = SHA1.HashData(sltPayload);
+
+        // The all-zero hex key sorts first, so the filler resource lands at offset 0 and the
+        // SLTb payload right after it. Sizing the filler to end mid-payload guarantees the
+        // SLTb bytes straddle the 0x240000 PS3 chunk boundary into chunk 1.
+        byte[] justUnderChunk = new byte[0x240000 - sltPayload.Length / 2];
+        Random.Shared.NextBytes(justUnderChunk);
+
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_BASE, 0, 0, sltHash,
+            new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                ["0000000000000000000000000000000000000000"] = justUnderChunk,
+                [Convert.ToHexStringLower(sltHash)] = sltPayload
+            },
+            saveDir, isPs4: false);
+
+        Assert.True(File.Exists(Path.Combine(saveDir, "0")));
+        Assert.True(File.Exists(Path.Combine(saveDir, "1")));
+        Assert.Equal(sltPayload, Far4Archive.ReadSltbOnly(saveDir));
+    }
+
+    [Fact]
+    public void ReadSltbOnly_EmptyDirectory_ThrowsInvalidData()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_empty");
+        Directory.CreateDirectory(saveDir);
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir));
+        Assert.NotNull(ex);
+        Assert.IsType<InvalidDataException>(ex);
+    }
+
+    [Fact]
+    public void ReadSltbOnly_DirectoryWithOnlyParamSfo_ThrowsInvalidData()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_param_sfo_only");
+        Directory.CreateDirectory(Path.Combine(saveDir, "sce_sys"));
+        File.WriteAllBytes(Path.Combine(saveDir, "sce_sys", "param.sfo"), new byte[64]);
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir));
+        Assert.NotNull(ex);
+        Assert.IsType<InvalidDataException>(ex);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    public void ReadSltbOnly_TruncatedChunk_ThrowsInvalidData(int chunkLength)
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_truncated_" + chunkLength);
+        Directory.CreateDirectory(saveDir);
+        File.WriteAllBytes(Path.Combine(saveDir, "0"), new byte[chunkLength]);
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir));
+        Assert.NotNull(ex);
+        Assert.IsType<InvalidDataException>(ex);
+    }
+
+    [Fact]
+    public void ReadSltbOnly_InvalidFooterMagic_ThrowsInvalidData()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_bad_magic");
+        Directory.CreateDirectory(saveDir);
+        byte[] chunk = BuildCorruptChunk(200, entryCount: 1, encrypt: false); // >= 160 bytes
+        chunk[196] = (byte)'X'; // last 4 bytes: "XAR4" instead of "FAR4"
+        chunk[197] = (byte)'A';
+        chunk[198] = (byte)'R';
+        chunk[199] = (byte)'4';
+        Far4Crypto.XxteaEncrypt(chunk, chunk.Length - 4);
+        File.WriteAllBytes(Path.Combine(saveDir, "0"), chunk);
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir));
+        Assert.NotNull(ex);
+        Assert.IsType<InvalidDataException>(ex);
+        Assert.False(ex is ArgumentOutOfRangeException or IndexOutOfRangeException);
+    }
+
+    [Theory]
+    [InlineData(0x10000000u)] // entryCount * 0x1c overflows/underflows long-derived offsets
+    [InlineData(0xFFFFFFFFu)] // > int.MaxValue, and corrupting saveKeyOffset
+    public void ReadSltbOnly_CorruptedEntryCount_ThrowsInvalidData(uint entryCount)
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_corrupt_entrycount_" + entryCount);
+        Directory.CreateDirectory(saveDir);
+        File.WriteAllBytes(Path.Combine(saveDir, "0"), BuildCorruptChunk(176, entryCount));
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir));
+        Assert.NotNull(ex);
+        Assert.IsType<InvalidDataException>(ex);
+        Assert.False(ex is ArgumentOutOfRangeException or IndexOutOfRangeException);
+    }
+
+    [Theory]
+    [InlineData(0xFFFFFFF0u, 0x20u)]       // offset + size wraps around uint addition
+    [InlineData(0x00000020u, 0xFFFFFFE0u)] // sum wraps to huge in long arithmetic
+    [InlineData(0x80000000u, 0x80000000u)] // sum overflows to 0 in uint
+    [InlineData(0x00000010u, 0x80000020u)] // no wrap, but size exceeds saveKeyOffset
+    public void ReadSltbOnly_FatEntryWithOverflowingOffsetSize_ReturnsNullWithoutThrowing(uint offset, uint size)
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_fat_overflow_" + offset + "_" + size);
+        Directory.CreateDirectory(saveDir);
+        byte[] chunk = BuildChunkWithOverflowingFatEntry(offset, size);
+        File.WriteAllBytes(Path.Combine(saveDir, "0"), chunk);
+
+        // Parsing succeeds but the single (corrupted) FAT entry is skipped, so no SLTb
+        // payload can be resolved for the save-key hash.
+        Assert.Null(Far4Archive.ReadSltbOnly(saveDir));
+    }
+
+    [Fact]
+    public void ReadSltbOnly_PreCancelledToken_ThrowsOperationCanceled()
+    {
+        string saveDir = Path.Combine(_tempDir, "sltb_cancelled");
+        Directory.CreateDirectory(saveDir);
+        Far4Archive.MakeSaveArchive(LbpConstants.HEAD_LBP3_BASE, 0, 0, SHA1.HashData("x"u8),
+            new SortedDictionary<string, byte[]>(StringComparer.Ordinal) { [Convert.ToHexStringLower(SHA1.HashData("x"u8))] = new byte[64] },
+            saveDir, isPs4: false);
+
+        var cancellationTokenSource = new CancellationTokenSource();
+        cancellationTokenSource.Cancel();
+
+        var ex = Record.Exception(() => Far4Archive.ReadSltbOnly(saveDir, cancellationTokenSource.Token));
+        Assert.NotNull(ex);
+        Assert.IsType<OperationCanceledException>(ex);
     }
 }

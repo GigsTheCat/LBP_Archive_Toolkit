@@ -150,6 +150,41 @@ public class DatabaseServiceTests : IDisposable
         tx.Commit();
     }
 
+    private void InsertTestLevel(long id, string name, object timestamp)
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var insSlot = conn.CreateCommand();
+        insSlot.CommandText = """
+            INSERT INTO slot (id, npHandle, name, gameVersion, timestamp, description, rootLevel, icon)
+            VALUES (@id, 'CreatorAlpha', @name, 0, @ts, @name, @hash, '01020304');
+            """;
+        insSlot.Parameters.AddWithValue("@id", id);
+        insSlot.Parameters.AddWithValue("@name", name);
+        insSlot.Parameters.AddWithValue("@ts", timestamp);
+        insSlot.Parameters.AddWithValue("@hash", $"{id:x40}");
+        insSlot.ExecuteNonQuery();
+
+        using var insFts = conn.CreateCommand();
+        insFts.CommandText = "INSERT INTO slot_fts (id, name, npHandle, description) VALUES (@id, @name, 'CreatorAlpha', @name);";
+        insFts.Parameters.AddWithValue("@id", id);
+        insFts.Parameters.AddWithValue("@name", name);
+        insFts.ExecuteNonQuery();
+    }
+
+    private async Task<List<LevelItem>> SearchAsync(DatabaseService db, string keyword, AdvancedSearchCriteria criteria)
+    {
+        var results = new List<LevelItem>();
+        await foreach (var lvl in db.SearchLevelsAsync(
+            keyword, exact: false, searchDesc: false, gameFilter: 0,
+            genreFilter: "All Genres", limitFilter: "100",
+            new HashSet<long>(), new HashSet<long>(), new HashSet<long>(), criteria))
+        {
+            results.Add(lvl);
+        }
+        return results;
+    }
+
     [Fact]
     public async Task SchemaFlagsAndFeatureDetection_ReflectTestDatabase()
     {
@@ -331,6 +366,72 @@ public class DatabaseServiceTests : IDisposable
             }
             Assert.Single(valid);
             Assert.Equal(2, valid[0].Id);
+        }
+    }
+
+    [Fact]
+    public async Task GetLevelsByIdsAsync_DateFormatting_UsesUtcDayBucket()
+    {
+        // 2023-11-14 00:00:01Z and 23:59:59Z share a UTC day bucket.
+        InsertTestLevel(910, "Utc Day Start", 1699920001L);
+        InsertTestLevel(911, "Utc Day End", 1700006399L);
+        // Millisecond-precision timestamp (> 9999999999L): 1700000002 seconds → 2023-11-14.
+        InsertTestLevel(912, "Millis Timestamp", 1700000002000L);
+        // Pre-1970 negative timestamp: -1 = 1969-12-31 23:59:59Z (floor division, not truncation).
+        InsertTestLevel(913, "Pre Epoch Timestamp", -1L);
+
+        using var db = new DatabaseService(_dbPath);
+        var results = await db.GetLevelsByIdsAsync(new long[] { 910, 911, 912, 913 });
+
+        Assert.Equal("2023-11-14", results[910].Date);
+        Assert.Equal("2023-11-14", results[911].Date);
+        Assert.Equal("2023-11-14", results[912].Date);
+        Assert.Equal("1969-12-31", results[913].Date);
+    }
+
+    [Fact]
+    public async Task SearchLevelsAsync_DateFilters_CompareNumericTimestampsAtExactSecondBoundaries()
+    {
+        // 2010-01-01 12:00:00Z.
+        InsertTestLevel(920, "Noon Boundary Level", 1262347200L);
+
+        using var db = new DatabaseService(_dbPath);
+
+        // PublishedBefore at midnight excludes the noon level.
+        Assert.Empty(await SearchAsync(db, "Noon Boundary", new AdvancedSearchCriteria { PublishedBefore = new DateTime(2010, 1, 1) }));
+        // PublishedBefore at 23:59:59 includes it.
+        Assert.Single(await SearchAsync(db, "Noon Boundary", new AdvancedSearchCriteria { PublishedBefore = new DateTime(2010, 1, 1, 23, 59, 59) }));
+        // Inclusive exact-second bound.
+        Assert.Single(await SearchAsync(db, "Noon Boundary", new AdvancedSearchCriteria { PublishedAfter = new DateTime(2010, 1, 1, 12, 0, 0) }));
+        Assert.Empty(await SearchAsync(db, "Noon Boundary", new AdvancedSearchCriteria { PublishedAfter = new DateTime(2010, 1, 1, 12, 0, 1) }));
+    }
+
+    [Fact]
+    public async Task SearchLevelsAsync_DateFilters_HandleMillisecondAndStringTimestamps()
+    {
+        InsertTestLevel(930, "Millis Filter Level", 1339754402000L); // 2012-06-15 10:00:02Z in ms
+        InsertTestLevel(931, "Plain Date String Level", "2012-06-15");
+        InsertTestLevel(932, "Datetime String Level", "2012-06-15T10:00:00Z");
+
+        using var db = new DatabaseService(_dbPath);
+
+        foreach (string keyword in new[] { "Millis Filter", "Plain Date String", "Datetime String" })
+        {
+            // String timestamps truncate to their UTC date; millisecond timestamps normalize to seconds.
+            var results = await SearchAsync(db, keyword, new AdvancedSearchCriteria());
+            Assert.Single(results);
+            Assert.Equal("2012-06-15", results[0].Date);
+        }
+
+        // Date-only bounds include all three; bounds outside the day exclude them.
+        foreach (string keyword in new[] { "Millis Filter", "Plain Date String", "Datetime String" })
+        {
+            Assert.Single(await SearchAsync(db, keyword, new AdvancedSearchCriteria
+            {
+                PublishedAfter = new DateTime(2012, 6, 14),
+                PublishedBefore = new DateTime(2012, 6, 16),
+            }));
+            Assert.Empty(await SearchAsync(db, keyword, new AdvancedSearchCriteria { PublishedBefore = new DateTime(2012, 6, 14) }));
         }
     }
 
