@@ -577,29 +577,8 @@ namespace LbpArchiveToolkit
 
         public void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
         {
-            var dialog = new CustomDialog("", "Object Usages", false, viewService: this) { Owner = this };
-
-            // Expand the generic dialog for the usages view
-            dialog.Width = 650;
-            dialog.scrollMessage.MaxHeight = 600;
-
-            dialog.txtMessage.Inlines.Clear();
-            if (levels.Count == 0)
-            {
-                dialog.txtMessage.Inlines.Add(new Run("No levels were found using objects from this level.") { FontSize = 14, Foreground = (Brush)FindResource("FgPrimary") });
-            }
-            else
-            {
-                string header = hasMoreThanLimit
-                    ? "Showing the top 500 levels using objects from this level (sorted by object count):"
-                    : $"Found {levels.Count:N0} {(levels.Count == 1 ? "level" : "levels")} using objects from this level (sorted by object count):";
-                dialog.txtMessage.Inlines.Add(new Run(header + "\n\n") { FontSize = 14, FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("LbpOrange") });
-
-                foreach (var entry in levels)
-                    AppendObjectLineageEntry(dialog.txtMessage.Inlines, entry, dialog, onCreatorClicked, onLevelClicked);
-            }
-
-            dialog.ShowDialog();
+            new ObjectUsagesDialog(levels, hasMoreThanLimit, originLevelName, onCreatorClicked, onLevelClicked, this)
+                { Owner = ResolveOwnerWindow(this) }.ShowDialog();
         }
 
         public string? ShowOpenFileDialog(string filter, string title)

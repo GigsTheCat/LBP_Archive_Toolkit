@@ -1,0 +1,212 @@
+<Window x:Class="LbpArchiveToolkit.ObjectUsagesDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:utils="clr-namespace:LbpArchiveToolkit.Utils"
+        Title="Object Usages" Width="740" Height="640" MinWidth="540" MinHeight="420"
+        WindowStartupLocation="CenterOwner"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        MouseLeftButtonDown="Window_MouseLeftButtonDown"
+        FontFamily="Segoe UI" Topmost="False">
+
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+
+        <ControlTemplate x:Key="LinkButtonTemplate" TargetType="Button">
+            <TextBlock x:Name="txt" Text="{TemplateBinding Content}"
+                       Foreground="{TemplateBinding Foreground}"
+                       FontWeight="SemiBold" Cursor="Hand"
+                       HorizontalAlignment="Left" VerticalAlignment="Center"
+                       Padding="4,2" TextTrimming="CharacterEllipsis"/>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="txt" Property="TextDecorations" Value="Underline"/>
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+
+        <Style x:Key="BtnClose" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
+            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
+            <Setter Property="MinWidth" Value="110"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#FF4A9F"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="BtnClear" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
+            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
+            <Setter Property="MinWidth" Value="70"/>
+            <Setter Property="Margin" Value="10,0,0,0"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#FF4A9F"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="FilterPlaceholderStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="12,0,0,0"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding FilterText}" Value="">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding FilterText}" Value="{x:Null}">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ClearButtonStyle" TargetType="Button" BasedOn="{StaticResource BtnClear}">
+            <Setter Property="Visibility" Value="Visible"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding FilterText}" Value="">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding FilterText}" Value="{x:Null}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="UsageLinkButtonStyle" TargetType="Button">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True">
+                    <Setter Property="Foreground" Value="White"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="LevelLinkStyle" TargetType="Button" BasedOn="{StaticResource UsageLinkButtonStyle}">
+            <Setter Property="Foreground" Value="{DynamicResource LbpEmerald}"/>
+        </Style>
+
+        <Style x:Key="CreatorLinkStyle" TargetType="Button" BasedOn="{StaticResource UsageLinkButtonStyle}">
+            <Setter Property="Foreground" Value="{DynamicResource LbpCyan}"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HasKnownCreator}" Value="True">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="UnknownCreatorStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Padding" Value="4,2"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HasKnownCreator}" Value="True">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True">
+                    <Setter Property="Foreground" Value="White"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="NoResultsStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource FgPrimary}"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShowNoResults}" Value="True">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+
+    <Border Background="{DynamicResource BgPrimary}" CornerRadius="14" BorderThickness="1" BorderBrush="{DynamicResource BorderSubtle}">
+    <ContentControl Style="{DynamicResource PopitCard}" Margin="8" Padding="20">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <StackPanel Grid.Row="0" Margin="0,0,0,10">
+                <TextBlock Text="{Binding Title}" Foreground="{DynamicResource LbpOrange}" FontSize="22" FontWeight="Black"/>
+                <TextBlock Text="{Binding SummaryText}" Foreground="{DynamicResource FgSecondary}" FontSize="13" FontWeight="SemiBold" Margin="0,4,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+
+            <Rectangle Grid.Row="1" Fill="{DynamicResource BorderSubtle}" Height="2" RadiusX="1" RadiusY="1" Margin="0,0,0,15"/>
+
+            <Grid Grid.Row="2" Margin="0,0,0,12" Visibility="{Binding IsEmpty, Converter={StaticResource InverseBoolToVis}}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <Grid Grid.Column="0">
+                    <TextBox Text="{Binding FilterText, UpdateSourceTrigger=PropertyChanged}" Height="32"/>
+                    <TextBlock Text="Filter by level or creator..." Style="{StaticResource FilterPlaceholderStyle}"/>
+                </Grid>
+
+                <Button Grid.Column="1" Content="CLEAR" Command="{Binding ClearFilterCommand}" Style="{StaticResource ClearButtonStyle}"/>
+            </Grid>
+
+            <Grid Grid.Row="3">
+                <DataGrid ItemsSource="{Binding LevelsView}"
+                          EnableRowVirtualization="True"
+                          VirtualizingPanel.IsVirtualizing="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling"
+                          ScrollViewer.CanContentScroll="True"
+                          RowHeight="32" IsReadOnly="True" AutoGenerateColumns="False"
+                          HeadersVisibility="Column" GridLinesVisibility="None"
+                          Background="Transparent" RowBackground="Transparent" AlternatingRowBackground="#15FFFFFF"
+                          Foreground="{DynamicResource FgPrimary}" BorderThickness="0"
+                          Visibility="{Binding IsEmpty, Converter={StaticResource InverseBoolToVis}}">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="LEVEL NAME" Width="*" SortMemberPath="LevelName">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Button Content="{Binding LevelName}" Command="{Binding DataContext.LevelClickedCommand, RelativeSource={RelativeSource AncestorType=DataGrid}}" CommandParameter="{Binding}"
+                                            Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource LevelLinkStyle}"
+                                            Background="Transparent" BorderThickness="0" Padding="0" Focusable="False"
+                                            HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="CREATOR" Width="180" SortMemberPath="Creator">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Button Content="{Binding Creator}" Command="{Binding DataContext.CreatorClickedCommand, RelativeSource={RelativeSource AncestorType=DataGrid}}" CommandParameter="{Binding}"
+                                                Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource CreatorLinkStyle}"
+                                                Background="Transparent" BorderThickness="0" Padding="0" Focusable="False"
+                                                HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                                utils:CreatorPreviewBehavior.CreatorName="{Binding KnownCreator}"/>
+                                        <TextBlock Text="Unknown" Style="{StaticResource UnknownCreatorStyle}"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="OBJECTS" Width="100" SortMemberPath="ObjectCount"
+                                            Binding="{Binding ObjectCount, StringFormat=N0}"
+                                            ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock Text="No levels match your filter." Style="{StaticResource NoResultsStyle}"/>
+            </Grid>
+
+            <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
+                <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnClose}"/>
+            </StackPanel>
+        </Grid>
+    </ContentControl>
+    </Border>
+</Window>
