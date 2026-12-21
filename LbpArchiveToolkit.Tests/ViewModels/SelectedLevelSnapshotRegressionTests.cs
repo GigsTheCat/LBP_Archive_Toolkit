@@ -8,6 +8,7 @@ using LbpArchiveToolkit.Services;
 using LbpArchiveToolkit.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
+using LbpArchiveToolkit.Tests.TestHelpers;
 
 namespace LbpArchiveToolkit.Tests.ViewModels;
 
@@ -512,65 +513,20 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
     }
 
     /// <summary>Minimal IViewService stub that records dialog invocations and alerts.</summary>
-    private sealed class RecordingViewService : IViewService
+    private sealed class RecordingViewService : TestViewService
     {
-        public List<string> Alerts { get; } = new();
         public ContributorsCall? ContributorsDialogCalls { get; private set; }
         public ObjectUsagesCall? ObjectUsagesDialogCalls { get; private set; }
         public LevelItem? PlaylistDialogLevel { get; private set; }
 
-        public bool HasContributorsTable => false;
-        public bool HasObjectContributorsTable => false;
-        public DatabaseService DatabaseService => throw new NotImplementedException();
-        public System.Net.Http.HttpClient HttpClient { get; } = new();
-        public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
-        public void InitiateCreatorSearch(string npHandle) { }
-        public void InitiateContributionsSearch(string npHandle) { }
-        public void InitiateObjectsSearch(string npHandle) { }
-        public Task InitiateBatchDownloadAsync(UserItem user) => Task.CompletedTask;
-        public void ClearSavedLevels() { }
-        public bool ShowInputDialog(string message, string title, string defaultText, out string inputText) { inputText = ""; return false; }
-        public bool ShowMissingDatabaseDialog() => false;
-        public void ApplyTheme(string themeName) { }
-        public bool ShowSettingsDialog() => false;
-        public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties) => null;
-        public void ShowToast(string message, string targetElementName) { }
-        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        public override void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ContributorsDialogCalls = new ContributorsCall(levelCreator, onCreatorClicked, onLevelClicked);
-        public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
+        public override void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
             => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName, false, _ => { }, onLevelClicked);
-        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<ObjectLineageItem> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        public override void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<ObjectLineageItem> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ContributorsDialogCalls = new ContributorsCall(levelCreator, onCreatorClicked, onLevelClicked);
-        public void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
+        public override void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName, hasMoreThanLimit, onCreatorClicked, onLevelClicked);
-        public bool Confirm(string message, string title) => true;
-        public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked) { isChecked = false; return false; }
-        public void Alert(string message, string title) => Alerts.Add($"{title}: {message}");
-        public void OpenBackupManager() { }
-        public void OpenHeartedLevels() { }
-        public void OpenHeartedCreators() { }
-        public void OpenPlaylists() { }
-        public void ShowAddToPlaylistDialog(LevelItem level) => PlaylistDialogLevel = level;
-        public void OpenDownloads() { }
-        public void OpenLogViewer() { }
-        public void OpenAbout() { }
-        public IProgressDialog ShowProgressWindow(string title) => throw new NotImplementedException();
-        public string? ShowOpenFileDialog(string filter, string title) => null;
-        public string? ShowSaveFileDialog(string filter, string title, string defaultFileName) => null;
-        public string? ShowOpenFolderDialog(string title) => null;
-        public string? ShowImageCropDialog(string imagePath) => null;
-        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable) => default;
-        public void ShowTextureViewerDialog(string backupPath, string levelName) { }
-        public void SetClipboardText(string text) { }
-        public void SetClipboardImage(object image) { }
-        public void OpenUrl(string url) { }
-        public void OpenDirectory(string path) { }
-        public object? LoadImage(string filePath) => null;
-        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) => default;
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
-        public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
-        public void SaveImageToFile(object image, string filePath) { }
-        public void InvokeOnUIThread(Action action) => action();
-        public Task InvokeOnUIThreadAsync(Action action) { action(); return Task.CompletedTask; }
+        public override void ShowAddToPlaylistDialog(LevelItem level) => PlaylistDialogLevel = level;
     }
 }

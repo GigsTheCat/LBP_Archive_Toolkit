@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,6 +10,7 @@ using LbpArchiveToolkit.Services;
 using LbpArchiveToolkit.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
+using LbpArchiveToolkit.Tests.TestHelpers;
 
 namespace LbpArchiveToolkit.Tests.ViewModels;
 
@@ -27,7 +27,7 @@ public class SearchHistoryNavigationTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _dbPath;
-    private readonly StubViewService _viewService = new();
+    private readonly TestViewService _viewService = new();
     private readonly List<LevelItem> _originalHeartedLevels;
     private readonly List<UserItem> _originalHeartedCreators;
 
@@ -285,57 +285,4 @@ public class SearchHistoryNavigationTests : IDisposable
         Assert.True(vm.BackCommand.CanExecute(null));
     }
 
-    private sealed class StubViewService : IViewService
-    {
-        public List<string> Alerts { get; } = new();
-
-        public bool HasContributorsTable => false;
-        public bool HasObjectContributorsTable => false;
-        public DatabaseService DatabaseService => throw new NotImplementedException();
-        public HttpClient HttpClient => _defaultHttpClient;
-        private readonly HttpClient _defaultHttpClient = new();
-        public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
-        public void InitiateCreatorSearch(string npHandle) { }
-        public void InitiateContributionsSearch(string npHandle) { }
-        public void InitiateObjectsSearch(string npHandle) { }
-        public Task InitiateBatchDownloadAsync(UserItem user) => Task.CompletedTask;
-        public void ClearSavedLevels() { }
-        public bool ShowInputDialog(string message, string title, string defaultText, out string inputText) { inputText = ""; return false; }
-        public bool ShowMissingDatabaseDialog() => false;
-        public void ApplyTheme(string themeName) { }
-        public bool ShowSettingsDialog() => false;
-        public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties) => null;
-        public void ShowToast(string message, string targetElementName) { }
-        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked) { }
-        public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked) { }
-        public bool Confirm(string message, string title) => true;
-        public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked) { isChecked = false; return false; }
-        public void Alert(string message, string title) => Alerts.Add($"{title}: {message}");
-        public void OpenBackupManager() { }
-        public void OpenHeartedLevels() { }
-        public void OpenHeartedCreators() { }
-        public void OpenPlaylists() { }
-        public void ShowAddToPlaylistDialog(LevelItem level) { }
-        public void OpenDownloads() { }
-        public void OpenLogViewer() { }
-        public void OpenAbout() { }
-        public IProgressDialog ShowProgressWindow(string title) => throw new NotImplementedException();
-        public string? ShowOpenFileDialog(string filter, string title) => null;
-        public string? ShowSaveFileDialog(string filter, string title, string defaultFileName) => null;
-        public string? ShowOpenFolderDialog(string title) => null;
-        public string? ShowImageCropDialog(string imagePath) => null;
-        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable) => default;
-        public void ShowTextureViewerDialog(string backupPath, string levelName) { }
-        public void SetClipboardText(string text) { }
-        public void SetClipboardImage(object image) { }
-        public void OpenUrl(string url) { }
-        public void OpenDirectory(string path) { }
-        public object? LoadImage(string filePath) => null;
-        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) => default;
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
-        public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
-        public void SaveImageToFile(object image, string filePath) { }
-        public void InvokeOnUIThread(Action action) => action();
-        public Task InvokeOnUIThreadAsync(Action action) { action(); return Task.CompletedTask; }
-    }
 }

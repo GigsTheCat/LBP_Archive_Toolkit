@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Net.Http;
 using System.Threading.Tasks;
 using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.Models;
@@ -10,6 +9,7 @@ using LbpArchiveToolkit.Services;
 using LbpArchiveToolkit.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
+using LbpArchiveToolkit.Tests.TestHelpers;
 
 namespace LbpArchiveToolkit.Tests.ViewModels;
 
@@ -63,7 +63,7 @@ public class LoadDataAsyncResilienceTests : IDisposable
         // DirectoryNotFoundException/UnauthorizedAccessException/IOException from Task.Run).
         ConfigManager.BackupDirectory = Path.Combine(_tempDir, "does_not_exist");
 
-        using var vm = new MainWindowViewModel(new StubViewService(), Path.Combine(_tempDir, "unused.db"));
+        using var vm = new MainWindowViewModel(new TestViewService { ConfirmResult = false }, Path.Combine(_tempDir, "unused.db"));
 
         await vm.LoadDataAsync(isStartup: false); // must complete without throwing
 
@@ -86,7 +86,7 @@ public class LoadDataAsyncResilienceTests : IDisposable
             Assert.True(Directory.Exists(junction), "The junction should read as an existing directory.");
             ConfigManager.BackupDirectory = junction;
 
-            using var vm = new MainWindowViewModel(new StubViewService(), Path.Combine(_tempDir, "unused.db"));
+            using var vm = new MainWindowViewModel(new TestViewService { ConfirmResult = false }, Path.Combine(_tempDir, "unused.db"));
 
             var exception = await Record.ExceptionAsync(() => vm.LoadDataAsync(isStartup: false));
 
@@ -117,7 +117,7 @@ public class LoadDataAsyncResilienceTests : IDisposable
         var state = System.Text.Json.JsonSerializer.Deserialize<SearchState>(json, options);
         Assert.NotNull(state);
 
-        using var vm = new MainWindowViewModel(new StubViewService(), Path.Combine(_tempDir, "unused.db"));
+        using var vm = new MainWindowViewModel(new TestViewService { ConfirmResult = false }, Path.Combine(_tempDir, "unused.db"));
 
         // Previously state.AdvancedCriteria.HasActiveFilters (and the nested .Count reads)
         // threw NullReferenceException for these payloads.
@@ -150,7 +150,7 @@ public class LoadDataAsyncResilienceTests : IDisposable
         ConfigManager.LastSearch = new SearchState { SearchText = "should not run", SearchTypeIndex = 4 };
         SavedLevelsManager.SavedLevels.Clear();
 
-        using var vm = new MainWindowViewModel(new StubViewService(), Path.Combine(_tempDir, "unused.db"));
+        using var vm = new MainWindowViewModel(new TestViewService { ConfirmResult = false }, Path.Combine(_tempDir, "unused.db"));
 
         // Teardown: mirrors MainWindow.OnClosing. Sets _isShuttingDown and cancels in-flight work.
         vm.SaveState(isShuttingDown: true);
@@ -164,55 +164,4 @@ public class LoadDataAsyncResilienceTests : IDisposable
         Assert.Empty(SavedLevelsManager.SavedLevels);
     }
 
-    private sealed class StubViewService : IViewService
-    {
-        public bool HasContributorsTable => false;
-        public bool HasObjectContributorsTable => false;
-        public DatabaseService DatabaseService => throw new NotImplementedException();
-        public HttpClient HttpClient => throw new NotImplementedException();
-        public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
-
-        public void InitiateCreatorSearch(string npHandle) { }
-        public void InitiateContributionsSearch(string npHandle) { }
-        public void InitiateObjectsSearch(string npHandle) { }
-        public Task InitiateBatchDownloadAsync(UserItem user) => Task.CompletedTask;
-        public void ClearSavedLevels() { }
-        public bool ShowInputDialog(string message, string title, string defaultText, out string inputText) { inputText = ""; return false; }
-        public bool ShowMissingDatabaseDialog() => false;
-        public void ApplyTheme(string themeName) { }
-        public bool ShowSettingsDialog() => false;
-        public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties) => null;
-        public void ShowToast(string message, string targetElementName) { }
-        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked) { }
-        public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked) { }
-        public bool Confirm(string message, string title) => false;
-        public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked) { isChecked = false; return false; }
-        public void Alert(string message, string title) { }
-        public void OpenBackupManager() { }
-        public void OpenHeartedLevels() { }
-        public void OpenHeartedCreators() { }
-        public void OpenPlaylists() { }
-        public void ShowAddToPlaylistDialog(LevelItem level) { }
-        public void OpenDownloads() { }
-        public void OpenLogViewer() { }
-        public void OpenAbout() { }
-        public IProgressDialog ShowProgressWindow(string title) => throw new NotImplementedException();
-        public string? ShowOpenFileDialog(string filter, string title) => null;
-        public string? ShowSaveFileDialog(string filter, string title, string defaultFileName) => null;
-        public string? ShowOpenFolderDialog(string title) => null;
-        public string? ShowImageCropDialog(string imagePath) => null;
-        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable) => (false, currentName, currentDesc, currentIconPath, isLocked, isSubLevel, isShareable);
-        public void ShowTextureViewerDialog(string backupPath, string levelName) { }
-        public void SetClipboardText(string text) { }
-        public void SetClipboardImage(object image) { }
-        public void OpenUrl(string url) { }
-        public void OpenDirectory(string path) { }
-        public object? LoadImage(string filePath) => null;
-        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true) => (null, 0, 0);
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
-        public byte[] CreateIconFromImage(string filePath) => Array.Empty<byte>();
-        public void SaveImageToFile(object image, string filePath) { }
-        public void InvokeOnUIThread(Action action) => action();
-        public Task InvokeOnUIThreadAsync(Action action) { action(); return Task.CompletedTask; }
-    }
 }

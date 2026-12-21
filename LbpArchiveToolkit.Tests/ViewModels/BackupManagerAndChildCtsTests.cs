@@ -16,6 +16,7 @@ using LbpArchiveToolkit.Utils;
 using LbpArchiveToolkit.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
+using LbpArchiveToolkit.Tests.TestHelpers;
 
 namespace LbpArchiveToolkit.Tests.ViewModels;
 
@@ -816,68 +817,31 @@ public class BackupManagerAndChildCtsTests : IDisposable
         }
     }
 
-    private sealed class StubViewService : IViewService
+    private sealed class StubViewService : TestViewService
     {
-        public bool ConfirmResult { get; set; } = true;
+        private readonly object _lock = new();
+
         public string? OpenFolderDialogResult { get; set; }
         public int OpenFolderDialogCount { get; private set; }
         public string ImportCode { get; set; } = "";
         public HttpClient? HttpClientOverride { get; set; }
         public DatabaseService? DatabaseServiceOverride { get; set; }
-        public List<string> Alerts { get; } = new();
-        private readonly object _alertLock = new();
 
-        public bool HasContributorsTable => false;
-        public bool HasObjectContributorsTable => false;
-        public DatabaseService DatabaseService => DatabaseServiceOverride ?? throw new NotImplementedException();
-        public HttpClient HttpClient => HttpClientOverride ?? SharedHttpClientProvider.Instance;
-        public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
+        public override DatabaseService DatabaseService => DatabaseServiceOverride ?? throw new NotImplementedException();
+        public override HttpClient HttpClient => HttpClientOverride ?? SharedHttpClientProvider.Instance;
 
-        public void InitiateCreatorSearch(string npHandle) { }
-        public void InitiateContributionsSearch(string npHandle) { }
-        public void InitiateObjectsSearch(string npHandle) { }
-        public Task InitiateBatchDownloadAsync(UserItem user) => Task.CompletedTask;
-        public void ClearSavedLevels() { }
-
-        public bool ShowInputDialog(string message, string title, string defaultText, out string inputText)
+        public override bool ShowInputDialog(string message, string title, string defaultText, out string inputText)
         {
             if (string.IsNullOrEmpty(ImportCode)) { inputText = ""; return false; }
             inputText = ImportCode;
             return true;
         }
 
-        public bool ShowMissingDatabaseDialog() => false;
-        public void ApplyTheme(string themeName) { }
-        public bool ShowSettingsDialog() => false;
-        public (AdvancedSearchCriteria Criteria, bool ShouldSearch)? ShowAdvancedSearchDialog(AdvancedSearchCriteria current, bool hasCommunityLabels, bool hasExtendedSlotProperties) => null;
-        public void ShowToast(string message, string targetElementName) { }
-        public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked) { }
-        public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked) { }
-        public bool Confirm(string message, string title) => ConfirmResult;
-        public bool ConfirmWithCheckbox(string message, string title, string checkboxText, out bool isChecked) { isChecked = false; return false; }
-
-        public void Alert(string message, string title)
-        {
-            lock (_alertLock) { Alerts.Add($"{title}: {message}"); }
-        }
-
-        public void OpenBackupManager() { }
-        public void OpenHeartedLevels() { }
-        public void OpenHeartedCreators() { }
-        public void OpenPlaylists() { }
-        public void ShowAddToPlaylistDialog(LevelItem level) { }
-        public void OpenDownloads() { }
-        public void OpenLogViewer() { }
-        public void OpenAbout() { }
-        public IProgressDialog ShowProgressWindow(string title) => throw new NotImplementedException();
-        public string? ShowOpenFileDialog(string filter, string title) => null;
-        public string? ShowSaveFileDialog(string filter, string title, string defaultFileName) => null;
-        public string? ShowOpenFolderDialog(string title)
+        public override string? ShowOpenFolderDialog(string title)
         {
             OpenFolderDialogCount++;
             return OpenFolderDialogResult;
         }
-        public string? ShowImageCropDialog(string imagePath) => null;
 
         // ShowEditInfoDialog / LoadImage / CreateIconFromImage recording + configuration for edit-icon tests.
         public bool EditDialogSuccess { get; set; }
@@ -892,30 +856,24 @@ public class BackupManagerAndChildCtsTests : IDisposable
         public List<string?> ShowEditInfoDialogCurrentIconPaths { get; } = new();
         public List<string?> LoadImagePaths { get; } = new();
 
-        public (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
+        public override (bool success, string newName, string newDesc, string? newIconPath, bool newLocked, bool newSubLevel, bool newShareable) ShowEditInfoDialog(string currentName, string currentDesc, string? currentIconPath, bool isLocked, bool isSubLevel, bool isShareable)
         {
-            lock (_alertLock) { ShowEditInfoDialogCurrentIconPaths.Add(currentIconPath); }
+            lock (_lock) { ShowEditInfoDialogCurrentIconPaths.Add(currentIconPath); }
             return (EditDialogSuccess, EditDialogNewName, EditDialogNewDesc, EditDialogNewIconPath, EditDialogNewLocked, EditDialogNewSubLevel, EditDialogNewShareable);
         }
-        public void ShowTextureViewerDialog(string backupPath, string levelName) { }
-        public void SetClipboardText(string text) { }
-        public void SetClipboardImage(object image) { }
-        public void OpenUrl(string url) { }
-        public void OpenDirectory(string path) { }
-        public object? LoadImage(string filePath)
+
+        public override object? LoadImage(string filePath)
         {
-            lock (_alertLock) { LoadImagePaths.Add(filePath); }
+            lock (_lock) { LoadImagePaths.Add(filePath); }
             return LoadImageMarker;
         }
-        public (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true)
+
+        public override (object? Image, int Width, int Height) DecodeImage(byte[] data, int length = -1, bool scaleAndCenter = true)
         {
             // Minimal "valid" result so IconLoaderService treats the fetched bytes as a decoded image.
             return (new object(), 1, 1);
         }
-        public Task<(UserItem? user, object? icon)> LoadCreatorPreviewAsync(string creatorName) => Task.FromResult<(UserItem?, object?)>((null, null));
-        public byte[] CreateIconFromImage(string filePath) => CreateIconFromImageResult;
-        public void SaveImageToFile(object image, string filePath) { }
-        public void InvokeOnUIThread(Action action) => action();
-        public Task InvokeOnUIThreadAsync(Action action) { action(); return Task.CompletedTask; }
+
+        public override byte[] CreateIconFromImage(string filePath) => CreateIconFromImageResult;
     }
 }
