@@ -18,6 +18,8 @@ namespace LbpArchiveToolkit.Utils
     {
         private static readonly ConditionalWeakTable<Window, object> HookedWindows = new();
 
+        internal static bool IsApplied(Window window) => HookedWindows.TryGetValue(window, out _);
+
         private const int MONITOR_DEFAULTTONEAREST = 0x00000002;
         private const int DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x00000001;
         private const int DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004;

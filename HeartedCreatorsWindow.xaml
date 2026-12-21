@@ -4,44 +4,11 @@
         xmlns:utils="clr-namespace:LbpArchiveToolkit.Utils"
         Title="Hearted Creators" Height="850" Width="1300"
         MinHeight="600" MinWidth="900"
-        WindowStartupLocation="CenterOwner"
-        FontFamily="Segoe UI" WindowStyle="None" BorderThickness="0"
-        AllowsTransparency="True" Background="Transparent">
-
-    <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
-    </WindowChrome.WindowChrome>
-
-<Border Background="{DynamicResource BgPrimary}">
-        <Border.Style>
-            <Style TargetType="Border">
-                <Setter Property="CornerRadius" Value="14"/>
-                <Setter Property="BorderThickness" Value="1"/>
-                <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}"/>
-                <Setter Property="Padding" Value="0"/>
-                <Style.Triggers>
-                    <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized">
-                        <Setter Property="CornerRadius" Value="0"/>
-                        <Setter Property="BorderThickness" Value="0"/>
-                        <Setter Property="Padding" Value="8,8,8,16"/>
-                    </DataTrigger>
-                </Style.Triggers>
-            </Style>
-        </Border.Style>
-
-        <Grid>
+        WindowStartupLocation="CenterOwner" Style="{StaticResource ChromeWindowStyle}">
+<Grid>
             <!-- Background Animations -->
-            <ContentControl Template="{DynamicResource AnimatedBgTemplate}" IsHitTestVisible="False"/>
 
-            <DockPanel>
-                <Grid DockPanel.Dock="Top" Height="32" Background="Transparent">
-                    <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="15,0,0,0" IsHitTestVisible="False"/>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
-                        <Button Content="─" Style="{DynamicResource TitleBarBtn}" Click="TitleBar_Minimize_Click"/>
-                        <Button Content="◻" Style="{DynamicResource TitleBarBtn}" Click="TitleBar_Maximize_Click"/>
-                        <Button Content="✕" Style="{DynamicResource TitleBarCloseBtn}" Click="TitleBar_Close_Click"/>
-                    </StackPanel>
-                </Grid>
+                            
 
                 <Grid Margin="20,20,20,25">
                     <Grid.RowDefinitions>
@@ -154,7 +121,5 @@
                         </ContentControl>
                     </Grid>
                 </Grid>
-            </DockPanel>
         </Grid>
-    </Border>
 </Window>

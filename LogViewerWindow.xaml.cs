@@ -11,12 +11,8 @@ namespace LbpArchiveToolkit
             InitializeComponent();
             DataContext = new LogViewerWindowViewModel(viewService);
 
-            LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);
         }
 
-        private void TitleBar_Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-        private void TitleBar_Maximize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-        private void TitleBar_Close_Click(object sender, RoutedEventArgs e) => Close();
 
         private void BtnClose_Click(object sender, RoutedEventArgs e) => Close();
 

@@ -2,18 +2,11 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:utils="clr-namespace:LbpArchiveToolkit.Utils"
+        xmlns:controls="clr-namespace:LbpArchiveToolkit.Controls"
         Title="LBP Archive Toolkit" 
         Height="960" Width="1520" 
         MinHeight="720" MinWidth="1250"
-        WindowStartupLocation="CenterScreen"
-        FontFamily="Segoe UI"
-        WindowStyle="None" BorderThickness="0"
-        AllowsTransparency="True" Background="Transparent">
-    
-    <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
-    </WindowChrome.WindowChrome>
-
+        WindowStartupLocation="CenterScreen" Style="{StaticResource ChromeWindowStyle}">
     <Window.Resources>
         <ControlTemplate x:Key="ComboBoxToggleButton" TargetType="ToggleButton">
             <Border x:Name="templateRoot" Background="{DynamicResource BgCardDarker}" BorderThickness="1" BorderBrush="{DynamicResource BorderSubtle}" CornerRadius="14">
@@ -87,37 +80,12 @@
         </Style>
     </Window.Resources>
 
-    <Border Background="{DynamicResource BgPrimary}">
-        <Border.Style>
-            <Style TargetType="Border">
-                <Setter Property="CornerRadius" Value="14"/>
-                <Setter Property="BorderThickness" Value="1"/>
-                <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}"/>
-                <Setter Property="Padding" Value="0"/>
-                <Style.Triggers>
-                    <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized">
-                        <Setter Property="CornerRadius" Value="0"/>
-                        <Setter Property="BorderThickness" Value="0"/>
-                        <Setter Property="Padding" Value="0"/>
-                    </DataTrigger>
-                </Style.Triggers>
-            </Style>
-        </Border.Style>
+    <Grid>
 
-        <Grid>
-            <ContentControl Template="{DynamicResource AnimatedBgTemplate}" IsHitTestVisible="False"/>
+                            
 
-            <DockPanel>
-                <Grid DockPanel.Dock="Top" Height="32" Background="Transparent">
-                    <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="15,0,0,0" IsHitTestVisible="False"/>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
-                        <Button Content="─" Style="{StaticResource TitleBarBtn}" Click="TitleBar_Minimize_Click"/>
-                        <Button Content="◻" Style="{StaticResource TitleBarBtn}" Click="TitleBar_Maximize_Click"/>
-                        <Button Content="✕" Style="{StaticResource TitleBarCloseBtn}" Click="TitleBar_Close_Click"/>
-                    </StackPanel>
-                </Grid>
-
-                <Menu DockPanel.Dock="Top" Background="Transparent" Padding="10,4" IsEnabled="{Binding IsNotExtracting}">
+                            <DockPanel>
+<Menu DockPanel.Dock="Top" Background="Transparent" Padding="10,4" IsEnabled="{Binding IsNotExtracting}">
                     <MenuItem Header="Options">
                         <MenuItem Header="Settings..." Command="{Binding OpenSettingsCommand}"/>
                     </MenuItem>
@@ -373,62 +341,7 @@
                                     <RowDefinition Height="Auto"/> 
                                 </Grid.RowDefinitions>
 
-                                <Grid Grid.Row="0" Width="180" Height="180" Margin="0,0,0,15">
-                                    <Ellipse Fill="Black" Opacity="0.3" Margin="-3" RenderTransformOrigin="0.5,0.5">
-                                        <Ellipse.RenderTransform><TranslateTransform Y="8"/></Ellipse.RenderTransform>
-                                        <Ellipse.Effect><BlurEffect Radius="12"/></Ellipse.Effect>
-                                    </Ellipse>
-                                    
-                                    <Path x:Name="mmPickTails" Visibility="{Binding IsMmPickVisible, Converter={StaticResource BoolToVis}}" Data="M 90,140 L 40,240 L 75,220 L 90,190 L 105,220 L 140,240 Z" Fill="{DynamicResource LbpPink}" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,-45">
-                                        <Path.Effect><DropShadowEffect BlurRadius="4" ShadowDepth="2" Opacity="0.5" Direction="270"/></Path.Effect>
-                                    </Path>
-                                    <Ellipse x:Name="mmPickRosette" Visibility="{Binding IsMmPickVisible, Converter={StaticResource BoolToVis}}" Margin="-12" Stroke="{DynamicResource LbpPink}" StrokeThickness="16" StrokeDashArray="2 1.5" StrokeDashCap="Flat" />
-                                    <Ellipse x:Name="mmPickRosetteInner" Visibility="{Binding IsMmPickVisible, Converter={StaticResource BoolToVis}}" Margin="-4" Stroke="#B80E5B" StrokeThickness="4" />
-
-                                    <Ellipse x:Name="iconEllipse" StrokeThickness="5" RenderTransformOrigin="0.5,0.5">
-                                        <Ellipse.Style>
-                                            <Style TargetType="Ellipse">
-                                                <Setter Property="Stroke" Value="{DynamicResource LbpOrange}" />
-                                                <Setter Property="Fill">
-                                                    <Setter.Value>
-                                                        <MultiBinding Converter="{StaticResource IconToBrush}">
-                                                            <Binding Path="LevelIconSource" />
-                                                            <Binding Path="SelectedLevel.IsLocked" FallbackValue="False" />
-                                                        </MultiBinding>
-                                                    </Setter.Value>
-                                                </Setter>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding SelectedLevel.IsMmPick}" Value="True">
-                                                        <Setter Property="Stroke" Value="{DynamicResource LbpPink}" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Ellipse.Style>
-                                        <Ellipse.RenderTransform>
-                                            <ScaleTransform ScaleX="{Binding IconScale}" ScaleY="{Binding IconScale}"/>
-                                        </Ellipse.RenderTransform>
-                                        <Ellipse.ContextMenu>
-                                            <ContextMenu>
-                                                <MenuItem Header="Copy Image" Command="{Binding CopyImageCommand}" CommandParameter="{Binding LevelIconSource}" />
-                                                <MenuItem Header="Save Image..." Command="{Binding SaveImageCommand}" CommandParameter="{Binding LevelIconSource}" />
-                                            </ContextMenu>
-                                        </Ellipse.ContextMenu>
-                                    </Ellipse>
-
-                                    <Path x:Name="lockSymbol" Visibility="{Binding IsIconLockVisible, Converter={StaticResource BoolToVis}}" Data="M9 11V7c0-2.76 2.24-5 5-5s5 2.24 5 5v4h1a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2H8a2 2 0 0 1 -2 -2V13a2 2 0 0 1 2 -2h1zm2 0h6V7a3 3 0 0 0 -6 0v4z" Fill="{DynamicResource FgPrimary}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0" Stretch="Uniform" Width="64" Height="80">
-                                        <Path.Effect>
-                                            <DropShadowEffect BlurRadius="6" ShadowDepth="2" Opacity="1.0" Color="Black" Direction="270"/>
-                                        </Path.Effect>
-                                    </Path>
-                                    
-                                    <TextBlock x:Name="txtIconStatus" Text="{Binding IconStatusText}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" TextAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
-
-                                    <TextBlock x:Name="iconHeartOverlay" Text="♥" Visibility="{Binding IsLevelHeartOverlayVisible, Converter={StaticResource BoolToVis}}" Foreground="{DynamicResource LbpPink}" FontSize="60" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-10,0,0,-15">
-                                        <TextBlock.Effect>
-                                            <DropShadowEffect BlurRadius="8" ShadowDepth="4" Opacity="0.6" Color="Black" Direction="270"/>
-                                        </TextBlock.Effect>
-                                    </TextBlock>
-                                </Grid>
+                                <controls:LevelIconBadge Grid.Row="0" Margin="0,0,0,15" IconSource="{Binding LevelIconSource}" IsLocked="{Binding IsIconLockVisible}" IsMmPick="{Binding IsMmPickVisible}" IconScale="{Binding IconScale}" IconStatusText="{Binding IconStatusText}" IsHearted="{Binding IsLevelHeartOverlayVisible}" CopyImageCommand="{Binding CopyImageCommand}" SaveImageCommand="{Binding SaveImageCommand}"/>
 
                                 <StackPanel Grid.Row="1" Margin="0,0,0,10">
                                     <TextBlock Tag="{Binding}" Text="{Binding SelectedLevel.LevelName}" Foreground="{DynamicResource FgPrimary}" FontWeight="Black" FontSize="16" TextWrapping="Wrap" TextAlignment="Center">
@@ -565,9 +478,9 @@
                         <TextBlock Text="{Binding StatusText}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </DockPanel>
                 </Grid>
-            </DockPanel>
             
-            <Popup x:Name="notificationToastPopup" AllowsTransparency="True" Placement="Top" HorizontalOffset="0" VerticalOffset="-8" IsHitTestVisible="False">
+                        </DockPanel>
+<Popup x:Name="notificationToastPopup" AllowsTransparency="True" Placement="Top" HorizontalOffset="0" VerticalOffset="-8" IsHitTestVisible="False">
                 <Border x:Name="notificationToastBorder" Background="{DynamicResource LbpEmerald}" Padding="16,10" CornerRadius="16" Opacity="0" Margin="10">
                     <Border.Effect>
                         <DropShadowEffect BlurRadius="10" ShadowDepth="3" Opacity="0.5" Direction="270" Color="Black"/>
@@ -576,5 +489,4 @@
                 </Border>
             </Popup>
         </Grid>
-    </Border>
 </Window>

@@ -97,6 +97,17 @@
     <!-- 2. SAPPHIRE GLASS UI STYLES                               -->
     <!-- ========================================================= -->
 
+    <PathGeometry x:Key="SapphireGemGlowGeometry" Figures="M 12,2 L 16,8 L 22,12 L 16,16 L 12,22 L 8,16 L 2,12 L 8,8 Z"/>
+    <PathGeometry x:Key="SapphireGemCrystalGeometry" Figures="M 12,2 L 15,9 L 22,12 L 15,15 L 12,22 L 9,15 L 2,12 L 9,9 Z"/>
+    <ControlTemplate x:Key="SapphireCornerTemplate" TargetType="Control">
+        <Grid>
+            <Path Data="{StaticResource SapphireGemGlowGeometry}" Fill="#0284C7" Opacity="0.6" Width="20" Height="20" Stretch="Fill">
+                <Path.Effect><BlurEffect Radius="4"/></Path.Effect>
+            </Path>
+            <Path Data="{StaticResource SapphireGemCrystalGeometry}" Fill="{DynamicResource LbpCyan}" Stroke="#E0F2FE" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
+        </Grid>
+    </ControlTemplate>
+
     <!-- Elegant Sapphire Cut Popit Card Container -->
     <Style x:Key="PopitCard" TargetType="ContentControl">
         <Setter Property="Background" Value="{DynamicResource BgCard}"/>
@@ -140,33 +151,13 @@
                         </Border>
 
                         <!-- Glowing Cut-Gem Crystal Pins in Corners -->
-                        <Grid HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-6,-6,0,0">
-                            <Path Data="M 12,2 L 16,8 L 22,12 L 16,16 L 12,22 L 8,16 L 2,12 L 8,8 Z" Fill="#0284C7" Opacity="0.6" Width="20" Height="20" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="4"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 12,2 L 15,9 L 22,12 L 15,15 L 12,22 L 9,15 L 2,12 L 9,9 Z" Fill="{DynamicResource LbpCyan}" Stroke="#E0F2FE" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource SapphireCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-6,-6,0,0"/>
                         
-                        <Grid HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0">
-                            <Path Data="M 12,2 L 16,8 L 22,12 L 16,16 L 12,22 L 8,16 L 2,12 L 8,8 Z" Fill="#0284C7" Opacity="0.6" Width="20" Height="20" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="4"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 12,2 L 15,9 L 22,12 L 15,15 L 12,22 L 9,15 L 2,12 L 9,9 Z" Fill="{DynamicResource LbpCyan}" Stroke="#E0F2FE" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource SapphireCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0"/>
                         
-                        <Grid HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-6,0,0,-6">
-                            <Path Data="M 12,2 L 16,8 L 22,12 L 16,16 L 12,22 L 8,16 L 2,12 L 8,8 Z" Fill="#0284C7" Opacity="0.6" Width="20" Height="20" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="4"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 12,2 L 15,9 L 22,12 L 15,15 L 12,22 L 9,15 L 2,12 L 9,9 Z" Fill="{DynamicResource LbpCyan}" Stroke="#E0F2FE" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource SapphireCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-6,0,0,-6"/>
                         
-                        <Grid HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-6,-6">
-                            <Path Data="M 12,2 L 16,8 L 22,12 L 16,16 L 12,22 L 8,16 L 2,12 L 8,8 Z" Fill="#0284C7" Opacity="0.6" Width="20" Height="20" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="4"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 12,2 L 15,9 L 22,12 L 15,15 L 12,22 L 9,15 L 2,12 L 9,9 Z" Fill="{DynamicResource LbpCyan}" Stroke="#E0F2FE" StrokeThickness="0.5" Width="20" Height="20" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource SapphireCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-6,-6"/>
                     </Grid>
                 </ControlTemplate>
             </Setter.Value>

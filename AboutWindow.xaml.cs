@@ -16,6 +16,5 @@ namespace LbpArchiveToolkit
             
             DataContext = viewModel;
         }
-        private void TitleBar_Close_Click(object sender, RoutedEventArgs e) => Close();
     }
 }

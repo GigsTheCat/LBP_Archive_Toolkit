@@ -9,9 +9,7 @@ namespace LbpArchiveToolkit
         {
             InitializeComponent();
             DataContext = new DownloadsWindowViewModel(viewService);
-            LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);
         }
 
-        private void TitleBar_Close_Click(object sender, RoutedEventArgs e) => Close();
     }
 }

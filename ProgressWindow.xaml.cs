@@ -32,13 +32,6 @@ namespace LbpArchiveToolkit
             _viewModel.UpdateProgress(current, max, mainMessage, subMessage);
         }
 
-        private void TitleBar_Close_Click(object sender, RoutedEventArgs e)
-        {
-            if (_viewModel.CancelCommand.CanExecute(null))
-            {
-                _viewModel.CancelCommand.Execute(null);
-            }
-        }
 
         protected override void OnClosed(EventArgs e)
         {

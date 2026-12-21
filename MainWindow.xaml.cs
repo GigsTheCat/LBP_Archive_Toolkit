@@ -54,7 +54,6 @@ namespace LbpArchiveToolkit
             _viewModel.PropertyChanged += Vm_PropertyChanged;
 
             LbpArchiveToolkit.Utils.WindowPositionManager.RestorePosition(this);
-            LbpArchiveToolkit.Utils.BorderlessWindowFix.Apply(this);
 
             EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.OpenedEvent, new RoutedEventHandler(ContextMenu_Opened));
 
@@ -257,11 +256,6 @@ namespace LbpArchiveToolkit
             _lastRightClickPoint = Mouse.GetPosition(this);
         }
 
-        #region Title Bar Handlers
-        private void TitleBar_Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-        private void TitleBar_Maximize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-        private void TitleBar_Close_Click(object sender, RoutedEventArgs e) => Close();
-        #endregion
 
         #region IViewService Implementation
         internal static Window ResolveOwnerWindow(Window fallbackOwner, IEnumerable<Window>? openWindows = null)

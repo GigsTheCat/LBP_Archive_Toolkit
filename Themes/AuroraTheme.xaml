@@ -108,6 +108,16 @@
     <!-- 2. AURORA INTERACTIVE UI STYLES                           -->
     <!-- ========================================================= -->
 
+    <PathGeometry x:Key="AuroraCornerBracketGeometry" Figures="M 1,12 L 1,1 L 12,1"/>
+    <ControlTemplate x:Key="AuroraCornerTemplate" TargetType="Control">
+        <Grid>
+            <Path Data="{StaticResource AuroraCornerBracketGeometry}" Stroke="#FF004C" StrokeThickness="2" Width="14" Height="14" Stretch="Fill">
+                <Path.Effect><BlurEffect Radius="2"/></Path.Effect>
+            </Path>
+            <Path Data="{StaticResource AuroraCornerBracketGeometry}" Stroke="#FAFAFA" StrokeThickness="1.5" Width="14" Height="14" Stretch="Fill"/>
+        </Grid>
+    </ControlTemplate>
+
     <!-- Laser Etched Popit Card with Glowing Corners -->
     <Style x:Key="PopitCard" TargetType="ContentControl">
         <Setter Property="Background" Value="{DynamicResource BgCard}"/>
@@ -159,33 +169,13 @@
                         </Border>
 
                         <!-- Sharp Neon Tech Brackets in Corners -->
-                        <Grid HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-4,-4,0,0">
-                            <Path Data="M 1,12 L 1,1 L 12,1" Stroke="#FF004C" StrokeThickness="2" Width="14" Height="14" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="2"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 1,12 L 1,1 L 12,1" Stroke="#FAFAFA" StrokeThickness="1.5" Width="14" Height="14" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource AuroraCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-4,-4,0,0"/>
                         
-                        <Grid HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-4,-4,0">
-                            <Path Data="M 11,12 L 11,1 L 0,1" Stroke="#FF004C" StrokeThickness="2" Width="14" Height="14" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="2"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 11,12 L 11,1 L 0,1" Stroke="#FAFAFA" StrokeThickness="1.5" Width="14" Height="14" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource AuroraCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-4,-4,0" RenderTransformOrigin="0.5,0.5"><Control.RenderTransform><ScaleTransform ScaleX="-1" ScaleY="1"/></Control.RenderTransform></Control>
                         
-                        <Grid HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-4,0,0,-4">
-                            <Path Data="M 1,0 L 1,11 L 12,11" Stroke="#FF004C" StrokeThickness="2" Width="14" Height="14" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="2"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 1,0 L 1,11 L 12,11" Stroke="#FAFAFA" StrokeThickness="1.5" Width="14" Height="14" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource AuroraCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-4,0,0,-4" RenderTransformOrigin="0.5,0.5"><Control.RenderTransform><ScaleTransform ScaleX="1" ScaleY="-1"/></Control.RenderTransform></Control>
                         
-                        <Grid HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-4,-4">
-                            <Path Data="M 11,0 L 11,11 L 0,11" Stroke="#FF004C" StrokeThickness="2" Width="14" Height="14" Stretch="Fill">
-                                <Path.Effect><BlurEffect Radius="2"/></Path.Effect>
-                            </Path>
-                            <Path Data="M 11,0 L 11,11 L 0,11" Stroke="#FAFAFA" StrokeThickness="1.5" Width="14" Height="14" Stretch="Fill"/>
-                        </Grid>
+                        <Control Template="{StaticResource AuroraCornerTemplate}" Focusable="False" IsTabStop="False" IsHitTestVisible="False" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-4,-4" RenderTransformOrigin="0.5,0.5"><Control.RenderTransform><ScaleTransform ScaleX="-1" ScaleY="-1"/></Control.RenderTransform></Control>
                     </Grid>
                 </ControlTemplate>
             </Setter.Value>

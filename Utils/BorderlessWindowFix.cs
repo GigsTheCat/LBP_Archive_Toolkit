@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
@@ -6,11 +7,19 @@ namespace LbpArchiveToolkit.Utils
 {
     public static class BorderlessWindowFix
     {
+        private static readonly ConditionalWeakTable<Window, object> AppliedWindows = new();
+
+        internal static bool IsApplied(Window window) => AppliedWindows.TryGetValue(window, out _);
+
         public static void Apply(Window window)
         {
+            if (!AppliedWindows.TryAdd(window, new object()))
+                return;
+
             MultiGpuRenderFix.EnsureApplied(window);
 
             HwndSource? hwndSource = null;
+            bool hookAttached = false;
             HwndSourceHook? hook = null;
 
             hook = (IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
@@ -23,24 +32,54 @@ namespace LbpArchiveToolkit.Utils
                 return IntPtr.Zero;
             };
 
-            window.SourceInitialized += (s, e) =>
+            void AttachHook()
             {
-                var handle = new WindowInteropHelper(window).Handle;
-                hwndSource = HwndSource.FromHwnd(handle);
-                if (hook != null)
-                {
-                    hwndSource?.AddHook(hook);
-                }
-            };
+                if (hookAttached || hook is null)
+                    return;
 
-            window.Closed += (s, e) =>
+                var handle = new WindowInteropHelper(window).Handle;
+                if (handle == IntPtr.Zero)
+                    return;
+
+                var source = HwndSource.FromHwnd(handle);
+                if (source is null)
+                    return;
+
+                hwndSource = source;
+                source.AddHook(hook);
+                hookAttached = true;
+            }
+
+            void OnSourceInitialized(object? sender, EventArgs e)
             {
-                if (hook != null)
+                window.SourceInitialized -= OnSourceInitialized;
+                AttachHook();
+            }
+
+            void OnClosed(object? sender, EventArgs e)
+            {
+                if (hookAttached && hook is not null)
                 {
                     hwndSource?.RemoveHook(hook);
                 }
+                hookAttached = false;
                 hwndSource = null;
-            };
+                window.Closed -= OnClosed;
+            }
+
+            window.Closed += OnClosed;
+
+            // Callers may run inside (or after) SourceInitialized, in which
+            // case subscribing to it would miss the in-progress invocation
+            // and the hook would never be attached.
+            if (new WindowInteropHelper(window).Handle != IntPtr.Zero)
+            {
+                AttachHook();
+            }
+            else
+            {
+                window.SourceInitialized += OnSourceInitialized;
+            }
         }
 
         private static void WmGetMinMaxInfo(IntPtr hwnd, IntPtr lParam, Window window)
