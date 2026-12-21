@@ -467,35 +467,6 @@ namespace LbpArchiveToolkit
             catch (TaskCanceledException) { }
         }
 
-        private void AppendObjectLineageEntry(InlineCollection inlines, ObjectLineageItem entry, Window dialog, Action<string> onCreatorClicked, Action<long> onLevelClicked)
-        {
-            var levelLink = new Hyperlink(new Run("• " + entry.LevelName)) { Foreground = (Brush)FindResource("LbpEmerald"), Cursor = Cursors.Hand, TextDecorations = null };
-            levelLink.MouseEnter += (s, ev) => levelLink.TextDecorations = TextDecorations.Underline;
-            levelLink.MouseLeave += (s, ev) => levelLink.TextDecorations = null;
-            long id = entry.LevelId;
-            levelLink.Click += (s, ev) => { dialog.Close(); onLevelClicked(id); };
-            inlines.Add(levelLink);
-
-            if (!string.IsNullOrWhiteSpace(entry.Creator) && !string.Equals(entry.Creator, "Unknown", StringComparison.OrdinalIgnoreCase))
-            {
-                inlines.Add(new Run(" by ") { Foreground = (Brush)FindResource("FgSecondary") });
-                var creatorLink = new Hyperlink(new Run(entry.Creator)) { Foreground = (Brush)FindResource("LbpCyan"), Cursor = Cursors.Hand, TextDecorations = null };
-                creatorLink.MouseEnter += (s, ev) => creatorLink.TextDecorations = TextDecorations.Underline;
-                creatorLink.MouseLeave += (s, ev) => creatorLink.TextDecorations = null;
-                string creator = entry.Creator;
-                creatorLink.Click += (s, ev) => { dialog.Close(); onCreatorClicked(creator); };
-                LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetCreatorName(creatorLink, creator);
-                LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(creatorLink, this);
-                inlines.Add(creatorLink);
-            }
-
-            if (entry.ObjectCount > 0)
-            {
-                inlines.Add(new Run($" ({entry.ObjectCount:N0} {(entry.ObjectCount == 1 ? "object" : "objects")})") { Foreground = (Brush)FindResource("FgSecondary") });
-            }
-            inlines.Add(new Run("\n"));
-        }
-
         public void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ShowContributorsDialog(
                 contributors,
@@ -513,58 +484,8 @@ namespace LbpArchiveToolkit
                 return;
             }
 
-            var dialog = new CustomDialog("", "Contributors", false, viewService: this) { Owner = this };
-            
-            // Expand the generic dialog for the contributors view
-            dialog.Width = 650;
-            dialog.scrollMessage.MaxHeight = 600;
-
-            dialog.txtMessage.Inlines.Clear();
-            dialog.txtMessage.Inlines.Add(new Run("Note: May include creators who have changed their names or have no levels in the archive.\n\n") { FontSize = 12, Foreground = (Brush)FindResource("FgSecondary") });
-
-            void PopulateLinks(string header, List<string> names)
-            {
-                dialog.txtMessage.Inlines.Add(new Run(header + "\n") { FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("LbpOrange") });
-                foreach (var c in names)
-                {
-                    var link = new Hyperlink(new Run("• " + c)) { Foreground = (Brush)FindResource("LbpCyan"), Cursor = Cursors.Hand, TextDecorations = null };
-                    link.MouseEnter += (s, ev) => link.TextDecorations = TextDecorations.Underline;
-                    link.MouseLeave += (s, ev) => link.TextDecorations = null;
-                    string name = c;
-                    link.Click += (s, ev) => { dialog.Close(); onCreatorClicked(name); };
-                    LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetCreatorName(link, name);
-                    LbpArchiveToolkit.Utils.CreatorPreviewBehavior.SetViewService(link, this);
-                    dialog.txtMessage.Inlines.Add(link);
-                    dialog.txtMessage.Inlines.Add(new Run("\n"));
-                }
-            }
-
-            void PopulateLevelLinks(string header, List<ObjectLineageItem> levels)
-            {
-                dialog.txtMessage.Inlines.Add(new Run(header + "\n") { FontWeight = FontWeights.Bold, Foreground = (Brush)FindResource("LbpOrange") });
-                foreach (var entry in levels)
-                    AppendObjectLineageEntry(dialog.txtMessage.Inlines, entry, dialog, onCreatorClicked, onLevelClicked);
-            }
-
-            if (contributors.Count > 0)
-            {
-                PopulateLinks("Level Contributors:", contributors);
-                if (objectContributors.Count > 0 || objectOrigins.Count > 0) dialog.txtMessage.Inlines.Add(new Run("\n"));
-            }
-            if (objectContributors.Count > 0)
-            {
-                PopulateLinks("Object Contributors:", objectContributors);
-                if (objectOrigins.Count > 0) dialog.txtMessage.Inlines.Add(new Run("\n"));
-            }
-            if (objectOrigins.Count > 0)
-            {
-                string header = objectOrigins.Any(o => o.ObjectCount > 0)
-                    ? $"Uses {objectOrigins.Sum(o => o.ObjectCount):N0} object(s) from these levels:"
-                    : "Uses objects from these levels:";
-                PopulateLevelLinks(header, objectOrigins);
-            }
-
-            dialog.ShowDialog();
+            new ContributorsDialog(contributors, objectContributors, objectOrigins, onCreatorClicked, onLevelClicked, this)
+                { Owner = ResolveOwnerWindow(this) }.ShowDialog();
         }
 
         public void ShowObjectUsagesDialog(List<(long id, string name)> levels, string originLevelName, Action<long> onLevelClicked)
