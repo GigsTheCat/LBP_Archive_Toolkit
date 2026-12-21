@@ -11,100 +11,7 @@
         <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
     </WindowChrome.WindowChrome>
 
-    <Window.Resources>
-        <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="#453868"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#574880"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnErase" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <!-- ComboBox Styles matching SettingsWindow -->
-        <ControlTemplate x:Key="ComboBoxToggleButton" TargetType="ToggleButton">
-            <Border x:Name="templateRoot" Background="{DynamicResource BgCardDarker}" BorderThickness="1" BorderBrush="{DynamicResource BorderSubtle}" CornerRadius="8">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="30" />
-                    </Grid.ColumnDefinitions>
-                    <Path x:Name="arrow" Grid.Column="1" Data="M0,0 L4,4 L8,0 Z" Fill="{DynamicResource LbpCyan}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,2,0,0"/>
-                </Grid>
-            </Border>
-            <ControlTemplate.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter TargetName="templateRoot" Property="Background" Value="{DynamicResource BorderSubtle}"/>
-                    <Setter TargetName="arrow" Property="Fill" Value="#FFFFFF"/>
-                </Trigger>
-                <Trigger Property="IsChecked" Value="True">
-                    <Setter TargetName="templateRoot" Property="Background" Value="{DynamicResource BorderSubtle}"/>
-                </Trigger>
-            </ControlTemplate.Triggers>
-        </ControlTemplate>
-
-        <Style TargetType="ComboBox">
-            <Setter Property="Foreground" Value="{DynamicResource FgPrimary}"/>
-            <Setter Property="Height" Value="32"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ComboBox">
-                        <Grid>
-                            <ToggleButton x:Name="toggleButton" Template="{StaticResource ComboBoxToggleButton}" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press" Focusable="false"/>
-                            <ContentPresenter x:Name="contentPresenter" IsHitTestVisible="False" Margin="12,0,30,0" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                            <Popup x:Name="popup" AllowsTransparency="True" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" PopupAnimation="Slide">
-                                <Border x:Name="dropDownBorder" Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource LbpPink}" BorderThickness="1" CornerRadius="8" Margin="0,4,0,0" MinWidth="{Binding ActualWidth, ElementName=toggleButton}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
-                                    <ScrollViewer Margin="2,4,2,4" SnapsToDevicePixels="True">
-                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
-                                    </ScrollViewer>
-                                </Border>
-                            </Popup>
-                        </Grid>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style TargetType="ComboBoxItem">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Foreground" Value="{DynamicResource FgPrimary}"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Padding" Value="10,6"/>
-            <Setter Property="Margin" Value="2,1"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="{DynamicResource BorderSubtle}"/>
-                </Trigger>
-                <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-                    <Setter Property="Foreground" Value="#FFFFFF"/>
-                    <Setter Property="FontWeight" Value="Bold"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <Border Background="{DynamicResource BgPrimary}">
+<Border Background="{DynamicResource BgPrimary}">
         <Border.Style>
             <Style TargetType="Border">
                 <Setter Property="CornerRadius" Value="14"/>
@@ -189,8 +96,8 @@
                         <!-- BINDINGS: Converted Click handlers to Commands -->
                         <Button Grid.Column="0" Content="OPEN LOGS FOLDER" Style="{DynamicResource BtnSecondary}" Width="160" Command="{Binding OpenFolderCommand}"/>
                         <StackPanel Grid.Column="2" Orientation="Horizontal">
-                            <Button Content="COPY LOG" Style="{DynamicResource BtnPrimary}" Width="110" Margin="0,0,12,0" Command="{Binding CopyCommand}"/>
-                            <Button Content="ERASE LOG" Style="{DynamicResource BtnErase}" Width="110" Margin="0,0,12,0" Command="{Binding EraseCommand}"/>
+                            <Button Content="COPY LOG" Style="{DynamicResource BtnActionBlue}" Width="110" Margin="0,0,12,0" Command="{Binding CopyCommand}"/>
+                            <Button Content="ERASE LOG" Style="{DynamicResource BtnPink}" Width="110" Margin="0,0,12,0" Command="{Binding EraseCommand}"/>
                             <!-- Close is left as a Click because Window closing is strictly a UI View responsibility -->
                             <Button Content="CLOSE" Style="{DynamicResource BtnSecondary}" Width="100" Click="BtnClose_Click"/>
                         </StackPanel>

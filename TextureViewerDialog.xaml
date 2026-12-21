@@ -7,31 +7,7 @@
         MouseLeftButtonDown="Window_MouseLeftButtonDown"
         FontFamily="Segoe UI" Topmost="False">
 
-    <Window.Resources>
-        <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Setter Property="MinWidth" Value="110"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Setter Property="MinWidth" Value="100"/>
-            <Setter Property="Margin" Value="15,0,0,0"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <ContentControl Style="{DynamicResource PopitCard}" Margin="20" Padding="20">
+<ContentControl Style="{DynamicResource PopitCard}" Margin="20" Padding="20">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -75,8 +51,8 @@
             </Border>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="EXPORT ALL..." Command="{Binding ExportAllCommand}" Style="{DynamicResource BtnPrimary}"/>
-                <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnSecondary}"/>
+                <Button Content="EXPORT ALL..." Command="{Binding ExportAllCommand}" Style="{DynamicResource BtnActionBlue}" MinWidth="110"/>
+                <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnPink}" MinWidth="100" Margin="15,0,0,0"/>
             </StackPanel>
         </Grid>
     </ContentControl>

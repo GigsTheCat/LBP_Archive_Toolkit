@@ -7,70 +7,7 @@
         MouseLeftButtonDown="Window_MouseLeftButtonDown"
         FontFamily="Segoe UI" Topmost="False">
 
-    <Window.Resources>
-        <Style TargetType="CheckBox">
-            <Setter Property="Foreground" Value="{DynamicResource FgPrimary}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Margin" Value="0,8"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="CheckBox">
-                        <StackPanel Orientation="Horizontal">
-                            <Border x:Name="checkBoxBorder" Width="20" Height="20" Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" CornerRadius="5" VerticalAlignment="Center">
-                                <Path x:Name="checkMark" Data="M3,10 L8,15 L16,5" Stroke="{DynamicResource LbpCyan}" StrokeThickness="3" StrokeEndLineCap="Round" StrokeStartLineCap="Round" StrokeLineJoin="Round" Stretch="None" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
-                            </Border>
-                            <ContentPresenter Margin="10,0,0,0" VerticalAlignment="Center"/>
-                        </StackPanel>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="checkMark" Property="Visibility" Value="Visible"/>
-                                <Setter TargetName="checkBoxBorder" Property="BorderBrush" Value="{DynamicResource LbpCyan}"/>
-                            </Trigger>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="checkBoxBorder" Property="Background" Value="{DynamicResource BorderSubtle}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Setter Property="MinWidth" Value="100"/>
-            <Setter Property="Margin" Value="15,0,0,0"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Setter Property="MinWidth" Value="100"/>
-            <Setter Property="Margin" Value="15,0,0,0"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnActionBlue" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <ContentControl Style="{DynamicResource PopitCard}" Margin="25" Padding="25">
+<ContentControl Style="{DynamicResource PopitCard}" Margin="25" Padding="25">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -94,7 +31,7 @@
                     <TextBlock Text="LEVEL ICON" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" Margin="0,0,0,5"/>
                     <StackPanel Orientation="Horizontal">
                         <Button Content="CHANGE ICON..." Command="{Binding ChangeIconCommand}" Style="{DynamicResource BtnActionBlue}" HorizontalAlignment="Left" Padding="15,6" FontSize="11" Margin="0,0,10,0"/>
-                        <Button Content="EDIT ICON" Command="{Binding EditIconCommand}" Style="{DynamicResource BtnSecondary}" HorizontalAlignment="Left" Padding="15,6" FontSize="11" Margin="0" Visibility="{Binding IsEditIconVisible, Converter={StaticResource BoolToVis}}"/>
+                        <Button Content="EDIT ICON" Command="{Binding EditIconCommand}" Style="{DynamicResource BtnPink}" HorizontalAlignment="Left" Padding="15,6" FontSize="11" Margin="0" Visibility="{Binding IsEditIconVisible, Converter={StaticResource BoolToVis}}"/>
                     </StackPanel>
                 </StackPanel>
             </DockPanel>
@@ -122,8 +59,8 @@
             </StackPanel>
 
             <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="CANCEL" Command="{Binding CancelCommand}" Style="{DynamicResource BtnSecondary}"/>
-                <Button Content="SAVE" Command="{Binding SaveCommand}" Style="{DynamicResource BtnPrimary}"/>
+                <Button Content="CANCEL" Command="{Binding CancelCommand}" Style="{DynamicResource BtnPink}" MinWidth="100" Margin="15,0,0,0"/>
+                <Button Content="SAVE" Command="{Binding SaveCommand}" Style="{DynamicResource BtnActionBlue}" MinWidth="100" Margin="15,0,0,0"/>
             </StackPanel>
         </Grid>
     </ContentControl>

@@ -7,68 +7,7 @@
         MouseLeftButtonDown="Window_MouseLeftButtonDown"
         FontFamily="Segoe UI" Topmost="False">
     
-    <Window.Resources>
-        <Style x:Key="BubbleButton" TargetType="Button">
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-            <Setter Property="FontWeight" Value="Bold"/>
-            <Setter Property="Padding" Value="16,8"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="20"> 
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Background" Value="#3D325C"/>
-                                <Setter Property="Foreground" Value="#6A5C8C"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="DialogButtonBase" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Padding" Value="24,12"/>
-            <Setter Property="MinWidth" Value="110"/>
-            <Setter Property="Margin" Value="15,0,0,0"/>
-        </Style>
-
-        <Style x:Key="BtnSettings" TargetType="Button" BasedOn="{StaticResource DialogButtonBase}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnDownload" TargetType="Button" BasedOn="{StaticResource DialogButtonBase}">
-            <Setter Property="Background" Value="{DynamicResource LbpEmerald}"/>
-            <Setter Property="Foreground" Value="#003D2A"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#38E8B8"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-        
-        <Style x:Key="BtnClose" TargetType="Button" BasedOn="{StaticResource DialogButtonBase}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <Border BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="16" Margin="25" Padding="25" Background="{DynamicResource BgCard}">
+<Border BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="16" Margin="25" Padding="25" Background="{DynamicResource BgCard}">
         <Border.Effect>
             <DropShadowEffect BlurRadius="20" ShadowDepth="6" Opacity="0.4" Direction="270" Color="Black"/>
         </Border.Effect>
@@ -88,9 +27,9 @@
             <TextBlock Grid.Row="2" Text="Could not find dry.db" Foreground="{DynamicResource FgPrimary}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" LineHeight="24" Margin="0,0,0,30"/>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="SETTINGS" Style="{DynamicResource BtnSettings}" Command="{Binding SettingsCommand}"/>
-                <Button Content="DOWNLOAD" Style="{DynamicResource BtnDownload}" Command="{Binding DownloadCommand}"/>
-                <Button Content="CLOSE" Style="{DynamicResource BtnClose}" Command="{Binding CloseCommand}"/>
+                <Button Content="SETTINGS" Style="{DynamicResource BtnActionBlue}" FontSize="14" Padding="24,12" MinWidth="110" Margin="15,0,0,0" Command="{Binding SettingsCommand}"/>
+                <Button Content="DOWNLOAD" Style="{DynamicResource BtnExtract}" FontSize="14" Padding="24,12" MinWidth="110" Margin="15,0,0,0" Command="{Binding DownloadCommand}"/>
+                <Button Content="CLOSE" Style="{DynamicResource BtnPink}" FontSize="14" Padding="24,12" MinWidth="110" Margin="15,0,0,0" Command="{Binding CloseCommand}"/>
             </StackPanel>
         </Grid>
     </Border>

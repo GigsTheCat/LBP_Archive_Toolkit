@@ -12,30 +12,7 @@
         <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
     </WindowChrome.WindowChrome>
 
-    <Window.Resources>
-        <Style x:Key="BtnRemove" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnExtract" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpEmerald}"/>
-            <Setter Property="Foreground" Value="#003D2A"/>
-            <Setter Property="FontSize" Value="15"/>
-            <Setter Property="Padding" Value="20,10"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#38E8B8"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <Border Background="{DynamicResource BgPrimary}">
+<Border Background="{DynamicResource BgPrimary}">
         <Border.Style>
             <Style TargetType="Border">
                 <Setter Property="CornerRadius" Value="14"/>
@@ -190,7 +167,7 @@
                                     <TextBlock x:Name="txtStatus" Text="{Binding StatusText}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,12"/>
                                     
                                     <Button x:Name="btnRemove" Content="REMOVE FROM HEARTS" 
-                                            Style="{DynamicResource BtnRemove}" Margin="0,0,0,10" 
+                                            Style="{DynamicResource BtnPink}" Margin="0,0,0,10" 
                                             Command="{Binding RemoveCommand}" CommandParameter="{Binding SelectedItems, ElementName=lvHearted}"/>
                                             
                                     <Button x:Name="btnExtract" Content="EXTRACT &amp; BACKUP" 

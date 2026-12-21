@@ -10,18 +10,7 @@
         <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0"/>
     </WindowChrome.WindowChrome>
 
-    <Window.Resources>
-        <Style x:Key="BtnCancel" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <Border CornerRadius="14" BorderThickness="1" BorderBrush="{DynamicResource BorderSubtle}" Background="{DynamicResource BgPrimary}">
+<Border CornerRadius="14" BorderThickness="1" BorderBrush="{DynamicResource BorderSubtle}" Background="{DynamicResource BgPrimary}">
         <DockPanel>
             <Grid DockPanel.Dock="Top" Height="32" Background="Transparent">
                 <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="15,0,0,0" IsHitTestVisible="False"/>
@@ -63,7 +52,7 @@
                     </Border>
 
                     <Button x:Name="btnCancel" Grid.Row="2" Content="{Binding CancelButtonText}" IsEnabled="{Binding CanCancel}" Command="{Binding CancelCommand}" Width="120"
-                            HorizontalAlignment="Center" Style="{DynamicResource BtnCancel}"/>
+                            HorizontalAlignment="Center" Style="{DynamicResource BtnPink}"/>
                 </Grid>
             </ContentControl>
         </DockPanel>

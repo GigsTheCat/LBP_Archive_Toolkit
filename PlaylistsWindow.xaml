@@ -12,40 +12,7 @@
         <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
     </WindowChrome.WindowChrome>
 
-    <Window.Resources>
-        <Style x:Key="BtnActionBlue" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-        
-        <Style x:Key="BtnExtract" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpEmerald}"/>
-            <Setter Property="Foreground" Value="#003D2A"/>
-            <Setter Property="FontSize" Value="15"/>
-            <Setter Property="Padding" Value="20,10"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#38E8B8"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </Window.Resources>
-
-    <Border Background="{DynamicResource BgPrimary}">
+<Border Background="{DynamicResource BgPrimary}">
         <Border.Style>
             <Style TargetType="Border">
                 <Setter Property="CornerRadius" Value="14"/>
@@ -118,7 +85,7 @@
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
                                         <Button Grid.Column="0" Content="NEW" Style="{DynamicResource BtnActionBlue}" Padding="6" Command="{Binding CreateCommand}"/>
-                                        <Button Grid.Column="2" Content="RENAME" Style="{DynamicResource BtnSecondary}" Padding="6" Command="{Binding RenameCommand}"/>
+                                        <Button Grid.Column="2" Content="RENAME" Style="{DynamicResource BtnPink}" Padding="6" Command="{Binding RenameCommand}"/>
                                     </Grid>
                                     <Grid Margin="0,0,0,6">
                                         <Grid.ColumnDefinitions>
@@ -126,10 +93,10 @@
                                             <ColumnDefinition Width="5"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <Button Grid.Column="0" Content="IMPORT SHARE CODE" Style="{DynamicResource BtnSecondary}" Padding="6" FontSize="10" Command="{Binding ImportCommand}"/>
-                                        <Button Grid.Column="2" Content="COPY SHARE CODE" Style="{DynamicResource BtnSecondary}" Padding="6" FontSize="10" Command="{Binding ExportCommand}"/>
+                                        <Button Grid.Column="0" Content="IMPORT SHARE CODE" Style="{DynamicResource BtnPink}" Padding="6" FontSize="10" Command="{Binding ImportCommand}"/>
+                                        <Button Grid.Column="2" Content="COPY SHARE CODE" Style="{DynamicResource BtnPink}" Padding="6" FontSize="10" Command="{Binding ExportCommand}"/>
                                     </Grid>
-                                    <Button Content="DELETE" Style="{DynamicResource BtnSecondary}" Padding="6" Margin="0,0,0,15" Command="{Binding DeleteCommand}"/>
+                                    <Button Content="DELETE" Style="{DynamicResource BtnPink}" Padding="6" Margin="0,0,0,15" Command="{Binding DeleteCommand}"/>
 
                                     <Button Content="DOWNLOAD ALL" Style="{DynamicResource BtnExtract}" Padding="10" Margin="0,0,0,6" FontSize="13" Command="{Binding DownloadAllCommand}"/>
                                     <Button Content="DOWNLOAD TO ZIP" Style="{DynamicResource BtnExtract}" Padding="10" FontSize="13" Command="{Binding ZipAllCommand}"/>
@@ -249,7 +216,7 @@
 
                                 <StackPanel Grid.Row="3">
                                     <Button x:Name="btnRemove" Content="REMOVE LEVEL" 
-                                            Style="{DynamicResource BtnSecondary}" Margin="0,0,0,10" 
+                                            Style="{DynamicResource BtnPink}" Margin="0,0,0,10" 
                                             Command="{Binding RemoveLevelCommand}" CommandParameter="{Binding SelectedItems, ElementName=dgLevels}"/>
                                             
                                     <Button x:Name="btnExtract" Content="EXTRACT &amp; BACKUP" 

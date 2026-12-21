@@ -311,6 +311,7 @@
 
                 <ResourceDictionary.MergedDictionaries>
                     <ResourceDictionary Source="Themes/DefaultTheme.xaml" />
+                    <ResourceDictionary Source="Themes/SharedStyles.xaml" />
                 </ResourceDictionary.MergedDictionaries>
             </ResourceDictionary>
         </Application.Resources>

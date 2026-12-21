@@ -14,6 +14,7 @@
 
     <Window.Resources>
 
+
         <ControlTemplate x:Key="LinkButtonTemplate" TargetType="Button">
             <TextBlock x:Name="txt" Text="{TemplateBinding Content}"
                        Foreground="{TemplateBinding Foreground}"
@@ -27,27 +28,6 @@
             </ControlTemplate.Triggers>
         </ControlTemplate>
 
-        <Style x:Key="BtnClose" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Setter Property="MinWidth" Value="110"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnClear" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Setter Property="MinWidth" Value="70"/>
-            <Setter Property="Margin" Value="10,0,0,0"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
         <Style x:Key="FilterPlaceholderStyle" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
@@ -60,18 +40,6 @@
                 </DataTrigger>
                 <DataTrigger Binding="{Binding FilterText}" Value="{x:Null}">
                     <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="ClearButtonStyle" TargetType="Button" BasedOn="{StaticResource BtnClear}">
-            <Setter Property="Visibility" Value="Visible"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding FilterText}" Value="">
-                    <Setter Property="Visibility" Value="Collapsed"/>
-                </DataTrigger>
-                <DataTrigger Binding="{Binding FilterText}" Value="{x:Null}">
-                    <Setter Property="Visibility" Value="Collapsed"/>
                 </DataTrigger>
             </Style.Triggers>
         </Style>
@@ -156,7 +124,21 @@
                     <TextBlock Text="Filter by level or creator..." Style="{StaticResource FilterPlaceholderStyle}"/>
                 </Grid>
 
-                <Button Grid.Column="1" Content="CLEAR" Command="{Binding ClearFilterCommand}" Style="{StaticResource ClearButtonStyle}"/>
+                <Grid Grid.Column="1" VerticalAlignment="Center">
+                    <Grid.Style>
+                        <Style TargetType="Grid">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding FilterText}" Value="">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding FilterText}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
+                    <Button Content="CLEAR" Command="{Binding ClearFilterCommand}" Style="{DynamicResource BtnPink}" MinWidth="70" Margin="10,0,0,0"/>
+                </Grid>
             </Grid>
 
             <Grid Grid.Row="3">
@@ -204,7 +186,7 @@
             </Grid>
 
             <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
-                <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnClose}"/>
+                <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnPink}" MinWidth="110"/>
             </StackPanel>
         </Grid>
     </ContentControl>

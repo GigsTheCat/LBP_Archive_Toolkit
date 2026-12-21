@@ -12,35 +12,7 @@
         <WindowChrome CaptionHeight="32" GlassFrameThickness="-1" CornerRadius="0" ResizeBorderThickness="5"/>
     </WindowChrome.WindowChrome>
 
-    <Window.Resources>        
-        <Style x:Key="BtnDelete" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpPink}"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#FF4A9F"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnActionBlue" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="{DynamicResource LbpCyan}"/>
-            <Setter Property="Foreground" Value="#002D3D"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#7EE0FA"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
-        <Style x:Key="BtnSecondary" TargetType="Button" BasedOn="{StaticResource BubbleButton}">
-            <Setter Property="Background" Value="#453868"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#574880"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-
+    <Window.Resources>
         <Style x:Key="HealthStatusStyle" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
             <Style.Triggers>
@@ -210,7 +182,7 @@
                                         <Button Grid.Row="2" Grid.Column="0" Content="MOVE" Style="{DynamicResource BtnActionBlue}" FontSize="11"
                                                 Command="{Binding MoveCommand}" CommandParameter="{Binding SelectedItems, ElementName=lvBackups}"/>
                                         
-                                        <Button Grid.Row="2" Grid.Column="2" Content="DELETE" Style="{DynamicResource BtnDelete}" FontSize="11"
+                                        <Button Grid.Row="2" Grid.Column="2" Content="DELETE" Style="{DynamicResource BtnPink}" FontSize="11"
                                                 Command="{Binding DeleteCommand}" CommandParameter="{Binding SelectedItems, ElementName=lvBackups}"/>
                                     </Grid>
                                 </StackPanel>
