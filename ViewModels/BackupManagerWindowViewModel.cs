@@ -236,18 +236,12 @@ namespace LbpArchiveToolkit.ViewModels
                 if (selected.IsHealthChecked)
                 {
                     // Cached scan: apply health + slot flags immediately, no disk I/O.
-                    HealthStatusText = BuildHealthStatusText(selected.IsArchiveReadable, selected.AssetCount, selected.MissingAssetHashes, selected.HealthError);
-                    HealthSeverity = selected.IsArchiveReadable
-                        ? (selected.MissingAssetHashes.Count > 0 ? 2 : 1)
-                        : 3;
-                    CanRepair = selected.IsArchiveReadable && selected.MissingAssetHashes.Count > 0;
+                    SetHealthDisplay(HealthStateFor(selected));
                     InvalidateCommands();
                     return;
                 }
 
-                HealthStatusText = "Checking archive integrity...";
-                HealthSeverity = 0;
-                CanRepair = false;
+                SetHealthDisplay(new BackupHealthState.Checking());
                 InvalidateCommands();
 
                 // Cancel-on-replace; the owning call disposes its own CTS in its finally block.
@@ -309,19 +303,38 @@ namespace LbpArchiveToolkit.ViewModels
                 IsIconLockVisible = false;
                 IconScale = 1.0;
                 IconStatusText = "Select a backup\nto view details";
-                HealthStatusText = "";
-                HealthSeverity = 0;
-                CanRepair = false;
+                SetHealthDisplay(new BackupHealthState.Idle());
             }
         }
 
-        private static string BuildHealthStatusText(bool isReadable, int totalAssets, IReadOnlyList<string> missingHashes, string? errorMessage)
+        private static BackupHealthState HealthStateFor(BackupItemViewModel item)
         {
-            if (!isReadable)
-                return string.IsNullOrEmpty(errorMessage) ? "Archive unreadable" : $"Archive unreadable: {errorMessage}";
-            if (missingHashes.Count > 0)
-                return $"Missing {missingHashes.Count} asset(s)";
-            return $"Assets: {totalAssets}/{totalAssets} complete";
+            if (!item.IsArchiveReadable)
+                return new BackupHealthState.Unreadable(item.HealthError);
+            if (item.MissingAssetHashes.Count > 0)
+                return new BackupHealthState.MissingAssets(item.AssetCount, item.MissingAssetHashes);
+            return new BackupHealthState.Healthy(item.AssetCount);
+        }
+
+        private static BackupHealthState HealthStateFor(BackupHealthReport report)
+        {
+            if (!report.IsReadable)
+                return new BackupHealthState.Unreadable(report.ErrorMessage);
+            if (report.MissingHashes.Count > 0)
+                return new BackupHealthState.MissingAssets(report.TotalAssets, report.MissingHashes);
+            return new BackupHealthState.Healthy(report.TotalAssets);
+        }
+
+        private void SetHealthDisplay(BackupHealthState state)
+        {
+            (HealthStatusText, HealthSeverity, CanRepair) = state switch
+            {
+                BackupHealthState.Idle => ("", 0, false),
+                BackupHealthState.Checking => ("Checking archive integrity...", 0, false),
+                BackupHealthState.Healthy h => ($"Assets: {h.TotalAssets}/{h.TotalAssets} complete", 1, false),
+                BackupHealthState.MissingAssets m => ($"Missing {m.MissingHashes.Count} asset(s)", 2, true),
+                BackupHealthState.Unreadable u => (string.IsNullOrEmpty(u.ErrorMessage) ? "Archive unreadable" : $"Archive unreadable: {u.ErrorMessage}", 3, false),
+            };
         }
 
         private void ApplyHealthReport(BackupItemViewModel item, BackupHealthReport report)
@@ -333,9 +346,7 @@ namespace LbpArchiveToolkit.ViewModels
             item.HealthError = report.ErrorMessage;
 
             if (SelectedBackup != item) return;
-            HealthStatusText = BuildHealthStatusText(report.IsReadable, report.TotalAssets, report.MissingHashes, report.ErrorMessage);
-            HealthSeverity = !report.IsReadable ? 3 : (report.MissingHashes.Count > 0 ? 2 : 1);
-            CanRepair = report.IsReadable && report.MissingHashes.Count > 0;
+            SetHealthDisplay(HealthStateFor(report));
             InvalidateCommands();
         }
 
@@ -743,7 +754,7 @@ namespace LbpArchiveToolkit.ViewModels
                     // after awaiting.
                     var results = await Task.Run(() =>
                     {
-                        var itemResults = new List<(BackupItemViewModel Item, MoveOutcome Outcome, string? ErrorMessage)>();
+                        var itemResults = new List<MoveItemResult>();
 
                         foreach (var item in selectedItems)
                         {
@@ -756,17 +767,17 @@ namespace LbpArchiveToolkit.ViewModels
 
                                     if (Directory.Exists(destPath))
                                     {
-                                        itemResults.Add((item, MoveOutcome.SkippedExisting, null));
+                                        itemResults.Add(new MoveItemResult.SkippedExisting(item));
                                         continue;
                                     }
 
                                     MoveDirectoryRobust(sourcePath, destPath);
-                                    itemResults.Add((item, MoveOutcome.Moved, null));
+                                    itemResults.Add(new MoveItemResult.Moved(item));
                                 }
                             }
                             catch (Exception ex)
                             {
-                                itemResults.Add((item, MoveOutcome.Error, ex.Message));
+                                itemResults.Add(new MoveItemResult.Error(item, ex.Message));
                             }
                         }
 
@@ -777,22 +788,9 @@ namespace LbpArchiveToolkit.ViewModels
 
                     int movedCount = 0;
                     var movedFolderNames = new List<string>();
-                    foreach (var (item, outcome, errorMessage) in results)
+                    foreach (var result in results)
                     {
-                        switch (outcome)
-                        {
-                            case MoveOutcome.Moved:
-                                BackupList.Remove(item);
-                                if (!string.IsNullOrEmpty(item.FolderName)) movedFolderNames.Add(item.FolderName);
-                                movedCount++;
-                                break;
-                            case MoveOutcome.SkippedExisting:
-                                _viewService.Alert($"Destination already contains a folder named {item.FolderName}.", "Skip");
-                                break;
-                            default:
-                                _viewService.Alert($"Failed to move {item.FolderName}.\nError: {errorMessage}", "Error");
-                                break;
-                        }
+                        if (ProcessMoveResult(result, movedFolderNames)) movedCount++;
                     }
 
                     RemoveOrphanedSavedLevels(movedFolderNames);
@@ -809,7 +807,50 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private enum MoveOutcome { Moved, SkippedExisting, Error }
+        private closed record MoveItemResult
+        {
+            public sealed record Moved(BackupItemViewModel Item) : MoveItemResult;
+            public sealed record SkippedExisting(BackupItemViewModel Item) : MoveItemResult;
+            public sealed record Error(BackupItemViewModel Item, string ErrorMessage) : MoveItemResult;
+        }
+
+        private bool ProcessMoveResult(MoveItemResult result, List<string> movedFolderNames)
+        {
+            bool HandleMoved(MoveItemResult.Moved m)
+            {
+                BackupList.Remove(m.Item);
+                if (!string.IsNullOrEmpty(m.Item.FolderName)) movedFolderNames.Add(m.Item.FolderName);
+                return true;
+            }
+
+            return result switch
+            {
+                MoveItemResult.Moved m => HandleMoved(m),
+                MoveItemResult.SkippedExisting s => AlertSkipped(s.Item),
+                MoveItemResult.Error e => AlertMoveError(e.Item, e.ErrorMessage),
+            };
+
+            bool AlertSkipped(BackupItemViewModel item)
+            {
+                _viewService.Alert($"Destination already contains a folder named {item.FolderName}.", "Skip");
+                return false;
+            }
+
+            bool AlertMoveError(BackupItemViewModel item, string errorMessage)
+            {
+                _viewService.Alert($"Failed to move {item.FolderName}.\nError: {errorMessage}", "Error");
+                return false;
+            }
+        }
+
+        private closed record BackupHealthState
+        {
+            public sealed record Idle : BackupHealthState;
+            public sealed record Checking : BackupHealthState;
+            public sealed record Healthy(int TotalAssets) : BackupHealthState;
+            public sealed record MissingAssets(int TotalAssets, IReadOnlyList<string> MissingHashes) : BackupHealthState;
+            public sealed record Unreadable(string? ErrorMessage) : BackupHealthState;
+        }
 
         private void ExecuteViewTextures(object? parameter)
         {

@@ -10,7 +10,7 @@ using System.Threading.RateLimiting;
 
 namespace LbpArchiveToolkit.Services
 {
-    public abstract record ExtractionResult
+    public closed record ExtractionResult
     {
         public sealed record Success(IReadOnlyList<string>? MissingAssetHashes = null) : ExtractionResult
         {
@@ -41,6 +41,11 @@ namespace LbpArchiveToolkit.Services
     /// </summary>
     public static class AssetDownloader
     {
+        private sealed record AssetDownloaded(byte[] Data);
+        private sealed record AssetMissing(string Reason);
+        private sealed record AssetCancelled;
+        private union FetchAssetOutcome(AssetDownloaded, AssetMissing, AssetCancelled);
+
         private static volatile Task _globalRateLimitTask = Task.CompletedTask;
         private static CancellationTokenSource? _globalRateLimitCts;
         private static readonly System.Threading.Lock _rateLimitLock = new();
@@ -386,45 +391,32 @@ namespace LbpArchiveToolkit.Services
                     try
                     {
                         bool isLocal = ctx.Config.DownloadServer.ToLowerInvariant() == "local";
-                        bool success = false;
-                        byte[]? fileData = null;
-                        string? failReason = null;
+                        FetchAssetOutcome fetchResult;
 
                         if (isLocal)
                         {
                             try
                             {
-                                fileData = await ExtractLocalArchiveToMemoryAsync(currentHash, ctx.Config.LocalArchivePath, ctx.Token).ConfigureAwait(false);
-                                success = fileData != null;
-                                if (!success) failReason = "Missing from local archive";
+                                byte[]? localData = await ExtractLocalArchiveToMemoryAsync(currentHash, ctx.Config.LocalArchivePath, ctx.Token).ConfigureAwait(false);
+                                fetchResult = localData != null ? new AssetDownloaded(localData) : new AssetMissing("Missing from local archive");
                             }
                             catch (OperationCanceledException) { break; }
                         }
                         else
                         {
-                            (success, fileData, failReason) = await FetchFileWithRetriesAsync(currentHash, ctx).ConfigureAwait(false);
+                            fetchResult = await FetchFileWithRetriesAsync(currentHash, ctx).ConfigureAwait(false);
                         }
 
                         if (ctx.Token.IsCancellationRequested) break;
 
-                        if (success && fileData != null)
+                        bool shouldBreak = fetchResult switch
                         {
-                            ctx.AddResource(currentHash, fileData);
+                            AssetDownloaded downloaded => HandleDownloaded(currentHash, ctx, downloaded.Data),
+                            AssetMissing missing => HandleMissing(currentHash, ctx, missing.Reason),
+                            AssetCancelled => true,
+                        };
 
-                            var deps = LbpArchiveToolkit.Utils.SltbProcessor.GetDependenciesFast(fileData);
-                            foreach (var dep in deps)
-                            {
-                                if (IsValidHash(dep) && ctx.AddDiscoveredHash(dep))
-                                {
-                                    ctx.IncrementPending();
-                                    ctx.QueueWriter.TryWrite(dep);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            ctx.AddMissingAsset(currentHash, failReason ?? "Unavailable");
-                        }
+                        if (shouldBreak) break;
                     }
                     catch (OperationCanceledException) { break; }
                     catch (Exception ex)
@@ -588,7 +580,29 @@ namespace LbpArchiveToolkit.Services
             return (int)Math.Clamp(fallback, MinRetryDelayMs, MaxRetryDelayMs);
         }
 
-        private static async ValueTask<(bool success, byte[]? data, string? failReason)> FetchFileWithRetriesAsync(string currentHash, DownloadContext ctx)
+        private static bool HandleDownloaded(string currentHash, DownloadContext ctx, byte[] fileData)
+        {
+            ctx.AddResource(currentHash, fileData);
+
+            var deps = LbpArchiveToolkit.Utils.SltbProcessor.GetDependenciesFast(fileData);
+            foreach (var dep in deps)
+            {
+                if (IsValidHash(dep) && ctx.AddDiscoveredHash(dep))
+                {
+                    ctx.IncrementPending();
+                    ctx.QueueWriter.TryWrite(dep);
+                }
+            }
+            return false;
+        }
+
+        private static bool HandleMissing(string currentHash, DownloadContext ctx, string reason)
+        {
+            ctx.AddMissingAsset(currentHash, reason);
+            return false;
+        }
+
+        private static async ValueTask<FetchAssetOutcome> FetchFileWithRetriesAsync(string currentHash, DownloadContext ctx)
         {
             int maxRetries = 5;
             int currentTry = 0;
@@ -596,7 +610,7 @@ namespace LbpArchiveToolkit.Services
             byte[]? fileData = null;
             string? terminalReason = null;
             string url = GetDownloadUrl(currentHash, ctx.Config.DownloadServer);
-            if (string.IsNullOrEmpty(url)) return (false, null, "Invalid URL");
+            if (string.IsNullOrEmpty(url)) return new AssetMissing("Invalid URL");
 
             while (!success && currentTry < maxRetries)
             {
@@ -778,7 +792,9 @@ namespace LbpArchiveToolkit.Services
                 }
             }
 
-            return (success, fileData, terminalReason);
+            if (ctx.Token.IsCancellationRequested) return new AssetCancelled();
+            if (success && fileData != null) return new AssetDownloaded(fileData);
+            return new AssetMissing(terminalReason ?? "Unavailable");
         }
 
         private static int GetServerPacingDelay(string server)

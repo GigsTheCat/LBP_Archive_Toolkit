@@ -51,7 +51,7 @@ namespace LbpArchiveToolkit.Services
 
                             var result = await AssetDownloader.RunExtractionProcessAsync(lvl, ConfigManager.DatabasePath, customBackupDir ?? ConfigManager.BackupDirectory, viewService.HttpClient, config, token, progressIndicator);
 
-                            if (result is ExtractionResult.Success successResult)
+                            bool ApplySuccess(ExtractionResult.Success successResult)
                             {
                                 successCount++;
 
@@ -68,15 +68,24 @@ namespace LbpArchiveToolkit.Services
                                 }
 
                                 onLevelSaved?.Invoke(lvl);
+                                return false;
                             }
-                            else if (result is ExtractionResult.Error err)
+
+                            bool ApplyError(ExtractionResult.Error err)
                             {
-                                if (err.Message.Contains("cancelled")) wasCancelled = true;
-                                else
-                                {
-                                    failureCount++;
-                                    errorMessages.Add($"'{lvl.LevelName}': {err.Message}");
-                                }
+                                if (err.Message.Contains("cancelled")) return true;
+                                failureCount++;
+                                errorMessages.Add($"'{lvl.LevelName}': {err.Message}");
+                                return false;
+                            }
+
+                            if (result switch
+                            {
+                                ExtractionResult.Success successResult => ApplySuccess(successResult),
+                                ExtractionResult.Error err => ApplyError(err),
+                            })
+                            {
+                                wasCancelled = true;
                             }
                         }
                         finally
