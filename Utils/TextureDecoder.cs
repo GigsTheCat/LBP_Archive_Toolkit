@@ -132,69 +132,50 @@ namespace LbpArchiveToolkit.Utils
 
         public static (byte[]? pixels, int width, int height) DecodeToBgraRaw(byte[] resourceData, int dataLength = -1, bool scaleAndCenter = false)
         {
-            if (resourceData == null) return (null, 0, 0);
+            return DecodeToBgraOrExternal(
+                resourceData,
+                dataLength,
+                scaleAndCenter,
+                static (bgra, w, h) => (bgra, w, h),
+                static externalBytes => (externalBytes.ToArray(), 0, 0),
+                (null, 0, 0));
+        }
+
+        internal static TResult DecodeToBgraOrExternal<TResult>(
+            byte[] resourceData,
+            int dataLength,
+            bool scaleAndCenter,
+            Func<byte[], int, int, TResult> onBgraDecoded,
+            Func<ReadOnlyMemory<byte>, TResult> onExternalImage,
+            TResult failureResult)
+        {
+            if (resourceData == null) return failureResult;
             if (dataLength == -1) dataLength = resourceData.Length;
-            if (dataLength < 4 || dataLength > resourceData.Length) return (null, 0, 0);
+            if (dataLength < 4 || dataLength > resourceData.Length) return failureResult;
 
             uint magic = BinaryPrimitives.ReadUInt32BigEndian(resourceData.AsSpan(0, 4));
-            
-            if (magic == MAGIC_PNG || (magic & MAGIC_JPEG_MASK) == MAGIC_JPEG) 
+
+            if (magic == MAGIC_PNG || (magic & MAGIC_JPEG_MASK) == MAGIC_JPEG)
             {
-                // External framework must decode these standard formats
-                byte[] rawFile = new byte[dataLength];
-                Array.Copy(resourceData, rawFile, dataLength);
-                return (rawFile, 0, 0); 
+                // External framework must decode these standard formats.
+                return onExternalImage(resourceData.AsMemory(0, dataLength));
             }
-            
-            if (dataLength < 44) return (null, 0, 0);
+
+            if (dataLength < 44) return failureResult;
 
             byte[]? bgraData = null;
             int width = 0, height = 0;
-            byte format = 0;
 
             if (magic == MAGIC_DDS)
             {
-                var span = resourceData.AsSpan();
-                uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4));
-                // Guard against malformed DDS files where 4 + headerSize would overflow int/uint.
-                // dataLength is >= 44 here, so (uint)dataLength - 4 cannot underflow.
-                if (headerSize > (uint)dataLength - 4u) return (null, 0, 0);
-                int dataOffset = 4 + (int)headerSize;
-                if (dataLength >= dataOffset && dataLength >= 128)
-                {
-                    width = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(16));
-                    height = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(12));
-
-                    uint pfFlags = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(80));
-                    uint fourCC = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(84));
-                    uint bitCount = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(88));
-                    if ((pfFlags & 0x4) != 0)
-                    {
-                        if (fourCC == FOURCC_DXT1) format = FMT_DXT1;
-                        else if (fourCC == FOURCC_DXT3) format = FMT_DXT3;
-                        else if (fourCC == FOURCC_DXT5) format = FMT_DXT5;
-                        else format = FMT_DXT1;
-                    }
-                    else
-                    {
-                        // Uncompressed: DDPF_ALPHAPIXELS (0x1) distinguishes A8R8G8B8 (real alpha,
-                        // preserved) from X8R8G8B8 (padding byte forced opaque by the decoder).
-                        // bitCount must be checked explicitly: 16/24-bit headers cannot be read
-                        // as 32-bit pixels and must be rejected.
-                        if (bitCount == 8) format = FMT_B8;
-                        else if (bitCount == 32 && (pfFlags & 0x1) != 0) format = FMT_A8R8G8B8;
-                        else if (bitCount == 32) format = FMT_X8R8G8B8;
-                        else return (null, 0, 0);
-                    }
-
-                    if (width > 0 && height > 0)
-                    {
-                        bgraData = DecodeFormatToBgra32(resourceData, dataOffset, dataLength - dataOffset, format, width, height);
-                    }
-                }
+                var (ddsBgra, ddsWidth, ddsHeight) = DecodeDdsToBgra(resourceData, dataLength, scaleAndCenter);
+                if (ddsBgra == null || ddsBgra.Length == 0 || ddsWidth <= 0 || ddsHeight <= 0)
+                    return failureResult;
+                return onBgraDecoded(ddsBgra, ddsWidth, ddsHeight);
             }
             else
             {
+                byte format = 0;
                 using var ms = new MemoryStream(resourceData, 0, dataLength);
                 using var br = new BinaryReader(ms);
 
@@ -202,11 +183,11 @@ namespace LbpArchiveToolkit.Utils
                 byte method = br.ReadByte();
 
                 string typeStr = System.Text.Encoding.ASCII.GetString(resrcType);
-                if (typeStr != "TEX" && typeStr != "GTF") return (null, 0, 0);
+                if (typeStr != "TEX" && typeStr != "GTF") return failureResult;
 
                 // Binary resources use 0x62 ('b'); LBP GTF/TEX textures use 0x20 (' ').
                 // Encrypted/text variants ('e' / 't') are unsupported and must not be parsed.
-                if (method != (byte)' ' && method != (byte)'b') return (null, 0, 0);
+                if (method != (byte)' ' && method != (byte)'b') return failureResult;
 
                 int mipCount = 1;
                 bool isLinear = false;
@@ -214,7 +195,7 @@ namespace LbpArchiveToolkit.Utils
             if (typeStr == "GTF")
             {
                 // GTF header + chunk-count/mip fields run through byte 47; anything shorter is truncated.
-                if (dataLength < 48) return (null, 0, 0);
+                if (dataLength < 48) return failureResult;
 
                 br.BaseStream.Position = 0x14; // GTF header starts exactly 20 bytes into the stream
                 format = br.ReadByte();
@@ -231,7 +212,7 @@ namespace LbpArchiveToolkit.Utils
                 height = BigEndianUInt16(br);
 
                 // Reject degenerate/crafted dimensions before unswizzling can allocate huge or zero-sized arrays.
-                if (width <= 0 || height <= 0 || mipCount <= 0 || (long)width * height > 4194304) return (null, 0, 0);
+                if (width <= 0 || height <= 0 || mipCount <= 0 || (long)width * height > 4194304) return failureResult;
 
                 br.BaseStream.Position = 44; // Jump straight into chunk tables
             }
@@ -241,7 +222,7 @@ namespace LbpArchiveToolkit.Utils
             }
 
             // Both the padding ushort and numChunks must fit before reading them.
-            if (br.BaseStream.Position + 4 > dataLength) return (null, 0, 0);
+            if (br.BaseStream.Position + 4 > dataLength) return failureResult;
 
             br.ReadUInt16();
             ushort numChunks = BigEndianUInt16(br);
@@ -251,7 +232,7 @@ namespace LbpArchiveToolkit.Utils
 
             // The full chunk table must fit in the remaining bytes before looping.
             if ((long)numChunks * 4 > dataLength - br.BaseStream.Position)
-                return (null, 0, 0);
+                return failureResult;
 
             for (int i = 0; i < numChunks; i++)
             {
@@ -264,7 +245,7 @@ namespace LbpArchiveToolkit.Utils
             const long MaxAllowedTextureSize = 32 * 1024 * 1024; // 32 MB limit
             if (totalDecompSize > MaxAllowedTextureSize || totalDecompSize <= 0)
             {
-                return (null, 0, 0);
+                return failureResult;
             }
 
             // Rent from pool to completely bypass Large Object Heap fragmentation
@@ -279,11 +260,11 @@ namespace LbpArchiveToolkit.Utils
                 for (int i = 0; i < numChunks; i++)
                 {
                     var info = chunkInfos[i];
-                    if (info.comp > dataLength - br.BaseStream.Position) return (null, 0, 0);
+                    if (info.comp > dataLength - br.BaseStream.Position) return failureResult;
                     if (info.comp == info.decomp)
                     {
                         int uncompBytesRead = br.Read(finalData, currentPos, info.comp);
-                        if (uncompBytesRead != info.comp) return (null, 0, 0);
+                        if (uncompBytesRead != info.comp) return failureResult;
                     }
                     else
                     {
@@ -297,7 +278,7 @@ namespace LbpArchiveToolkit.Utils
                         // Corrupt or truncated zlib payloads must not surface as exceptions:
                         // any status other than Done with the exact decomp size is rejected.
                         var status = zlibDecoder.Decompress(compressed, finalData.AsSpan(currentPos, info.decomp), out _, out int bytesWritten);
-                        if (status != OperationStatus.Done || bytesWritten != info.decomp) return (null, 0, 0);
+                        if (status != OperationStatus.Done || bytesWritten != info.decomp) return failureResult;
                     }
                     currentPos += info.decomp;
                 }
@@ -306,17 +287,16 @@ namespace LbpArchiveToolkit.Utils
                 {
                     if (totalDecompSize >= 128 && finalData[0] == 'D' && finalData[1] == 'D' && finalData[2] == 'S' && finalData[3] == ' ')
                     {
-                        // Safely copy the uncompressed DDS data out of the rented array to recursively decode it
-                        byte[] embeddedDds = new byte[totalDecompSize];
-                        Array.Copy(finalData, embeddedDds, totalDecompSize);
-                        return DecodeToBgraRaw(embeddedDds, (int)totalDecompSize, scaleAndCenter);
+                        var (embeddedBgra, embeddedWidth, embeddedHeight) = DecodeDdsToBgra(finalData, (int)totalDecompSize, scaleAndCenter);
+                        if (embeddedBgra == null || embeddedBgra.Length == 0 || embeddedWidth <= 0 || embeddedHeight <= 0)
+                            return failureResult;
+                        return onBgraDecoded(embeddedBgra, embeddedWidth, embeddedHeight);
                     }
                     else
                     {
-                        // It's standard image data (PNG/JPG inside a TEX wrapper). Return raw bytes for external decoding.
-                        byte[] embeddedImage = new byte[totalDecompSize];
-                        Array.Copy(finalData, embeddedImage, totalDecompSize);
-                        return (embeddedImage, 0, 0);
+                        // It's standard image data (PNG/JPG inside a TEX wrapper). The slice is
+                        // valid only until this callback returns, while finalData is still rented.
+                        return onExternalImage(finalData.AsMemory(0, (int)totalDecompSize));
                     }
                 }
                 else // GTF files are raw console textures that need unswizzling
@@ -382,7 +362,7 @@ namespace LbpArchiveToolkit.Utils
             }
 
             if (bgraData == null || bgraData.Length == 0 || width == 0 || height == 0)
-                return (null, 0, 0);
+                return failureResult;
 
             if (scaleAndCenter)
             {
@@ -390,6 +370,64 @@ namespace LbpArchiveToolkit.Utils
                 if (bgraData != scaledBgra)
                     ArrayPool<byte>.Shared.Return(bgraData);
 
+                return onBgraDecoded(scaledBgra, outW, outH);
+            }
+
+            return onBgraDecoded(bgraData, width, height);
+        }
+
+        private static (byte[]? pixels, int width, int height) DecodeDdsToBgra(byte[] data, int dataLength, bool scaleAndCenter)
+        {
+            if (data == null || dataLength < 44 || dataLength > data.Length)
+                return (null, 0, 0);
+
+            var span = data.AsSpan();
+            uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4));
+            // Guard against malformed DDS files where 4 + headerSize would overflow int/uint.
+            // dataLength is >= 44 here, so (uint)dataLength - 4 cannot underflow.
+            if (headerSize > (uint)dataLength - 4u) return (null, 0, 0);
+            int dataOffset = 4 + (int)headerSize;
+            if (dataLength < dataOffset || dataLength < 128)
+                return (null, 0, 0);
+
+            int width = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(16));
+            int height = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(12));
+
+            uint pfFlags = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(80));
+            uint fourCC = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(84));
+            uint bitCount = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(88));
+            byte format;
+            if ((pfFlags & 0x4) != 0)
+            {
+                if (fourCC == FOURCC_DXT1) format = FMT_DXT1;
+                else if (fourCC == FOURCC_DXT3) format = FMT_DXT3;
+                else if (fourCC == FOURCC_DXT5) format = FMT_DXT5;
+                else format = FMT_DXT1;
+            }
+            else
+            {
+                // Uncompressed: DDPF_ALPHAPIXELS (0x1) distinguishes A8R8G8B8 (real alpha,
+                // preserved) from X8R8G8B8 (padding byte forced opaque by the decoder).
+                // bitCount must be checked explicitly: 16/24-bit headers cannot be read
+                // as 32-bit pixels and must be rejected.
+                if (bitCount == 8) format = FMT_B8;
+                else if (bitCount == 32 && (pfFlags & 0x1) != 0) format = FMT_A8R8G8B8;
+                else if (bitCount == 32) format = FMT_X8R8G8B8;
+                else return (null, 0, 0);
+            }
+
+            if (width <= 0 || height <= 0)
+                return (null, 0, 0);
+
+            byte[]? bgraData = DecodeFormatToBgra32(data, dataOffset, dataLength - dataOffset, format, width, height);
+            if (bgraData == null || bgraData.Length == 0)
+                return (null, 0, 0);
+
+            if (scaleAndCenter)
+            {
+                byte[] scaledBgra = ScaleAndCenterBgraRaw(bgraData, width, height, out int outW, out int outH);
+                if (bgraData != scaledBgra)
+                    ArrayPool<byte>.Shared.Return(bgraData);
                 return (scaledBgra, outW, outH);
             }
 

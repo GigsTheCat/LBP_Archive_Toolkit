@@ -1055,4 +1055,124 @@ public class SaveFormatterAndTextureTests : IDisposable
         Assert.Equal(0, h);
         Assert.Equal(payload, pixels);
     }
+
+    private static byte[] BuildTexWrappedPng(int width, int height)
+    {
+        byte[] png = TextureDecoder.EncodeBgraToPng(new byte[width * height * 4], width, height);
+        int third = png.Length / 3;
+        return BuildMultiChunkTex([
+            (png[..third], compress: true),
+            (png[third..(2 * third)], compress: true),
+            (png[(2 * third)..], compress: true),
+        ]);
+    }
+
+    [Fact]
+    public void DecodeToBitmapSourceCentered_TexWrappedPng_NoScale_PreservesOriginalResolution()
+    {
+        byte[] tex = BuildTexWrappedPng(64, 32);
+
+        var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(tex, tex.Length, scaleAndCenter: false);
+
+        Assert.NotNull(decoded);
+        Assert.Equal(64, outW);
+        Assert.Equal(32, outH);
+    }
+
+    [Fact]
+    public void DecodeToBitmapSourceCentered_TexWrappedPng_ScaleAndCenter_Gives320x176()
+    {
+        byte[] tex = BuildTexWrappedPng(64, 32);
+
+        var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(tex, tex.Length, scaleAndCenter: true);
+
+        Assert.NotNull(decoded);
+        Assert.Equal(320, outW);
+        Assert.Equal(176, outH);
+    }
+
+    [Fact]
+    public void DecodeToBitmapSourceCentered_TexWrappedDds_DecodesEmbeddedDds()
+    {
+        byte[] dds = new byte[128 + 4 * 4 * 4];
+        "DDS "u8.CopyTo(dds);
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(4), 124);
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(12), 4); // height
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(16), 4); // width
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(80), 0x1); // DDPF_ALPHAPIXELS
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(88), 32);
+        for (int i = 0; i < 4 * 4 * 4; i++) dds[128 + i] = (byte)(0x11 * (i % 16) + 1);
+
+        byte[] tex = BuildMultiChunkTex([(dds, compress: true)]);
+
+        var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(tex, tex.Length, scaleAndCenter: false);
+        Assert.NotNull(decoded);
+        Assert.Equal(4, outW);
+        Assert.Equal(4, outH);
+
+        var (centered, centeredW, centeredH) = WpfImageHelper.DecodeToBitmapSourceCentered(tex, tex.Length, scaleAndCenter: true);
+        Assert.NotNull(centered);
+        Assert.Equal(320, centeredW);
+        Assert.Equal(176, centeredH);
+    }
+
+    [Fact]
+    public void DecodeToBitmapSourceCentered_OversizedBuffer_HonorsDataLength()
+    {
+        byte[] png = TextureDecoder.EncodeBgraToPng(new byte[32 * 16 * 4], 32, 16);
+        byte[] oversized = new byte[png.Length + 512];
+        png.CopyTo(oversized, 0);
+        Array.Fill(oversized, (byte)0xFF, png.Length, 512);
+
+        var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(oversized, png.Length, scaleAndCenter: false);
+
+        Assert.NotNull(decoded);
+        Assert.Equal(32, outW);
+        Assert.Equal(16, outH);
+    }
+
+    [Fact]
+    public void DecodeToBitmapSourceCentered_CorruptGtfOrTex_ReturnsNullWithoutThrowing()
+    {
+        byte[] badDimensionsGtf = new byte[52];
+        "GTF "u8.CopyTo(badDimensionsGtf);
+        badDimensionsGtf[0x14] = 0x85; // FMT_A8R8G8B8
+        badDimensionsGtf[0x15] = 1;    // mipCount
+        badDimensionsGtf[0x1C] = 0; badDimensionsGtf[0x1D] = 0; // width = 0
+        badDimensionsGtf[0x1E] = 0; badDimensionsGtf[0x1F] = 4; // height = 4
+        badDimensionsGtf[46] = 0; badDimensionsGtf[47] = 1;
+        badDimensionsGtf[49] = 8; badDimensionsGtf[51] = 8;
+
+        byte[] corruptZlibGtf = new byte[52 + 8];
+        "GTF "u8.CopyTo(corruptZlibGtf);
+        corruptZlibGtf[0x14] = 0x85;
+        corruptZlibGtf[0x15] = 1;
+        corruptZlibGtf[0x1C] = 0; corruptZlibGtf[0x1D] = 16;
+        corruptZlibGtf[0x1E] = 0; corruptZlibGtf[0x1F] = 16;
+        corruptZlibGtf[46] = 0; corruptZlibGtf[47] = 1;
+        corruptZlibGtf[49] = 8; // comp
+        corruptZlibGtf[50] = 1; corruptZlibGtf[51] = 0; // decomp = 256
+        for (int i = 0; i < 8; i++) corruptZlibGtf[52 + i] = 0xDE;
+
+        byte[] encryptedTex = MakeTexWithSingleUncompressedChunk(new byte[16]);
+        encryptedTex[3] = (byte)'e';
+
+        byte[] corruptZlibTex = new byte[Math.Max(44, 12 + 8)];
+        "TEX "u8.CopyTo(corruptZlibTex);
+        BinaryPrimitives.WriteUInt16BigEndian(corruptZlibTex.AsSpan(6), 1);
+        BinaryPrimitives.WriteUInt16BigEndian(corruptZlibTex.AsSpan(8), 8);   // comp
+        BinaryPrimitives.WriteUInt16BigEndian(corruptZlibTex.AsSpan(10), 64); // decomp
+        for (int i = 0; i < 8; i++) corruptZlibTex[12 + i] = 0xDE;
+
+        foreach (byte[] data in new[] { badDimensionsGtf, corruptZlibGtf, encryptedTex, corruptZlibTex })
+        {
+            foreach (bool scaleAndCenter in new[] { false, true })
+            {
+                var (decoded, outW, outH) = WpfImageHelper.DecodeToBitmapSourceCentered(data, data.Length, scaleAndCenter: scaleAndCenter);
+                Assert.Null(decoded);
+                Assert.Equal(0, outW);
+                Assert.Equal(0, outH);
+            }
+        }
+    }
 }

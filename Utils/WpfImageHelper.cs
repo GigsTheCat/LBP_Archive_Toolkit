@@ -82,24 +82,52 @@ namespace LbpArchiveToolkit.Utils
             if (dataLength == -1) dataLength = resourceData.Length;
             if (dataLength < 4 || dataLength > resourceData.Length) return (null, 0, 0);
 
-            var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(resourceData, dataLength, scaleAndCenter);
-            
-            // If dimensions are 0, it means it's an external PNG/JPG file format that needs a native WPF decoder
-            if (w == 0 || h == 0)
+            if (scaleAndCenter)
             {
-                int len = pixels != null ? pixels.Length : dataLength;
-                var bmp = scaleAndCenter ? CenterWpfImageToBitmap(pixels ?? resourceData, len) : LoadWpfImageRaw(pixels ?? resourceData, len);
-                return (bmp, bmp?.PixelWidth ?? 0, bmp?.PixelHeight ?? 0);
+                return TextureDecoder.DecodeToBgraOrExternal(
+                    resourceData,
+                    dataLength,
+                    scaleAndCenter: true,
+                    static (bgra, w, h) =>
+                    {
+                        try
+                        {
+                            return (CreateBitmapSource(bgra, w, h), w, h);
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(bgra);
+                        }
+                    },
+                    static externalBytes =>
+                    {
+                        var bmp = CenterWpfImageToBitmap(externalBytes);
+                        return (bmp, bmp?.PixelWidth ?? 0, bmp?.PixelHeight ?? 0);
+                    },
+                    (null, 0, 0));
             }
 
-            try
-            {
-                return (CreateBitmapSource(pixels!, w, h), w, h);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(pixels!);
-            }
+            return TextureDecoder.DecodeToBgraOrExternal(
+                resourceData,
+                dataLength,
+                scaleAndCenter: false,
+                static (bgra, w, h) =>
+                {
+                    try
+                    {
+                        return (CreateBitmapSource(bgra, w, h), w, h);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(bgra);
+                    }
+                },
+                static externalBytes =>
+                {
+                    var bmp = LoadWpfImageRaw(externalBytes);
+                    return (bmp, bmp?.PixelWidth ?? 0, bmp?.PixelHeight ?? 0);
+                },
+                (null, 0, 0));
         }
 
         public static BitmapSource CreateBitmapSource(byte[] bgraData, int width, int height)
@@ -111,11 +139,11 @@ namespace LbpArchiveToolkit.Utils
             return bitmap;
         }
 
-        private static BitmapSource? LoadWpfImageRaw(byte[] imageData, int length)
+        private static BitmapSource? LoadWpfImageRaw(ReadOnlyMemory<byte> imageData)
         {
             try
             {
-                using var ms = new MemoryStream(imageData, 0, length);
+                using var ms = new ReadOnlyMemoryStream(imageData);
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
@@ -127,11 +155,11 @@ namespace LbpArchiveToolkit.Utils
             catch { return null; }
         }
 
-        private static BitmapSource? CenterWpfImageToBitmap(byte[] imageData, int length = -1)
+        private static BitmapSource? CenterWpfImageToBitmap(ReadOnlyMemory<byte> imageData)
         {
             try
             {
-                using var ms = new MemoryStream(imageData, 0, length == -1 ? imageData.Length : length);
+                using var ms = new ReadOnlyMemoryStream(imageData);
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
