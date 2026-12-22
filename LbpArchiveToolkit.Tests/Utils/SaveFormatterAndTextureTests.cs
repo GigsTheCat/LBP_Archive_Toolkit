@@ -904,4 +904,155 @@ public class SaveFormatterAndTextureTests : IDisposable
         gtf[49] = 0x08; gtf[51] = 0x08; // 8-byte uncompressed chunk
         AssertRejected(gtf);
     }
+
+    private static byte[] CompressBytes(byte[] data)
+    {
+        using var ms = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(data, 0, data.Length);
+        }
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildMultiChunkGtf(int width, int height, (byte[] payload, bool compress)[] chunks)
+    {
+        byte[][] encoded = chunks.Select(c => c.compress ? CompressBytes(c.payload) : c.payload).ToArray();
+        int headerLength = 48 + chunks.Length * 4; // numChunks at 46..47, chunk table at 48..
+        byte[] gtf = new byte[headerLength + encoded.Sum(e => e.Length)];
+        "GTF "u8.CopyTo(gtf);
+        gtf[0x14] = 0x85; // FMT_A8R8G8B8 (swizzled)
+        gtf[0x15] = 1;    // mipCount = 1
+        BinaryPrimitives.WriteUInt16BigEndian(gtf.AsSpan(0x1C), (ushort)width);
+        BinaryPrimitives.WriteUInt16BigEndian(gtf.AsSpan(0x1E), (ushort)height);
+        BinaryPrimitives.WriteUInt16BigEndian(gtf.AsSpan(46), (ushort)chunks.Length);
+
+        int tablePos = 48;
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(gtf.AsSpan(tablePos), (ushort)encoded[i].Length); // comp
+            BinaryPrimitives.WriteUInt16BigEndian(gtf.AsSpan(tablePos + 2), (ushort)chunks[i].payload.Length); // decomp
+            tablePos += 4;
+        }
+        int dataPos = headerLength;
+        foreach (byte[] chunk in encoded)
+        {
+            chunk.CopyTo(gtf, dataPos);
+            dataPos += chunk.Length;
+        }
+        return gtf;
+    }
+
+    private static byte[] MakeArgbPayload(int pixelCount, byte a, byte r, byte g, byte b)
+    {
+        byte[] payload = new byte[pixelCount * 4];
+        for (int i = 0; i < pixelCount; i++)
+        {
+            payload[i * 4 + 0] = a;
+            payload[i * 4 + 1] = r;
+            payload[i * 4 + 2] = g;
+            payload[i * 4 + 3] = b;
+        }
+        return payload;
+    }
+
+    private static void AssertBgraPixels(byte[] pixels, int pixelCount, byte b, byte g, byte r, byte a)
+    {
+        Assert.True(pixels.Length >= pixelCount * 4);
+        for (int i = 0; i < pixelCount; i++)
+        {
+            Assert.Equal(b, pixels[i * 4 + 0]);
+            Assert.Equal(g, pixels[i * 4 + 1]);
+            Assert.Equal(r, pixels[i * 4 + 2]);
+            Assert.Equal(a, pixels[i * 4 + 3]);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfMultiChunkCompressed_DecodesAllChunks()
+    {
+        byte[] payload = MakeArgbPayload(16, 0xFF, 0x11, 0x22, 0x33);
+        byte[] gtf = BuildMultiChunkGtf(4, 4, [
+            (payload[..32], compress: true),
+            (payload[32..], compress: true),
+        ]);
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            AssertBgraPixels(pixels, 16, 0x33, 0x22, 0x11, 0xFF);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_GtfMixedCompressedAndUncompressedChunks_DecodesAllChunks()
+    {
+        byte[] payload = MakeArgbPayload(16, 0x80, 0x44, 0x55, 0x66);
+        byte[] gtf = BuildMultiChunkGtf(4, 4, [
+            (payload[..16], compress: false),
+            (payload[16..48], compress: true),
+            (payload[48..], compress: true),
+        ]);
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(gtf, gtf.Length, scaleAndCenter: false);
+        Assert.NotNull(pixels);
+        try
+        {
+            Assert.Equal(4, w);
+            Assert.Equal(4, h);
+            AssertBgraPixels(pixels, 16, 0x66, 0x55, 0x44, 0x80);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(pixels!);
+        }
+    }
+
+    private static byte[] BuildMultiChunkTex((byte[] payload, bool compress)[] chunks)
+    {
+        byte[][] encoded = chunks.Select(c => c.compress ? CompressBytes(c.payload) : c.payload).ToArray();
+        int headerLength = 8 + chunks.Length * 4; // numChunks at 6..7, chunk table at 8..
+        byte[] tex = new byte[Math.Max(44, headerLength + encoded.Sum(e => e.Length))];
+        "TEX "u8.CopyTo(tex);
+        BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(6), (ushort)chunks.Length);
+
+        int tablePos = 8;
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tablePos), (ushort)encoded[i].Length); // comp
+            BinaryPrimitives.WriteUInt16BigEndian(tex.AsSpan(tablePos + 2), (ushort)chunks[i].payload.Length); // decomp
+            tablePos += 4;
+        }
+        int dataPos = headerLength;
+        foreach (byte[] chunk in encoded)
+        {
+            chunk.CopyTo(tex, dataPos);
+            dataPos += chunk.Length;
+        }
+        return tex;
+    }
+
+    [Fact]
+    public void DecodeToBgraRaw_TexMultiChunkCompressed_ReturnsDecompressedPayload()
+    {
+        byte[] payload = new byte[32];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(0x10 + i);
+        byte[] tex = BuildMultiChunkTex([
+            (payload[..16], compress: true),
+            (payload[16..], compress: true),
+        ]);
+
+        var (pixels, w, h) = TextureDecoder.DecodeToBgraRaw(tex, tex.Length, scaleAndCenter: false);
+
+        Assert.Equal(0, w);
+        Assert.Equal(0, h);
+        Assert.Equal(payload, pixels);
+    }
 }

@@ -250,4 +250,169 @@ public class SltbProcessorTests
         Assert.Equal((ushort)0, branchId);
         Assert.Equal((ushort)0, branchRev);
     }
+
+    private static byte[] CompressBytes(byte[] data)
+    {
+        using var ms = new MemoryStream();
+        using (var zlib = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(data, 0, data.Length);
+        }
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildCompressedSlt(byte[] uncompressed, (byte[] payload, bool compress)[] chunks)
+    {
+        uint head = BinaryPrimitives.ReadUInt32BigEndian(uncompressed.AsSpan(4, 4));
+        uint depOffset = BinaryPrimitives.ReadUInt32BigEndian(uncompressed.AsSpan(8, 4));
+        int payloadStart = 12;
+        ushort branchId = 0, branchRev = 0;
+        if (head >= LbpConstants.REV_BRANCHES)
+        {
+            branchId = BinaryPrimitives.ReadUInt16BigEndian(uncompressed.AsSpan(payloadStart, 2));
+            branchRev = BinaryPrimitives.ReadUInt16BigEndian(uncompressed.AsSpan(payloadStart + 2, 2));
+            payloadStart += 4;
+        }
+        bool hasCompFlags = head >= LbpConstants.REV_SWITCHINPUT_VISIBILITY ||
+            (head == LbpConstants.REV_LBP1_MAX && branchId == LbpConstants.BRANCH_LD_ID && branchRev >= LbpConstants.REV_LD_RESOURCES);
+        if (hasCompFlags) payloadStart += 1;
+        payloadStart += 1; // isCompressed byte
+
+        byte[] depTable = depOffset > 0 && depOffset < uncompressed.Length
+            ? uncompressed[(int)depOffset..]
+            : Array.Empty<byte>();
+
+        byte[][] encoded = chunks.Select(c => c.compress ? CompressBytes(c.payload) : c.payload).ToArray();
+        int headerLength = payloadStart + 4 + chunks.Length * 4; // flag + numChunks + chunk table
+        byte[] compressed = new byte[headerLength + encoded.Sum(e => e.Length) + depTable.Length];
+        uncompressed[..payloadStart].CopyTo(compressed);
+        compressed[payloadStart - 1] = 1; // isCompressed = true
+        BinaryPrimitives.WriteUInt16BigEndian(compressed.AsSpan(payloadStart), 0); // flag
+        BinaryPrimitives.WriteUInt16BigEndian(compressed.AsSpan(payloadStart + 2), (ushort)chunks.Length);
+        int tablePos = payloadStart + 4;
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(compressed.AsSpan(tablePos), (ushort)encoded[i].Length); // comp
+            BinaryPrimitives.WriteUInt16BigEndian(compressed.AsSpan(tablePos + 2), (ushort)chunks[i].payload.Length); // decomp
+            tablePos += 4;
+        }
+        // The header depOffset points at the dependency table in the compressed file.
+        BinaryPrimitives.WriteUInt32BigEndian(compressed.AsSpan(8, 4), (uint)(headerLength + encoded.Sum(e => e.Length)));
+
+        int dataPos = headerLength;
+        foreach (byte[] chunk in encoded)
+        {
+            chunk.CopyTo(compressed, dataPos);
+            dataPos += chunk.Length;
+        }
+        depTable.CopyTo(compressed, dataPos);
+        return compressed;
+    }
+
+    private static byte[] MakeUncompressedSlt()
+    {
+        var info = new SlotInfo
+        {
+            NpHandle = "ChunkAuthor",
+            Name = "Chunk Level",
+            Description = "Multi-chunk SLTb",
+            RootLevelHash = MakeHexHash("chunk_root"),
+            IconHash = MakeHexHash("chunk_icon"),
+            GameVersion = 3
+        };
+        return SltbProcessor.MakeSlotList(LbpConstants.HEAD_LBP3_BASE, 0, 0, info);
+    }
+
+    private static byte[] PayloadOf(byte[] uncompressed)
+    {
+        uint head = BinaryPrimitives.ReadUInt32BigEndian(uncompressed.AsSpan(4, 4));
+        uint depOffset = BinaryPrimitives.ReadUInt32BigEndian(uncompressed.AsSpan(8, 4));
+        int start = 12 + (head >= LbpConstants.REV_BRANCHES ? 4 : 0)
+            + (head >= LbpConstants.REV_SWITCHINPUT_VISIBILITY ? 1 : 0) + 1;
+        return uncompressed[start..(int)depOffset];
+    }
+
+    // header(12) + branch(4) + compFlags(1) + isCompressed(1) + flag/numChunks(4) + 2 chunk entries(8)
+    private const int TwoChunkDataStart = 12 + 4 + 1 + 1 + 4 + 2 * 4;
+    private const int TwoChunkTableStart = 12 + 4 + 1 + 1 + 4;
+
+    private static (byte[] original, byte[] payload) MakeTwoChunkCompressed(out byte[] compressed)
+    {
+        byte[] original = MakeUncompressedSlt();
+        byte[] payload = PayloadOf(original);
+        compressed = BuildCompressedSlt(original, [
+            (payload[..32], compress: true),
+            (payload[32..], compress: true),
+        ]);
+        return (original, payload);
+    }
+
+    [Fact]
+    public void DecompressSltData_MultiChunkCompressed_RoundTrips()
+    {
+        byte[] original = MakeUncompressedSlt();
+        byte[] payload = PayloadOf(original);
+        byte[] compressed = BuildCompressedSlt(original, [
+            (payload[..16], compress: true),
+            (payload[16..48], compress: true),
+            (payload[48..], compress: true),
+        ]);
+
+        byte[]? decompressed = SltbProcessor.DecompressSltData(compressed);
+
+        Assert.Equal(original, decompressed);
+    }
+
+    [Fact]
+    public void DecompressSltData_MixedCompressedAndUncompressedChunks_RoundTrips()
+    {
+        byte[] original = MakeUncompressedSlt();
+        byte[] payload = PayloadOf(original);
+        byte[] compressed = BuildCompressedSlt(original, [
+            (payload[..16], compress: false),
+            (payload[16..48], compress: true),
+            (payload[48..], compress: true),
+        ]);
+
+        byte[]? decompressed = SltbProcessor.DecompressSltData(compressed);
+
+        Assert.Equal(original, decompressed);
+    }
+
+    [Fact]
+    public void DecompressSltData_Uncompressed_ReturnsInputUnchanged()
+    {
+        byte[] original = MakeUncompressedSlt();
+        Assert.Same(original, SltbProcessor.DecompressSltData(original));
+    }
+
+    [Fact]
+    public void DecompressSltData_CorruptCompressedChunk_ThrowsInvalidDataException()
+    {
+        MakeTwoChunkCompressed(out byte[] compressed);
+        for (int i = 0; i < 8; i++) compressed[TwoChunkDataStart + i] = (byte)(0xDE + i);
+
+        Assert.Throws<InvalidDataException>(() => SltbProcessor.DecompressSltData(compressed));
+    }
+
+    [Fact]
+    public void DecompressSltData_TruncatedChunkPayload_ThrowsEndOfStreamException()
+    {
+        MakeTwoChunkCompressed(out byte[] compressed);
+        byte[] truncated = compressed[..(TwoChunkDataStart + 2)];
+
+        Assert.Throws<EndOfStreamException>(() => SltbProcessor.DecompressSltData(truncated));
+    }
+
+    [Fact]
+    public void DecompressSltData_TruncatedZlibStream_ThrowsEndOfStreamException()
+    {
+        (_, byte[] payload) = MakeTwoChunkCompressed(out byte[] compressed);
+        byte[] fullCompressed = CompressBytes(payload[..32]);
+        byte[] truncatedChunk = fullCompressed[..(fullCompressed.Length / 2)];
+        Array.Copy(truncatedChunk, 0, compressed, TwoChunkDataStart, truncatedChunk.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(compressed.AsSpan(TwoChunkTableStart, 2), (ushort)truncatedChunk.Length);
+
+        Assert.Throws<EndOfStreamException>(() => SltbProcessor.DecompressSltData(compressed));
+    }
 }

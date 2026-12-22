@@ -270,6 +270,8 @@ namespace LbpArchiveToolkit.Utils
             // Rent from pool to completely bypass Large Object Heap fragmentation
             byte[] finalData = System.Buffers.ArrayPool<byte>.Shared.Rent((int)totalDecompSize);
             byte[]? unswizzled = null;
+            ZLibDecoder? zlibDecoder = null;
+            bool decoderUsed = false;
 
             try
             {
@@ -285,35 +287,17 @@ namespace LbpArchiveToolkit.Utils
                     }
                     else
                     {
-                        byte[] deflatedData = System.Buffers.ArrayPool<byte>.Shared.Rent(info.comp);
-                        try
-                        {
-                            int compBytesRead = br.Read(deflatedData, 0, info.comp);
-                            if (compBytesRead != info.comp) return (null, 0, 0);
+                        zlibDecoder ??= new ZLibDecoder();
+                        if (decoderUsed) zlibDecoder.Reset();
+                        decoderUsed = true;
 
-                            try
-                            {
-                                using var msIn = new MemoryStream(deflatedData, 0, info.comp);
-                                using var zlib = new ZLibStream(msIn, CompressionMode.Decompress);
-                                int bytesRead = 0;
-                                while (bytesRead < info.decomp)
-                                {
-                                    int r = zlib.Read(finalData, currentPos + bytesRead, info.decomp - bytesRead);
-                                    if (r == 0) break;
-                                    bytesRead += r;
-                                }
-                                // Corrupt or truncated zlib payloads must not surface as exceptions.
-                                if (bytesRead < info.decomp) return (null, 0, 0);
-                            }
-                            catch (Exception ex) when (ex is InvalidDataException or IOException)
-                            {
-                                return (null, 0, 0);
-                            }
-                        }
-                        finally
-                        {
-                            System.Buffers.ArrayPool<byte>.Shared.Return(deflatedData);
-                        }
+                        ReadOnlySpan<byte> compressed = resourceData.AsSpan((int)br.BaseStream.Position, info.comp);
+                        br.BaseStream.Position += info.comp;
+
+                        // Corrupt or truncated zlib payloads must not surface as exceptions:
+                        // any status other than Done with the exact decomp size is rejected.
+                        var status = zlibDecoder.Decompress(compressed, finalData.AsSpan(currentPos, info.decomp), out _, out int bytesWritten);
+                        if (status != OperationStatus.Done || bytesWritten != info.decomp) return (null, 0, 0);
                     }
                     currentPos += info.decomp;
                 }
@@ -393,6 +377,7 @@ namespace LbpArchiveToolkit.Utils
                 {
                     ArrayPool<byte>.Shared.Return(finalData);
                     if (unswizzled != null && !ReferenceEquals(unswizzled, finalData)) ArrayPool<byte>.Shared.Return(unswizzled);
+                    zlibDecoder?.Dispose();
                 }
             }
 

@@ -195,38 +195,41 @@ namespace LbpArchiveToolkit.Utils
 
             byte[] decompressedPayload = new byte[totalDecompSize];
             int currentPos = 0;
-            for (int i = 0; i < numChunks; i++)
+            ZLibDecoder? zlibDecoder = null;
+            bool decoderUsed = false;
+            try
             {
-                var info = chunkInfos[i];
-                if (info.comp == info.decomp)
+                for (int i = 0; i < numChunks; i++)
                 {
-                    int uncompBytesRead = br.Read(decompressedPayload, currentPos, info.comp);
-                    if (uncompBytesRead != info.comp) throw new EndOfStreamException();
-                }
-                else
-                {
-                    byte[] deflatedData = System.Buffers.ArrayPool<byte>.Shared.Rent(info.comp);
-                    try
+                    var info = chunkInfos[i];
+                    if (info.comp == info.decomp)
                     {
-                        int compBytesRead = br.Read(deflatedData, 0, info.comp);
-                        if (compBytesRead != info.comp) throw new EndOfStreamException();
+                        int uncompBytesRead = br.Read(decompressedPayload, currentPos, info.comp);
+                        if (uncompBytesRead != info.comp) throw new EndOfStreamException();
+                    }
+                    else
+                    {
+                        if (info.comp > sltData.Length - ms.Position) throw new EndOfStreamException();
 
-                        using var msIn = new MemoryStream(deflatedData, 0, info.comp);
-                        using var zlib = new ZLibStream(msIn, CompressionMode.Decompress);
-                        int bytesRead = 0;
-                        while (bytesRead < info.decomp)
-                        {
-                            int r = zlib.Read(decompressedPayload, currentPos + bytesRead, info.decomp - bytesRead);
-                            if (r == 0) break;
-                            bytesRead += r;
-                        }
+                        zlibDecoder ??= new ZLibDecoder();
+                        if (decoderUsed) zlibDecoder.Reset();
+                        decoderUsed = true;
+
+                        ReadOnlySpan<byte> compressed = sltData.AsSpan((int)ms.Position, info.comp);
+                        ms.Position += info.comp;
+
+                        var status = zlibDecoder.Decompress(compressed, decompressedPayload.AsSpan(currentPos, info.decomp), out _, out int bytesWritten);
+                        if (status == System.Buffers.OperationStatus.InvalidData || status == System.Buffers.OperationStatus.DestinationTooSmall)
+                            throw new InvalidDataException();
+                        if (status != System.Buffers.OperationStatus.Done || bytesWritten != info.decomp)
+                            throw new EndOfStreamException();
                     }
-                    finally
-                    {
-                        System.Buffers.ArrayPool<byte>.Shared.Return(deflatedData);
-                    }
+                    currentPos += info.decomp;
                 }
-                currentPos += info.decomp;
+            }
+            finally
+            {
+                zlibDecoder?.Dispose();
             }
 
             using var outMs = new MemoryStream();
