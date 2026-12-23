@@ -9,11 +9,37 @@ namespace LbpArchiveToolkit.Services
 {
     public static class IconLoaderService
     {
-        public static async Task<object?> LoadIconSourceAsync(string? hash, HttpClient client, ViewModels.IViewService viewService, CancellationToken token)
+        public static async Task<object?> LoadIconSourceAsync(string? hash, HttpClient client, ViewModels.IViewService viewService, CancellationToken token, int preferredGame = 0)
         {
-            if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
+            if (string.IsNullOrEmpty(hash))
             {
                 return null;
+            }
+
+            if (hash.Length <= 8)
+            {
+                if (!GameDataService.IsConfigured || !GameDataService.TryParseGuid(hash, out _))
+                    return null;
+
+                try
+                {
+                    byte[]? gameAsset = await GameDataService.TryExtractGuidAssetAsync(hash, preferredGame, token).ConfigureAwait(false);
+                    if (gameAsset == null || token.IsCancellationRequested) return null;
+
+                    var gameResult = await Task.Run(() => viewService.DecodeImage(gameAsset, -1, false), token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || gameResult.Image == null) return null;
+
+                    return gameResult.Image;
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log("IconLoaderService.LoadIconSourceAsync (Game Data GUID)", ex);
+                    return null;
+                }
             }
 
             try

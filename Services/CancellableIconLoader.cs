@@ -46,12 +46,14 @@ namespace LbpArchiveToolkit.Services
             IViewService viewService,
             Action<object?> setIconSource,
             Action<string> setIconStatus,
-            Func<bool>? canApply = null)
+            Func<bool>? canApply = null,
+            int preferredGame = 0)
         {
             long expectedRequestId = Interlocked.Increment(ref _requestId);
             setIconSource(null);
 
-            if (string.IsNullOrEmpty(hash) || hash.Length <= 8)
+            bool isGuid = !string.IsNullOrEmpty(hash) && hash.Length <= 8;
+            if (string.IsNullOrEmpty(hash) || (isGuid && (!GameDataService.IsConfigured || !GameDataService.TryParseGuid(hash, out _))))
             {
                 CancelPending();
                 setIconStatus("No Icon Available");
@@ -81,7 +83,7 @@ namespace LbpArchiveToolkit.Services
             {
                 // No ConfigureAwait(false): everything after this await (canApply, setIconSource,
                 // setIconStatus) must resume on the caller's UI SynchronizationContext.
-                bmp = await IconLoaderService.LoadIconSourceAsync(hash, viewService.HttpClient, viewService, token);
+                bmp = await IconLoaderService.LoadIconSourceAsync(hash, viewService.HttpClient, viewService, token, preferredGame);
                 isCancelled = token.IsCancellationRequested;
             }
             catch (OperationCanceledException)
@@ -108,7 +110,7 @@ namespace LbpArchiveToolkit.Services
             }
             else
             {
-                setIconStatus("Icon offline\nor missing.");
+                setIconStatus(isGuid ? "No Icon Available" : "Icon offline\nor missing.");
             }
         }
     }

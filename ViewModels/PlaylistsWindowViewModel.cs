@@ -152,7 +152,8 @@ namespace LbpArchiveToolkit.ViewModels
                     _viewService,
                     bmp => IconSource = bmp,
                     status => IconStatusText = status,
-                    canApply: () => !_isCleanedUp && SelectedLevel == selected);
+                    canApply: () => !_isCleanedUp && SelectedLevel == selected,
+                    preferredGame: GameDataService.ParseGameVersion(selected.Game));
             }
             else
             {

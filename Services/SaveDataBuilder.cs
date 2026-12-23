@@ -328,7 +328,7 @@ namespace LbpArchiveToolkit.Services
                 string sceSysPath = Path.Combine(bkpPath, "sce_sys");
                 Directory.CreateDirectory(sceSysPath);
 
-                await IconSaveHelper.SaveLevelIconAsync(lvl.IconHash, resources, sceSysPath, client, token, "icon0.png").ConfigureAwait(false);
+                await IconSaveHelper.SaveLevelIconAsync(lvl.IconHash, resources, sceSysPath, client, token, "icon0.png", slotInfo.GameVersion).ConfigureAwait(false);
                 await Task.Run(() => Far4Archive.MakeSaveArchive(head, branchId, branchRev, sltHash, resources, bkpPath, true, token)).ConfigureAwait(false);
 
                 string titleId = GetTitleIdPs4();
@@ -337,7 +337,7 @@ namespace LbpArchiveToolkit.Services
             }
             else
             {
-                await IconSaveHelper.SaveLevelIconAsync(lvl.IconHash, resources, bkpPath, client, token).ConfigureAwait(false);
+                await IconSaveHelper.SaveLevelIconAsync(lvl.IconHash, resources, bkpPath, client, token, "ICON0.PNG", slotInfo.GameVersion).ConfigureAwait(false);
                 await Task.Run(() => Far4Archive.MakeSaveArchive(head, branchId, branchRev, sltHash, resources, bkpPath, false, token)).ConfigureAwait(false);
 
                 byte[] sfo = Ps3SaveFormatter.MakeSfo(lvl.LevelName ?? "", bkpDirName, lvl.Creator ?? "", lvl.Description ?? "", slotInfo.GameVersion);

@@ -68,6 +68,44 @@
 
                                 <Rectangle Style="{DynamicResource Separator}"/>
 
+                                <!-- RPCS3 / IN-GAME ASSETS SECTION -->
+                                <TextBlock Text="RPCS3 / IN-GAME ICONS (OPTIONAL)" Style="{DynamicResource SectionHeader}" Margin="0,0,0,6"/>
+                                <TextBlock Text="{Binding GameDataStatusText}" Foreground="{DynamicResource FgSecondary}" Opacity="0.85" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="130"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="RPCS3 Folder:" Style="{StaticResource LabelText}"/>
+                                    <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Rpcs3GameDataPath, UpdateSourceTrigger=PropertyChanged}" Margin="0,6,10,6"/>
+                                    <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Margin="0,6,0,6">
+                                        <Button Content="Browse" Style="{DynamicResource BubbleButton}" Background="{DynamicResource BorderSubtle}" Padding="15,6" Margin="0,0,5,0" Command="{Binding BrowseRpcs3GameDataCommand}"/>
+                                        <Button Content="Detect" Style="{DynamicResource BubbleButton}" Background="{DynamicResource LbpCyan}" Foreground="#002D3D" Padding="15,6" Command="{Binding DetectRpcs3GameDataCommand}"/>
+                                    </StackPanel>
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="LBP1 Game Folder:" Style="{StaticResource LabelText}"/>
+                                    <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Lbp1GamePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,6,10,6"/>
+                                    <Button Grid.Row="1" Grid.Column="2" Content="Browse" Style="{DynamicResource BubbleButton}" Background="{DynamicResource BorderSubtle}" Margin="0,6,0,6" Padding="15,6" Command="{Binding BrowseLbp1GameCommand}"/>
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="LBP2 Game Folder:" Style="{StaticResource LabelText}"/>
+                                    <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Lbp2GamePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,6,10,6"/>
+                                    <Button Grid.Row="2" Grid.Column="2" Content="Browse" Style="{DynamicResource BubbleButton}" Background="{DynamicResource BorderSubtle}" Margin="0,6,0,6" Padding="15,6" Command="{Binding BrowseLbp2GameCommand}"/>
+
+                                    <TextBlock Grid.Row="3" Grid.Column="0" Text="LBP3 Game Folder:" Style="{StaticResource LabelText}"/>
+                                    <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Lbp3GamePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,6,10,6"/>
+                                    <Button Grid.Row="3" Grid.Column="2" Content="Browse" Style="{DynamicResource BubbleButton}" Background="{DynamicResource BorderSubtle}" Margin="0,6,0,6" Padding="15,6" Command="{Binding BrowseLbp3GameCommand}"/>
+                                </Grid>
+
+                                <Rectangle Style="{DynamicResource Separator}"/>
+
                                 <!-- NETWORK SECTION -->
                                 <TextBlock Text="NETWORK &amp; DOWNLOADS" Style="{DynamicResource SectionHeader}"/>
                                 <Grid>

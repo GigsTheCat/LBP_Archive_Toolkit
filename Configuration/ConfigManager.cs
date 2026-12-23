@@ -19,6 +19,10 @@ namespace LbpArchiveToolkit.Configuration
         public static string BackupDirectory { get; set; } = "backups";
         public static string DownloadServer { get; set; } = "zaprit";
         public static string LocalArchivePath { get; set; } = "";
+        public static string Rpcs3GameDataPath { get; set; } = "";
+        public static string Lbp1GamePath { get; set; } = "";
+        public static string Lbp2GamePath { get; set; } = "";
+        public static string Lbp3GamePath { get; set; } = "";
         public static string Theme { get; set; } = "DefaultTheme";
         public static string GameRegion { get; set; } = "EU";
         public static int MaxParallelDownloads { get; set; } = 10;
@@ -77,6 +81,10 @@ namespace LbpArchiveToolkit.Configuration
             public string? BackupDirectory { get; set; }
             public string? DownloadServer { get; set; }
             public string? LocalArchivePath { get; set; }
+            public string? Rpcs3GameDataPath { get; set; }
+            public string? Lbp1GamePath { get; set; }
+            public string? Lbp2GamePath { get; set; }
+            public string? Lbp3GamePath { get; set; }
             public string? Theme { get; set; }
             public string? GameRegion { get; set; }
             public int? MaxParallelDownloads { get; set; }
@@ -131,6 +139,10 @@ namespace LbpArchiveToolkit.Configuration
                     BackupDirectory = data.BackupDirectory ?? BackupDirectory;
                     DownloadServer = data.DownloadServer ?? DownloadServer;
                     LocalArchivePath = data.LocalArchivePath ?? LocalArchivePath;
+                    Rpcs3GameDataPath = data.Rpcs3GameDataPath ?? Rpcs3GameDataPath;
+                    Lbp1GamePath = data.Lbp1GamePath ?? Lbp1GamePath;
+                    Lbp2GamePath = data.Lbp2GamePath ?? Lbp2GamePath;
+                    Lbp3GamePath = data.Lbp3GamePath ?? Lbp3GamePath;
                     Theme = data.Theme ?? Theme;
                     GameRegion = data.GameRegion ?? GameRegion;
                     if (data.MaxParallelDownloads is int threads && threads is >= 1 and <= 10)
@@ -168,6 +180,10 @@ namespace LbpArchiveToolkit.Configuration
                     BackupDirectory = BackupDirectory,
                     DownloadServer = DownloadServer,
                     LocalArchivePath = LocalArchivePath,
+                    Rpcs3GameDataPath = Rpcs3GameDataPath,
+                    Lbp1GamePath = Lbp1GamePath,
+                    Lbp2GamePath = Lbp2GamePath,
+                    Lbp3GamePath = Lbp3GamePath,
                     Theme = Theme,
                     GameRegion = GameRegion,
                     MaxParallelDownloads = MaxParallelDownloads,

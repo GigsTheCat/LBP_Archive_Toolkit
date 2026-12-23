@@ -36,6 +36,11 @@ namespace LbpArchiveToolkit.ViewModels
 
         public string BackupDirectory { get; set => SetProperty(ref field, value); } = "";
         public string LocalArchivePath { get; set => SetProperty(ref field, value); } = "";
+        public string Rpcs3GameDataPath { get; set => SetProperty(ref field, value); } = "";
+        public string Lbp1GamePath { get; set => SetProperty(ref field, value); } = "";
+        public string Lbp2GamePath { get; set => SetProperty(ref field, value); } = "";
+        public string Lbp3GamePath { get; set => SetProperty(ref field, value); } = "";
+        public string GameDataStatusText { get; set => SetProperty(ref field, value); } = "";
         public string DownloadServer { get; set => SetProperty(ref field, value); } = "zaprit";
         public string MaxParallelDownloads { get; set => SetProperty(ref field, value); } = "10";
 
@@ -97,6 +102,11 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand BrowseBackupCommand { get; }
         public ICommand DetectRpcs3Command { get; }
         public ICommand BrowseLocalArchiveCommand { get; }
+        public ICommand BrowseRpcs3GameDataCommand { get; }
+        public ICommand DetectRpcs3GameDataCommand { get; }
+        public ICommand BrowseLbp1GameCommand { get; }
+        public ICommand BrowseLbp2GameCommand { get; }
+        public ICommand BrowseLbp3GameCommand { get; }
         public ICommand ForgetLevelsCommand { get; }
         public ICommand ResetDefaultsCommand { get; }
         public ICommand SaveCommand { get; }
@@ -110,6 +120,11 @@ namespace LbpArchiveToolkit.ViewModels
             BrowseBackupCommand = new RelayCommand(_ => ExecuteBrowseBackup());
             DetectRpcs3Command = new RelayCommand(_ => ExecuteDetectRpcs3());
             BrowseLocalArchiveCommand = new RelayCommand(_ => ExecuteBrowseLocalArchive());
+            BrowseRpcs3GameDataCommand = new RelayCommand(_ => ExecuteBrowseRpcs3GameData());
+            DetectRpcs3GameDataCommand = new RelayCommand(_ => ExecuteDetectRpcs3GameData());
+            BrowseLbp1GameCommand = new RelayCommand(_ => ExecuteBrowseLbpGame(1));
+            BrowseLbp2GameCommand = new RelayCommand(_ => ExecuteBrowseLbpGame(2));
+            BrowseLbp3GameCommand = new RelayCommand(_ => ExecuteBrowseLbpGame(3));
             ForgetLevelsCommand = new RelayCommand(_ => ExecuteForgetLevels());
             ResetDefaultsCommand = new RelayCommand(_ => ExecuteResetDefaults());
             SaveCommand = new AsyncRelayCommand(_ => ExecuteSaveAsync(), onError: ex => _viewService.Alert($"Failed to save settings:\n{ex.Message}", "Error"));
@@ -124,6 +139,13 @@ namespace LbpArchiveToolkit.ViewModels
             DatabasePath = ConfigManager.DatabasePath;
             BackupDirectory = ConfigManager.BackupDirectory;
             LocalArchivePath = ConfigManager.LocalArchivePath;
+            Rpcs3GameDataPath = ConfigManager.Rpcs3GameDataPath;
+            Lbp1GamePath = ConfigManager.Lbp1GamePath;
+            Lbp2GamePath = ConfigManager.Lbp2GamePath;
+            Lbp3GamePath = ConfigManager.Lbp3GamePath;
+            GameDataStatusText = GameDataService.IsConfigured
+                ? "Configured (indexes lazily when loading an in-game icon)"
+                : "Optional: point to your own RPCS3 / LBP game dump to show in-game icons.";
             DownloadServer = ConfigManager.DownloadServer;
             MaxParallelDownloads = ConfigManager.MaxParallelDownloads.ToString();
             ForceLbp3Backups = ConfigManager.ForceLbp3Backups;
@@ -351,6 +373,136 @@ namespace LbpArchiveToolkit.ViewModels
             if (folderName != null) LocalArchivePath = folderName;
         }
 
+        private void ExecuteBrowseRpcs3GameData()
+        {
+            string? folderName = _viewService.ShowOpenFolderDialog("Select RPCS3 Root Folder (containing dev_hdd0)");
+            if (folderName == null) return;
+
+            Rpcs3GameDataPath = folderName;
+            var detected = GameDataService.DetectLbpFoldersInRpcs3(folderName);
+            if (string.IsNullOrWhiteSpace(Lbp1GamePath) && detected.Lbp1Path != null) Lbp1GamePath = detected.Lbp1Path;
+            if (string.IsNullOrWhiteSpace(Lbp2GamePath) && detected.Lbp2Path != null) Lbp2GamePath = detected.Lbp2Path;
+            if (string.IsNullOrWhiteSpace(Lbp3GamePath) && detected.Lbp3Path != null) Lbp3GamePath = detected.Lbp3Path;
+            UpdateGameDataPreviewStatus();
+        }
+
+        private void ExecuteDetectRpcs3GameData()
+        {
+            string? foundRoot = FindRpcs3RootDirectory();
+            if (foundRoot == null)
+            {
+                _viewService.Alert("Could not automatically find an RPCS3 installation. Please browse manually.", "Not Found");
+                return;
+            }
+
+            Rpcs3GameDataPath = foundRoot;
+            var detected = GameDataService.DetectLbpFoldersInRpcs3(foundRoot);
+            if (detected.Lbp1Path != null) Lbp1GamePath = detected.Lbp1Path;
+            if (detected.Lbp2Path != null) Lbp2GamePath = detected.Lbp2Path;
+            if (detected.Lbp3Path != null) Lbp3GamePath = detected.Lbp3Path;
+            UpdateGameDataPreviewStatus();
+
+            var foundGames = new List<string>();
+            if (detected.Lbp1Path != null) foundGames.Add($"LBP1: {detected.Lbp1Path}");
+            if (detected.Lbp2Path != null) foundGames.Add($"LBP2: {detected.Lbp2Path}");
+            if (detected.Lbp3Path != null) foundGames.Add($"LBP3: {detected.Lbp3Path}");
+
+            string message = foundGames.Count > 0
+                ? $"Found RPCS3 at:\n{foundRoot}\n\nDetected game/patch folders:\n{string.Join("\n", foundGames)}\n\nTip: If you use disc dumps stored outside dev_hdd0, browse to them below so patches can layer on top."
+                : $"Found RPCS3 at:\n{foundRoot}\n\nNo LBP folders with .map/.farc files were detected inside dev_hdd0/game. You can still browse to your disc dumps manually below.";
+            _viewService.Alert(message, "RPCS3 Detected");
+        }
+
+        private void ExecuteBrowseLbpGame(int gameVersion)
+        {
+            string? folderName = _viewService.ShowOpenFolderDialog($"Select LBP{gameVersion} Game Folder (or PS3_GAME / USRDIR)");
+            if (folderName == null) return;
+
+            switch (gameVersion)
+            {
+                case 1: Lbp1GamePath = folderName; break;
+                case 2: Lbp2GamePath = folderName; break;
+                case 3: Lbp3GamePath = folderName; break;
+            }
+            UpdateGameDataPreviewStatus();
+        }
+
+        private void UpdateGameDataPreviewStatus()
+        {
+            bool any = !string.IsNullOrWhiteSpace(Rpcs3GameDataPath) ||
+                       !string.IsNullOrWhiteSpace(Lbp1GamePath) ||
+                       !string.IsNullOrWhiteSpace(Lbp2GamePath) ||
+                       !string.IsNullOrWhiteSpace(Lbp3GamePath);
+            GameDataStatusText = any
+                ? "Save settings to apply. Indexes .map/.farc files lazily (read-only, no .edat/DLC decryption)."
+                : "Optional: point to your own RPCS3 / LBP game dump to show in-game icons.";
+        }
+
+        private static string? FindRpcs3RootDirectory()
+        {
+            try
+            {
+                foreach (var process in Process.GetProcessesByName("rpcs3"))
+                {
+                    string? exePath = process.MainModule?.FileName;
+                    string? baseDir = !string.IsNullOrEmpty(exePath) ? Path.GetDirectoryName(exePath) : null;
+                    if (!string.IsNullOrEmpty(baseDir) && Directory.Exists(Path.Combine(baseDir, "dev_hdd0", "game")))
+                        return baseDir;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("SettingsWindowViewModel.FindRpcs3RootDirectory.RunningProcess", ex);
+            }
+
+            var basePaths = new List<string>();
+            try
+            {
+                foreach (var d in DriveInfo.GetDrives().Where(d => d.IsReady))
+                {
+                    basePaths.Add(d.RootDirectory.FullName);
+                    basePaths.Add(Path.Combine(d.RootDirectory.FullName, "Games"));
+                    basePaths.Add(Path.Combine(d.RootDirectory.FullName, "Emulators"));
+                    basePaths.Add(Path.Combine(d.RootDirectory.FullName, "Program Files"));
+                    basePaths.Add(Path.Combine(d.RootDirectory.FullName, "Program Files (x86)"));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("SettingsWindowViewModel.FindRpcs3RootDirectory.EnumerateDrives", ex);
+            }
+
+            string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            basePaths.Add(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+            basePaths.Add(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+            basePaths.Add(Environment.GetFolderPath(Environment.SpecialFolder.Desktop));
+            basePaths.Add(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+            if (!string.IsNullOrEmpty(homeFolder))
+            {
+                basePaths.Add(Path.Combine(homeFolder, ".config"));
+                basePaths.Add(Path.Combine(homeFolder, ".var", "app", "net.rpcs3.RPCS3", "config"));
+            }
+
+            foreach (var basePath in basePaths)
+            {
+                if (!Directory.Exists(basePath)) continue;
+                try
+                {
+                    foreach (var rpcs3Dir in Directory.GetDirectories(basePath, "*rpcs3*", SearchOption.TopDirectoryOnly))
+                    {
+                        if (Directory.Exists(Path.Combine(rpcs3Dir, "dev_hdd0", "game")))
+                            return rpcs3Dir;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log($"SettingsWindowViewModel.FindRpcs3RootDirectory.ScanPath ({basePath})", ex);
+                }
+            }
+
+            return null;
+        }
+
         private void ExecuteForgetLevels()
         {
             bool result = _viewService.Confirm("Are you sure you want to forget all saved levels?\nThis takes effect immediately and cannot be undone.", "Forget Saved Levels");
@@ -369,6 +521,11 @@ namespace LbpArchiveToolkit.ViewModels
                 DatabasePath = "dry.db";
                 BackupDirectory = "backups";
                 LocalArchivePath = "";
+                Rpcs3GameDataPath = "";
+                Lbp1GamePath = "";
+                Lbp2GamePath = "";
+                Lbp3GamePath = "";
+                UpdateGameDataPreviewStatus();
                 DownloadServer = "zaprit";
                 MaxParallelDownloads = "10";
                 ForceLbp3Backups = false;
@@ -396,9 +553,21 @@ namespace LbpArchiveToolkit.ViewModels
                 AssetDownloader.InvalidateLayoutCache();
             }
 
+            if (!string.Equals(ConfigManager.Rpcs3GameDataPath, Rpcs3GameDataPath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(ConfigManager.Lbp1GamePath, Lbp1GamePath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(ConfigManager.Lbp2GamePath, Lbp2GamePath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(ConfigManager.Lbp3GamePath, Lbp3GamePath, StringComparison.OrdinalIgnoreCase))
+            {
+                GameDataService.InvalidateCache();
+            }
+
             ConfigManager.DatabasePath = DatabasePath;
             ConfigManager.BackupDirectory = BackupDirectory;
             ConfigManager.LocalArchivePath = LocalArchivePath;
+            ConfigManager.Rpcs3GameDataPath = Rpcs3GameDataPath;
+            ConfigManager.Lbp1GamePath = Lbp1GamePath;
+            ConfigManager.Lbp2GamePath = Lbp2GamePath;
+            ConfigManager.Lbp3GamePath = Lbp3GamePath;
             ConfigManager.DownloadServer = DownloadServer;
             ConfigManager.MaxParallelDownloads = threads;
             ConfigManager.ForceLbp3Backups = ForceLbp3Backups;

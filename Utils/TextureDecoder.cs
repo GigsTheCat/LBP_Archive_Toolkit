@@ -124,6 +124,9 @@ namespace LbpArchiveToolkit.Utils
         private const uint FOURCC_DXT5 = 0x35545844; // 'DXT5'
 
         private const byte FMT_B8 = 0x81;
+        private const byte FMT_A1R5G5B5 = 0x82;
+        private const byte FMT_A4R4G4B4 = 0x83;
+        private const byte FMT_R5G6B5 = 0x84;
         private const byte FMT_A8R8G8B8 = 0x85;
         private const byte FMT_DXT1 = 0x86;
         private const byte FMT_DXT3 = 0x87;
@@ -161,7 +164,7 @@ namespace LbpArchiveToolkit.Utils
                 return onExternalImage(resourceData.AsMemory(0, dataLength));
             }
 
-            if (dataLength < 44) return failureResult;
+            if (dataLength < 36) return failureResult;
 
             byte[]? bgraData = null;
             int width = 0, height = 0;
@@ -185,39 +188,37 @@ namespace LbpArchiveToolkit.Utils
                 string typeStr = System.Text.Encoding.ASCII.GetString(resrcType);
                 if (typeStr != "TEX" && typeStr != "GTF") return failureResult;
 
-                // Binary resources use 0x62 ('b'); LBP GTF/TEX textures use 0x20 (' ').
+                // Binary resources use 0x62 ('b'); LBP GTF/TEX textures use 0x20 (' ');
+                // PS3 swizzled GTF resources use 0x73 ('s').
                 // Encrypted/text variants ('e' / 't') are unsupported and must not be parsed.
-                if (method != (byte)' ' && method != (byte)'b') return failureResult;
+                if (method != (byte)' ' && method != (byte)'b' && !(typeStr == "GTF" && method == (byte)'s')) return failureResult;
 
                 int mipCount = 1;
                 bool isLinear = false;
+                bool isStandardGtfHeader = false;
 
             if (typeStr == "GTF")
             {
-                // GTF header + chunk-count/mip fields run through byte 47; anything shorter is truncated.
-                if (dataLength < 48) return failureResult;
-
-                br.BaseStream.Position = 0x14; // GTF header starts exactly 20 bytes into the stream
-                format = br.ReadByte();
-
-                // PS3 libgcm uses the 0x20 bit to explicitly mark a texture as LINEAR in memory.
-                isLinear = (format & 0x20) != 0;
-
-                // Mask out the linear bit (0x20) and no-restriction bit (0x40) to get the base format
-                format = (byte)(format & ~(0x20 | 0x40));
-
-                mipCount = br.ReadByte();
-                br.ReadBytes(6); // Skip dimension, cubemap, remap
-                width = BigEndianUInt16(br);
-                height = BigEndianUInt16(br);
-
-                // Reject degenerate/crafted dimensions before unswizzling can allocate huge or zero-sized arrays.
-                if (width <= 0 || height <= 0 || mipCount <= 0 || (long)width * height > 4194304) return failureResult;
-
-                br.BaseStream.Position = 44; // Jump straight into chunk tables
+                // Standard cwlib/PS3 GTF resources place CellGcmTexture immediately at offset 0x04
+                // (24 bytes, chunk table starts at 0x1C / 28). Legacy archive/synthetic GTF buffers
+                // place CellGcmTexture at offset 0x14 (chunk table starts at 0x2C / 44).
+                if (TryReadGtfHeader(resourceData, dataLength, 0x04, out format, out isLinear, out mipCount, out width, out height, out int stdChunkPos))
+                {
+                    isStandardGtfHeader = true;
+                    br.BaseStream.Position = stdChunkPos;
+                }
+                else if (dataLength >= 48 && TryReadGtfHeader(resourceData, dataLength, 0x14, out format, out isLinear, out mipCount, out width, out height, out int legacyChunkPos))
+                {
+                    br.BaseStream.Position = legacyChunkPos;
+                }
+                else
+                {
+                    return failureResult;
+                }
             }
             else
             {
+                if (dataLength < 44) return failureResult;
                 br.BaseStream.Position = 4; // Go to the chunk count in TEX
             }
 
@@ -301,7 +302,12 @@ namespace LbpArchiveToolkit.Utils
                 }
                 else // GTF files are raw console textures that need unswizzling
                 {
-                    if (!isLinear)
+                    bool isDxt = format == FMT_DXT1 || format == FMT_DXT3 || format == FMT_DXT5;
+
+                    // Standard cwlib/PS3 GTF textures (header at 0x04) store DXT1/3/5 blocks in
+                    // linear little-endian DDS order; only non-DXT formats are Morton-swizzled and
+                    // big-endian. Legacy 0x14-offset GTF buffers retain their existing unswizzle + swap path.
+                    if (!isLinear && !(isStandardGtfHeader && isDxt))
                     {
                         // Unswizzle rents a new array for mapping, so swap their references so it's disposed
                         unswizzled = Unswizzle(finalData, format, width, height, mipCount);
@@ -310,9 +316,9 @@ namespace LbpArchiveToolkit.Utils
                         unswizzled = temp;
                     }
 
-                    // Restore 16-bit blocks back to Little-Endian for the GPU (using Vector512 / Vector256)
+                    // Restore 16-bit blocks back to Little-Endian for legacy 0x14-offset GTF buffers (using Vector512 / Vector256)
                     int validLength = Math.Min((int)totalDecompSize, finalData.Length);
-                    if (format == FMT_DXT1 || format == FMT_DXT3 || format == FMT_DXT5)
+                    if (!isStandardGtfHeader && isDxt)
                     {
                         var span16 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(finalData.AsSpan(0, validLength));
                         ref ushort spanRef = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(span16);
@@ -411,6 +417,19 @@ namespace LbpArchiveToolkit.Utils
                 // bitCount must be checked explicitly: 16/24-bit headers cannot be read
                 // as 32-bit pixels and must be rejected.
                 if (bitCount == 8) format = FMT_B8;
+                else if (bitCount == 16)
+                {
+                    uint rMask = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(92));
+                    uint gMask = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(96));
+                    uint bMask = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(100));
+                    uint aMask = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(104));
+                    bool hasAlpha = (pfFlags & 0x1) != 0;
+
+                    if (hasAlpha && rMask == 0x7C00 && gMask == 0x03E0 && bMask == 0x001F && aMask == 0x8000) format = FMT_A1R5G5B5;
+                    else if (hasAlpha && rMask == 0x0F00 && gMask == 0x00F0 && bMask == 0x000F && aMask == 0xF000) format = FMT_A4R4G4B4;
+                    else if (!hasAlpha && rMask == 0xF800 && gMask == 0x07E0 && bMask == 0x001F) format = FMT_R5G6B5;
+                    else return (null, 0, 0);
+                }
                 else if (bitCount == 32 && (pfFlags & 0x1) != 0) format = FMT_A8R8G8B8;
                 else if (bitCount == 32) format = FMT_X8R8G8B8;
                 else return (null, 0, 0);
@@ -613,6 +632,27 @@ namespace LbpArchiveToolkit.Utils
                 {
                     uint val = System.Runtime.CompilerServices.Unsafe.Add(ref srcRef, i);
                     System.Runtime.CompilerServices.Unsafe.Add(ref dstRef, i) = val | (val << 8) | (val << 16) | 0xFF000000;
+                }
+                return bgra;
+            }
+            else if (format == FMT_A1R5G5B5 || format == FMT_A4R4G4B4 || format == FMT_R5G6B5)
+            {
+                int pixelCount = Math.Min(dataLength / 2, (int)totalPixels);
+                ReadOnlySpan<byte> src = data.AsSpan(dataOffset, pixelCount * 2);
+                Span<uint> dst = MemoryMarshal.Cast<byte, uint>(bgra.AsSpan());
+
+                for (int i = 0; i < pixelCount; i++)
+                {
+                    ushort px = swapEndianness
+                        ? BinaryPrimitives.ReadUInt16BigEndian(src.Slice(i * 2, 2))
+                        : BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(i * 2, 2));
+
+                    dst[i] = format switch
+                    {
+                        FMT_A1R5G5B5 => DecodeA1R5G5B5(px),
+                        FMT_A4R4G4B4 => DecodeA4R4G4B4(px),
+                        _ => RGB565toBGRA(px),
+                    };
                 }
                 return bgra;
             }
@@ -826,6 +866,31 @@ namespace LbpArchiveToolkit.Utils
             return (a << 24) | (r << 16) | (g << 8) | b;
         }
 
+        private static uint DecodeA1R5G5B5(ushort c)
+        {
+            uint a = (c & 0x8000) != 0 ? 255u : 0u;
+            uint r = (uint)((c >> 10) & 0x1F);
+            uint g = (uint)((c >> 5) & 0x1F);
+            uint b = (uint)(c & 0x1F);
+            r = (r << 3) | (r >> 2);
+            g = (g << 3) | (g >> 2);
+            b = (b << 3) | (b >> 2);
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+
+        private static uint DecodeA4R4G4B4(ushort c)
+        {
+            uint a = (uint)((c >> 12) & 0xF);
+            uint r = (uint)((c >> 8) & 0xF);
+            uint g = (uint)((c >> 4) & 0xF);
+            uint b = (uint)(c & 0xF);
+            a |= a << 4;
+            r |= r << 4;
+            g |= g << 4;
+            b |= b << 4;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+
         private static uint RGB565toBGRA(ushort c)
         {
             int r = (c >> 11) & 0x1F;
@@ -856,6 +921,7 @@ namespace LbpArchiveToolkit.Utils
             int blockHeight = 4;
 
             if (format == FMT_B8) { bytesPerBlock = 1; blockWidth = 1; blockHeight = 1; }
+            else if (format == FMT_A1R5G5B5 || format == FMT_A4R4G4B4 || format == FMT_R5G6B5) { bytesPerBlock = 2; blockWidth = 1; blockHeight = 1; }
             else if (format == FMT_A8R8G8B8 || format == FMT_X8R8G8B8) { bytesPerBlock = 4; blockWidth = 1; blockHeight = 1; }
             else if (format == FMT_DXT1) { bytesPerBlock = 8; blockWidth = 4; blockHeight = 4; }
             else if (format == FMT_DXT3 || format == FMT_DXT5) { bytesPerBlock = 16; blockWidth = 4; blockHeight = 4; }
@@ -981,6 +1047,66 @@ namespace LbpArchiveToolkit.Utils
                 System.Buffers.ArrayPool<byte>.Shared.Return(unswizzled);
                 throw;
             }
+        }
+
+        private static bool TryReadGtfHeader(
+            byte[] data,
+            int dataLength,
+            int baseOffset,
+            out byte format,
+            out bool isLinear,
+            out int mipCount,
+            out int width,
+            out int height,
+            out int chunkHeaderOffset)
+        {
+            format = 0;
+            isLinear = false;
+            mipCount = 0;
+            width = 0;
+            height = 0;
+            chunkHeaderOffset = baseOffset + 24;
+
+            if (chunkHeaderOffset + 4 > dataLength)
+                return false;
+
+            byte rawFormat = data[baseOffset];
+            isLinear = (rawFormat & 0x20) != 0;
+            byte baseFormat = (byte)(rawFormat & ~(0x20 | 0x40));
+
+            if (baseFormat != FMT_B8 &&
+                baseFormat != FMT_A1R5G5B5 && baseFormat != FMT_A4R4G4B4 && baseFormat != FMT_R5G6B5 &&
+                baseFormat != FMT_A8R8G8B8 && baseFormat != FMT_X8R8G8B8 &&
+                baseFormat != FMT_DXT1 && baseFormat != FMT_DXT3 && baseFormat != FMT_DXT5)
+                return false;
+
+            byte mips = data[baseOffset + 1];
+            byte dimension = data[baseOffset + 2];
+            ushort w = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(baseOffset + 8, 2));
+            ushort h = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(baseOffset + 10, 2));
+
+            if (w == 0 || h == 0 || mips == 0 || (long)w * h > 4194304)
+                return false;
+
+            if (baseOffset == 0x04)
+            {
+                if (dimension is < 1 or > 3)
+                    return false;
+
+                ushort zlibFlag = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(chunkHeaderOffset, 2));
+                if (zlibFlag != 0x0001)
+                    return false;
+            }
+
+            ushort numChunks = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(chunkHeaderOffset + 2, 2));
+            if ((long)numChunks * 4 > dataLength - (chunkHeaderOffset + 4))
+                return false;
+
+            format = baseFormat;
+            mipCount = mips;
+            width = w;
+            height = h;
+            return true;
         }
 
         private static ushort BigEndianUInt16(BinaryReader br) => 

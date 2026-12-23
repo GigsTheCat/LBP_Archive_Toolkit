@@ -11,12 +11,33 @@ namespace LbpArchiveToolkit.Services
 {
     public static class IconSaveHelper
     {
-        public static async Task SaveLevelIconAsync(string? iconHash, SortedDictionary<string, byte[]> resources, string bkpPath, HttpClient client, CancellationToken token, string iconFileName = "ICON0.PNG")
+        public static async Task SaveLevelIconAsync(string? iconHash, SortedDictionary<string, byte[]> resources, string bkpPath, HttpClient client, CancellationToken token, string iconFileName = "ICON0.PNG", int preferredGame = 0)
         {
             bool iconSaved = false;
             bool isIconGuid = !string.IsNullOrEmpty(iconHash) && iconHash.Length <= 8;
 
-            if (!string.IsNullOrEmpty(iconHash) && !isIconGuid)
+            if (isIconGuid && GameDataService.IsConfigured && GameDataService.TryParseGuid(iconHash, out _))
+            {
+                try
+                {
+                    byte[]? gameAsset = await GameDataService.TryExtractGuidAssetAsync(iconHash, preferredGame, token).ConfigureAwait(false);
+                    if (gameAsset != null)
+                    {
+                        byte[] pngBytes = await Task.Run(() => WpfImageHelper.CreateIconFromBytes(gameAsset), token).ConfigureAwait(false);
+                        if (pngBytes.Length > 0)
+                        {
+                            await File.WriteAllBytesAsync(Path.Combine(bkpPath, iconFileName), pngBytes, token).ConfigureAwait(false);
+                            iconSaved = true;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    LbpArchiveToolkit.LogManager.Log("IconSaveHelper.SaveLevelIconAsync (Game Data GUID)", ex);
+                }
+            }
+            else if (!string.IsNullOrEmpty(iconHash) && !isIconGuid)
             {
                 string iconHashStr = iconHash.ToLowerInvariant();
                 string iconOutputPath = Path.Combine(bkpPath, iconFileName);

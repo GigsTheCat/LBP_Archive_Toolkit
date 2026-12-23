@@ -362,7 +362,8 @@ namespace LbpArchiveToolkit.ViewModels
                 _viewService,
                 bmp => LevelIconSource = bmp,
                 status => IconStatusText = status,
-                canApply: () => !_isShuttingDown && SelectedLevel == level);
+                canApply: () => !_isShuttingDown && SelectedLevel == level,
+                preferredGame: GameDataService.ParseGameVersion(level.Game));
 
         private Task LoadUserIconAsync(string? hash, string npHandle) =>
             _iconLoader.LoadAsync(
