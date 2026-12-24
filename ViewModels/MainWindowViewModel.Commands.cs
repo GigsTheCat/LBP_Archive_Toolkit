@@ -114,14 +114,24 @@ namespace LbpArchiveToolkit.ViewModels
                         SearchTypeIndex = suggestion.SearchTypeIndex; 
                         SearchText = suggestion.QueryText;
 
-                        // Clear UI filters for exact entity searches to guarantee the match isn't hidden by them
-                        GameIndex = 0;
-                        SelectedGenre = "All Genres";
-                        SearchDesc = false;
-                        _advancedCriteria = new AdvancedSearchCriteria();
-                        
-                        // Enforce Exact Match for creator searches so we don't pull up similar names
-                        ExactMatch = suggestion.SearchTypeIndex == 1;
+                        if (suggestion.SearchTypeIndex == 6)
+                        {
+                            // Creator Levels (6) searches respect the level filters, so
+                            // preserve GameIndex, SelectedGenre, LimitIndex, _advancedCriteria,
+                            // and ExactMatch (hidden in this mode) instead of resetting them.
+                            SearchDesc = false;
+                        }
+                        else
+                        {
+                            // Clear UI filters for exact entity searches to guarantee the match isn't hidden by them
+                            GameIndex = 0;
+                            SelectedGenre = "All Genres";
+                            SearchDesc = false;
+                            _advancedCriteria = new AdvancedSearchCriteria();
+
+                            // Enforce Exact Match for creator searches so we don't pull up similar names
+                            ExactMatch = suggestion.SearchTypeIndex == 1;
+                        }
                     }
                     finally
                     {

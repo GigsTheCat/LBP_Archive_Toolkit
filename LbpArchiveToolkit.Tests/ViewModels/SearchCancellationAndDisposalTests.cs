@@ -230,6 +230,104 @@ public class SearchCancellationAndDisposalTests : IDisposable
         }
     }
 
+    private void InsertUserRows()
+    {
+        using var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO user VALUES ('CreatorAlpha', '01020304', 5000, 10, 20, 30);
+            INSERT INTO user VALUES ('CreatorBeta', '01020304', 1000, 1, 2, 3);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static AdvancedSearchCriteria GetAdvancedCriteria(MainWindowViewModel vm)
+    {
+        var field = typeof(MainWindowViewModel).GetField("_advancedCriteria", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(field);
+        return (AdvancedSearchCriteria)field!.GetValue(vm)!;
+    }
+
+    private static void SetAdvancedCriteria(MainWindowViewModel vm, AdvancedSearchCriteria criteria)
+    {
+        var field = typeof(MainWindowViewModel).GetField("_advancedCriteria", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.NotNull(field);
+        field!.SetValue(vm, criteria);
+    }
+
+    [Fact]
+    public async Task TriggerAutocompleteAsync_CreatorLevelsMode_ReturnsCreatorHandlesTagged6WithTooltip()
+    {
+        var originalEnableAutocomplete = ConfigManager.EnableAutocomplete;
+        ConfigManager.EnableAutocomplete = true;
+        try
+        {
+            InsertUserRows();
+            using var vm = new MainWindowViewModel(_viewService, _dbPath);
+            vm.SearchTypeIndex = 6; // Creator Levels (autocomplete creator-handle path)
+
+            await vm.TriggerAutocompleteAsync("Creator");
+
+            Assert.NotEmpty(vm.AutocompleteSuggestions);
+            Assert.Equal(["CreatorAlpha", "CreatorBeta"], vm.AutocompleteSuggestions.Select(s => s.QueryText).ToArray());
+            Assert.All(vm.AutocompleteSuggestions, suggestion =>
+            {
+                Assert.Equal(6, suggestion.SearchTypeIndex);
+                Assert.Equal(suggestion.QueryText, suggestion.CreatorTooltipName);
+            });
+            Assert.True(vm.IsAutocompleteOpen);
+        }
+        finally
+        {
+            ConfigManager.EnableAutocomplete = originalEnableAutocomplete;
+        }
+    }
+
+    [Fact]
+    public async Task AutocompleteSelectedCommand_CreatorLevels_PreservesLevelFiltersAndRunsCreatorLevelsSearch()
+    {
+        var originalEnableAutocomplete = ConfigManager.EnableAutocomplete;
+        ConfigManager.EnableAutocomplete = true;
+        try
+        {
+            InsertUserRows();
+            using var vm = new MainWindowViewModel(_viewService, _dbPath);
+            vm.SearchTypeIndex = 6;
+
+            await vm.TriggerAutocompleteAsync("Creator");
+            var suggestion = Assert.Single(vm.AutocompleteSuggestions, s => s.QueryText == "CreatorAlpha");
+            Assert.True(vm.IsAutocompleteOpen);
+
+            // Non-default level filters that a mode-6 selection must not reset.
+            vm.GameIndex = 1;
+            vm.SelectedGenre = "Platformer"; // genre 1 in the fixture
+            vm.LimitIndex = 0;
+            vm.ExactMatch = true;
+            var criteria = new AdvancedSearchCriteria { MinHearts = 42 };
+            SetAdvancedCriteria(vm, criteria);
+
+            vm.AutocompleteSelectedCommand.Execute(suggestion);
+            await WaitUntilAsync(() => !vm.IsSearching);
+
+            Assert.Equal(6, vm.SearchTypeIndex);
+            Assert.Equal("CreatorAlpha", vm.SearchText);
+            Assert.Equal(1, vm.GameIndex);
+            Assert.Equal("Platformer", vm.SelectedGenre);
+            Assert.Equal(0, vm.LimitIndex);
+            Assert.True(vm.ExactMatch);
+            Assert.Same(criteria, GetAdvancedCriteria(vm));
+            Assert.False(vm.IsAutocompleteOpen);
+            Assert.NotEmpty(vm.ResultsList);
+            Assert.All(vm.ResultsList, lvl => Assert.Equal("CreatorAlpha", lvl.Creator));
+            Assert.DoesNotContain(_viewService.Alerts, a => a.StartsWith("Search failed") || a.Contains("Database Error"));
+        }
+        finally
+        {
+            ConfigManager.EnableAutocomplete = originalEnableAutocomplete;
+        }
+    }
+
     /// <summary>
     /// "View Creator's Levels" must switch to the Creator Levels search mode (index 6) and
     /// match levels strictly by npHandle: levels named/titled after the creator by other

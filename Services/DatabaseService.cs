@@ -344,7 +344,7 @@ namespace LbpArchiveToolkit.Services
             return items;
         }
 
-        public async ValueTask GetAutocompleteSuggestionsAsync(string prefix, bool isUserSearch, List<AutoCompleteResult> buffer, CancellationToken token = default)
+        public async ValueTask GetAutocompleteSuggestionsAsync(string prefix, bool isUserSearch, List<AutoCompleteResult> buffer, CancellationToken token = default, int userSearchTypeIndex = 1)
         {
             buffer.Clear();
             if (string.IsNullOrWhiteSpace(prefix) || prefix.Length < 2) return;
@@ -402,7 +402,7 @@ namespace LbpArchiveToolkit.Services
                     if (!reader.IsDBNull(0))
                     {
                         string name = reader.GetString(0);
-                        buffer.Add(new AutoCompleteResult(name, name, 1));
+                        buffer.Add(new AutoCompleteResult(name, name, userSearchTypeIndex));
                     }
                 }
                 else

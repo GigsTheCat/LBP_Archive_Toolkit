@@ -49,7 +49,7 @@ namespace LbpArchiveToolkit.ViewModels
         public string QueryText { get => field; set => SetProperty(ref field, value); } = "";
         public int SearchTypeIndex { get => field; set => SetProperty(ref field, value); }
         
-        public string? CreatorTooltipName => SearchTypeIndex == 1 ? QueryText : null;
+        public string? CreatorTooltipName => SearchTypeIndex is 1 or 6 ? QueryText : null;
 
         protected override void OnPropertyChanged([System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
         {
@@ -205,8 +205,8 @@ namespace LbpArchiveToolkit.ViewModels
                 return;
             }
             
-            // Only trigger autocomplete for standard Level (0) and Creator (1) searches
-            if (SearchTypeIndex != 0 && SearchTypeIndex != 1)
+            // Only trigger autocomplete for Level (0), Creator (1), and Creator Levels (6) searches
+            if (SearchTypeIndex != 0 && SearchTypeIndex != 1 && SearchTypeIndex != 6)
             {
                 CancelCts(ref _autocompleteCts);
                 return;
@@ -214,8 +214,10 @@ namespace LbpArchiveToolkit.ViewModels
 
             var acCts = ReplaceCts(ref _autocompleteCts);
             var dbService = _dbService;
-            // Capture UI state before crossing onto the thread pool.
-            bool isUserSearch = SearchTypeIndex == 1;
+            // Capture UI state before the debounce so a mid-flight mode switch does not
+            // change the kind of suggestions requested or their stored SearchTypeIndex.
+            int currentSearchType = SearchTypeIndex;
+            bool isUserSearch = currentSearchType is 1 or 6;
             // Track this run so RefreshDatabaseService/SaveState never dispose the DatabaseService
             // while a request is still unwinding.
             var completeAutocompleteTracking = BeginDbTracking();
@@ -227,7 +229,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                 // Per-invocation buffer so overlapping invocations can't race on shared state.
                 var suggestionBuffer = new List<DatabaseService.AutoCompleteResult>(10);
-                await dbService.GetAutocompleteSuggestionsAsync(query, isUserSearch, suggestionBuffer, token).ConfigureAwait(false);
+                await dbService.GetAutocompleteSuggestionsAsync(query, isUserSearch, suggestionBuffer, token, userSearchTypeIndex: currentSearchType).ConfigureAwait(false);
                 
                 if (!token.IsCancellationRequested && suggestionBuffer.Count > 0)
                 {
@@ -235,7 +237,7 @@ namespace LbpArchiveToolkit.ViewModels
                     // background continuation while the UI thread waits on other shutdown work.
                     await _viewService.InvokeOnUIThreadAsync(() =>
                     {
-                        if (token.IsCancellationRequested) return;
+                        if (token.IsCancellationRequested || SearchTypeIndex != currentSearchType) return;
                         // Object Pooling: Update existing items instead of clearing/re-adding
                         for (int i = 0; i < suggestionBuffer.Count; i++)
                         {

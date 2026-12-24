@@ -827,6 +827,28 @@ public class DatabaseServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task GetAutocompleteSuggestionsAsync_UserSearch_UsesProvidedSearchTypeIndexAndDefaultsToOne()
+    {
+        using var db = new DatabaseService(_dbPath);
+
+        // Creator Levels (6) reuses the creator-handle query but must tag results with 6.
+        var creatorLevelsResults = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("Creator", isUserSearch: true, creatorLevelsResults, userSearchTypeIndex: 6);
+        Assert.Equal(["CreatorAlpha", "CreatorBeta"], creatorLevelsResults.Select(r => r.QueryText).ToArray());
+        Assert.All(creatorLevelsResults, r =>
+        {
+            Assert.Equal(6, r.SearchTypeIndex);
+            Assert.Equal(r.QueryText, r.DisplayText);
+        });
+
+        // Omitting the parameter keeps the historical Creators (1) tagging.
+        var defaultResults = new List<DatabaseService.AutoCompleteResult>();
+        await db.GetAutocompleteSuggestionsAsync("Creator", isUserSearch: true, defaultResults);
+        Assert.Equal(["CreatorAlpha", "CreatorBeta"], defaultResults.Select(r => r.QueryText).ToArray());
+        Assert.All(defaultResults, r => Assert.Equal(1, r.SearchTypeIndex));
+    }
+
+    [Fact]
     public async Task SearchUsersAsync_NonExact_EscapesLikeWildcards()
     {
         using (var conn = new SqliteConnection($"Data Source={_dbPath};Pooling=False"))
