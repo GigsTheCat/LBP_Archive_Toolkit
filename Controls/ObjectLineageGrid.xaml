@@ -16,22 +16,6 @@
             </ControlTemplate.Triggers>
         </ControlTemplate>
 
-        <Style x:Key="FilterPlaceholderStyle" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="{DynamicResource FgSecondary}"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="Margin" Value="12,0,0,0"/>
-            <Setter Property="IsHitTestVisible" Value="False"/>
-            <Setter Property="Visibility" Value="Collapsed"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding FilterText, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="">
-                    <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-                <DataTrigger Binding="{Binding FilterText, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="{x:Null}">
-                    <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-            </Style.Triggers>
-        </Style>
-
         <Style x:Key="LineageLinkButtonStyle" TargetType="Button">
             <Style.Triggers>
                 <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True">
@@ -68,96 +52,47 @@
             </Style.Triggers>
         </Style>
 
-        <Style x:Key="NoResultsStyle" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="{DynamicResource FgPrimary}"/>
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="HorizontalAlignment" Value="Center"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="IsHitTestVisible" Value="False"/>
-            <Setter Property="Visibility" Value="Collapsed"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding ShowNoResults, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="True">
-                    <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-            </Style.Triggers>
-        </Style>
     </UserControl.Resources>
 
     <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
-
-        <Grid Grid.Row="0" Margin="0,0,0,12">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
-            <Grid Grid.Column="0">
-                <TextBox Text="{Binding FilterText, RelativeSource={RelativeSource AncestorType=UserControl}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Height="32"/>
-                <TextBlock Text="Filter by level or creator..." Style="{StaticResource FilterPlaceholderStyle}"/>
-            </Grid>
-
-            <Grid Grid.Column="1" VerticalAlignment="Center">
-                <Grid.Style>
-                    <Style TargetType="Grid">
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding FilterText, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="">
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding FilterText, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="{x:Null}">
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </Grid.Style>
-                <Button Content="CLEAR" Command="{Binding ClearFilterCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" Style="{DynamicResource BtnPink}" MinWidth="70" Margin="10,0,0,0"/>
-            </Grid>
-        </Grid>
-
-        <Grid Grid.Row="1">
-            <DataGrid ItemsSource="{Binding ItemsSource, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                      EnableRowVirtualization="True"
-                      VirtualizingPanel.IsVirtualizing="True"
-                      VirtualizingPanel.VirtualizationMode="Recycling"
-                      ScrollViewer.CanContentScroll="True"
-                      RowHeight="32" IsReadOnly="True" AutoGenerateColumns="False"
-                      HeadersVisibility="Column" GridLinesVisibility="None"
-                      Background="Transparent" RowBackground="Transparent" AlternatingRowBackground="#15FFFFFF"
-                      Foreground="{DynamicResource FgPrimary}" BorderThickness="0">
-                <DataGrid.Columns>
-                    <DataGridTemplateColumn Header="LEVEL NAME" Width="*" SortMemberPath="LevelName">
-                        <DataGridTemplateColumn.CellTemplate>
-                            <DataTemplate>
-                                <Button Content="{Binding LevelName}" Command="{Binding LevelClickedCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"
-                                        Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource LevelLinkStyle}"
+        <DataGrid ItemsSource="{Binding ItemsSource, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                  EnableRowVirtualization="True"
+                  VirtualizingPanel.IsVirtualizing="True"
+                  VirtualizingPanel.VirtualizationMode="Recycling"
+                  ScrollViewer.CanContentScroll="True"
+                  RowHeight="32" IsReadOnly="True" AutoGenerateColumns="False"
+                  HeadersVisibility="Column" GridLinesVisibility="None"
+                  Background="Transparent" RowBackground="Transparent" AlternatingRowBackground="#15FFFFFF"
+                  Foreground="{DynamicResource FgPrimary}" BorderThickness="0">
+            <DataGrid.Columns>
+                <DataGridTemplateColumn Header="LEVEL NAME" Width="*" SortMemberPath="LevelName">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <Button Content="{Binding LevelName}" Command="{Binding LevelClickedCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"
+                                    Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource LevelLinkStyle}"
+                                    Background="Transparent" BorderThickness="0" Padding="0" Focusable="False"
+                                    HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTemplateColumn Header="CREATOR" Width="180" SortMemberPath="Creator">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Button Content="{Binding Creator}" Command="{Binding CreatorClickedCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"
+                                        Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource CreatorLinkStyle}"
                                         Background="Transparent" BorderThickness="0" Padding="0" Focusable="False"
-                                        HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
-                            </DataTemplate>
-                        </DataGridTemplateColumn.CellTemplate>
-                    </DataGridTemplateColumn>
-                    <DataGridTemplateColumn Header="CREATOR" Width="180" SortMemberPath="Creator">
-                        <DataGridTemplateColumn.CellTemplate>
-                            <DataTemplate>
-                                <Grid>
-                                    <Button Content="{Binding Creator}" Command="{Binding CreatorClickedCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"
-                                            Template="{StaticResource LinkButtonTemplate}" Style="{StaticResource CreatorLinkStyle}"
-                                            Background="Transparent" BorderThickness="0" Padding="0" Focusable="False"
-                                            HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                                            utils:CreatorPreviewBehavior.CreatorName="{Binding KnownCreator}"/>
-                                    <TextBlock Text="Unknown" Style="{StaticResource UnknownCreatorStyle}"/>
-                                </Grid>
-                            </DataTemplate>
-                        </DataGridTemplateColumn.CellTemplate>
-                    </DataGridTemplateColumn>
-                    <DataGridTextColumn Header="OBJECTS" Width="100" SortMemberPath="ObjectCount"
-                                        Binding="{Binding ObjectCount, StringFormat=N0}"
-                                        ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
-                </DataGrid.Columns>
-            </DataGrid>
-            <TextBlock Text="No levels match your filter." Style="{StaticResource NoResultsStyle}"/>
-        </Grid>
+                                        HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                        utils:CreatorPreviewBehavior.CreatorName="{Binding KnownCreator}"/>
+                                <TextBlock Text="Unknown" Style="{StaticResource UnknownCreatorStyle}"/>
+                            </Grid>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTextColumn Header="OBJECTS" Width="100" SortMemberPath="ObjectCount"
+                                    Binding="{Binding ObjectCount, StringFormat=N0}"
+                                    ElementStyle="{StaticResource DataGridTextCenterStyle}"/>
+            </DataGrid.Columns>
+        </DataGrid>
     </Grid>
 </UserControl>

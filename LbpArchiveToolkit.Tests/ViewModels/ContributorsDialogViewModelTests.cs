@@ -52,14 +52,12 @@ public class ContributorsDialogViewModelTests
         Assert.True(vm.HasContributors);
         Assert.True(vm.HasObjectContributors);
         Assert.True(vm.HasObjectOrigins);
-        Assert.False(vm.ShowNoOriginResults);
 
         var empty = CreateVm(contributors: new(), objectContributors: new(), origins: new());
         Assert.False(empty.HasContributors);
         Assert.False(empty.HasObjectContributors);
         Assert.False(empty.HasAnyContributors);
         Assert.False(empty.HasObjectOrigins);
-        Assert.False(empty.ShowNoOriginResults);
     }
 
     [Fact]
@@ -68,37 +66,6 @@ public class ContributorsDialogViewModelTests
         Assert.True(CreateVm(contributors: SampleContributors(), objectContributors: new()).HasAnyContributors);
         Assert.True(CreateVm(contributors: new(), objectContributors: SampleObjectContributors()).HasAnyContributors);
         Assert.False(CreateVm(contributors: new(), objectContributors: new()).HasAnyContributors);
-    }
-
-    [Theory]
-    [InlineData("alpha", 1, 1L, false)]
-    [InlineData("CREATORA", 1, 1L, false)]
-    [InlineData("Beta", 1, 2L, false)]
-    [InlineData("zzz", 0, 0L, true)]
-    public void FilterText_FiltersObjectOriginsViewByLevelNameOrCreatorCaseInsensitively(string query, int expectedCount, long expectedId, bool expectNoResults)
-    {
-        var vm = CreateVm();
-        vm.FilterText = query;
-
-        Assert.Equal(expectedCount, vm.VisibleOriginsCount);
-        Assert.Equal(expectedCount, vm.ObjectOriginsView.Cast<ObjectLineageItem>().Count());
-        Assert.Equal(expectNoResults, vm.ShowNoOriginResults);
-        if (expectedCount == 1)
-            Assert.Equal(expectedId, vm.ObjectOriginsView.Cast<ObjectLineageItem>().Single().LevelId);
-    }
-
-    [Fact]
-    public void FilterText_ClearingRestoresAllOrigins()
-    {
-        var vm = CreateVm();
-        vm.FilterText = "no-such-thing";
-        Assert.Equal(0, vm.VisibleOriginsCount);
-        Assert.True(vm.ShowNoOriginResults);
-
-        vm.ClearFilterCommand.Execute(null);
-        Assert.Equal("", vm.FilterText);
-        Assert.Equal(3, vm.VisibleOriginsCount);
-        Assert.False(vm.ShowNoOriginResults);
     }
 
     [Fact]

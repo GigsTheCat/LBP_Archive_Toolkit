@@ -2,9 +2,7 @@ using LbpArchiveToolkit.Models;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.ComponentModel;
 using System.Linq;
-using System.Windows.Data;
 using System.Windows.Input;
 
 namespace LbpArchiveToolkit.ViewModels
@@ -21,37 +19,10 @@ namespace LbpArchiveToolkit.ViewModels
         public bool HasAnyContributors => HasContributors || HasObjectContributors;
 
         public ObservableCollection<ObjectLineageItem> ObjectOrigins { get; } = new();
-        public ICollectionView ObjectOriginsView { get; }
         public bool HasObjectOrigins => ObjectOrigins.Count > 0;
         public string ObjectOriginsHeader { get; }
 
-        public int VisibleOriginsCount
-        {
-            get => field;
-            set
-            {
-                if (SetProperty(ref field, value))
-                    OnPropertyChanged(nameof(ShowNoOriginResults));
-            }
-        }
-
-        public bool ShowNoOriginResults => HasObjectOrigins && VisibleOriginsCount == 0;
-
-        public string FilterText
-        {
-            get => field;
-            set
-            {
-                if (SetProperty(ref field, value))
-                {
-                    ObjectOriginsView.Refresh();
-                    VisibleOriginsCount = ObjectOriginsView.Cast<ObjectLineageItem>().Count();
-                }
-            }
-        } = "";
-
         public ICommand CloseCommand { get; }
-        public ICommand ClearFilterCommand { get; }
         public ICommand ContributorClickedCommand { get; }
         public ICommand OriginLevelClickedCommand { get; }
         public ICommand OriginCreatorClickedCommand { get; }
@@ -81,12 +52,7 @@ namespace LbpArchiveToolkit.ViewModels
                 ? $"Uses {objectOrigins.Sum(o => o.ObjectCount):N0} object(s) from these levels:"
                 : "Uses objects from these levels:";
 
-            ObjectOriginsView = CollectionViewSource.GetDefaultView(ObjectOrigins);
-            ObjectOriginsView.Filter = item => ObjectUsagesDialogViewModel.MatchesFilter(item as ObjectLineageItem, FilterText);
-            VisibleOriginsCount = ObjectOriginsView.Cast<ObjectLineageItem>().Count();
-
             CloseCommand = new RelayCommand(_ => RequestClose?.Invoke());
-            ClearFilterCommand = new RelayCommand(_ => FilterText = "");
             ContributorClickedCommand = new RelayCommand(parameter =>
             {
                 if (parameter is string handle && !string.IsNullOrWhiteSpace(handle))

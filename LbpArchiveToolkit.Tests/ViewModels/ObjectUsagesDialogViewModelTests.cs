@@ -38,34 +38,12 @@ public class ObjectUsagesDialogViewModelTests
     }
 
     [Theory]
-    [InlineData("alpha", true)]
-    [InlineData("CREATORA", true)]
-    [InlineData("Adventure", true)]
-    [InlineData("zzz", false)]
-    [InlineData("", true)]
-    [InlineData("  ", true)]
-    public void MatchesFilter_MatchesLevelNameOrCreatorCaseInsensitively(string query, bool expected)
+    [InlineData("Origin Level")]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Title_IsAlwaysObjectUsages_IgnoringOriginLevelName(string origin)
     {
-        Assert.Equal(expected, ObjectUsagesDialogViewModel.MatchesFilter(new(1, "Alpha Adventure", "CreatorA", 5), query));
-    }
-
-    [Fact]
-    public void FilterText_FiltersLevelsView()
-    {
-        var vm = CreateVm();
-        vm.FilterText = "beta";
-        Assert.Equal(1, vm.VisibleCount);
-        Assert.Single(vm.LevelsView.OfType<ObjectLineageItem>());
-        Assert.Equal(2L, vm.LevelsView.OfType<ObjectLineageItem>().Single().LevelId);
-        Assert.True(vm.ShowNoResults == false);
-
-        vm.FilterText = "no-such-thing";
-        Assert.Equal(0, vm.VisibleCount);
-        Assert.True(vm.ShowNoResults);
-
-        vm.FilterText = "";
-        Assert.Equal(3, vm.VisibleCount);
-        Assert.False(vm.ShowNoResults);
+        Assert.Equal("OBJECT USAGES", CreateVm(origin: origin).Title);
     }
 
     [Fact]

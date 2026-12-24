@@ -30,7 +30,11 @@
 
             <Rectangle Grid.Row="1" Fill="{DynamicResource BorderSubtle}" Height="2" RadiusX="1" RadiusY="1" Margin="0,0,0,15"/>
 
-            <controls:ObjectLineageGrid Grid.Row="2" Visibility="{Binding IsEmpty, Converter={StaticResource InverseBoolToVis}}" ItemsSource="{Binding LevelsView}" FilterText="{Binding FilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" ShowNoResults="{Binding ShowNoResults}" ClearFilterCommand="{Binding ClearFilterCommand}" LevelClickedCommand="{Binding LevelClickedCommand}" CreatorClickedCommand="{Binding CreatorClickedCommand}"/>
+            <controls:ObjectLineageGrid Grid.Row="2"
+                                Visibility="{Binding IsEmpty, Converter={StaticResource InverseBoolToVis}}"
+                                ItemsSource="{Binding Levels}"
+                                LevelClickedCommand="{Binding LevelClickedCommand}"
+                                CreatorClickedCommand="{Binding CreatorClickedCommand}"/>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
                 <Button Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnPink}" MinWidth="110"/>
