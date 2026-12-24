@@ -403,7 +403,15 @@
                                 <StackPanel Grid.Row="4" VerticalAlignment="Bottom">
                                     <Button Content="{Binding HeartLevelButtonText}" Command="{Binding HeartLevelCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnSecondary}" />
                                     <Button Content="ADD TO PLAYLIST" Command="{Binding AddToPlaylistCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
-                                    <Button x:Name="btnCopyHash" Content="COPY HASH" Command="{Binding CopyHashCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="btnCopyHash" Grid.Column="0" Content="HASH" ToolTip="Copy Level Hash" Command="{Binding CopyHashCommand}" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
+                                        <Button x:Name="btnCopyLevelId" Grid.Column="2" Content="LEVEL ID" ToolTip="Copy Level ID" Command="{Binding CopyLevelIdCommand}" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
+                                    </Grid>
                                     <Button Content="CONTRIBUTORS" Command="{Binding ShowContributorsCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button Content="{Binding ObjectUsagesButtonText}" Command="{Binding ShowObjectUsagesCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button x:Name="btnExtract" Content="EXTRACT &amp; BACKUP" Command="{Binding ExtractSelectedCommand}" CommandParameter="{Binding SelectedItems, ElementName=dgResults}" Style="{DynamicResource BtnExtract}" FontSize="13" Padding="12,6" />

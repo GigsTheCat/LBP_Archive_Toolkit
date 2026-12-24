@@ -388,6 +388,76 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         Assert.Equal("42", vm.SearchText);
     }
 
+    [Fact]
+    public void CopyCommands_NullSelectedLevel_CanExecuteFalseAndExecuteIsNoOp()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+        vm.SelectedLevel = null;
+        vm.InvalidateCommands();
+
+        Assert.False(vm.CopyHashCommand.CanExecute(null));
+        Assert.False(vm.CopyLevelIdCommand.CanExecute(null));
+
+        vm.CopyHashCommand.Execute(null);
+        vm.CopyLevelIdCommand.Execute(null);
+
+        Assert.Empty(view.ClipboardTexts);
+        Assert.Empty(view.ToastCalls);
+    }
+
+    [Fact]
+    public void CopyLevelIdCommand_HashEmpty_CanExecuteTrueWhileCopyHash_CanExecuteFalse()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+
+        var level = CreateLevel(42);
+        level.Hash = "";
+        level.Description = "";
+        vm.SelectedLevel = level;
+        vm.InvalidateCommands();
+
+        Assert.True(vm.CopyLevelIdCommand.CanExecute(null));
+        Assert.False(vm.CopyHashCommand.CanExecute(null));
+    }
+
+    [Fact]
+    public void CopyLevelIdCommand_Execute_CopiesIdAndShowsToast()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+
+        var level = CreateLevel(42);
+        level.Hash = "";
+        level.Description = "";
+        vm.SelectedLevel = level;
+        vm.InvalidateCommands();
+
+        vm.CopyLevelIdCommand.Execute(null);
+
+        Assert.Equal(new[] { "42" }, view.ClipboardTexts);
+        Assert.Equal(new[] { ("Level ID Copied!", "btnCopyLevelId") }, view.ToastCalls);
+    }
+
+    [Fact]
+    public void CopyHashCommand_Execute_CopiesHashAndShowsToast()
+    {
+        var view = new RecordingViewService();
+        using var vm = new MainWindowViewModel(view, _dbPath);
+
+        var level = CreateLevel(42);
+        level.Hash = "abc123";
+        level.Description = "";
+        vm.SelectedLevel = level;
+        vm.InvalidateCommands();
+
+        vm.CopyHashCommand.Execute(null);
+
+        Assert.Equal(new[] { "abc123" }, view.ClipboardTexts);
+        Assert.Equal(new[] { ("Hash Copied!", "btnCopyHash") }, view.ToastCalls);
+    }
+
     /// <summary>
     /// DatabaseService whose contributors/usages/details queries block on a gate the test
     /// controls, recording every queried slot id so cross-level mix-ups are observable.
@@ -518,6 +588,8 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         public ContributorsCall? ContributorsDialogCalls { get; private set; }
         public ObjectUsagesCall? ObjectUsagesDialogCalls { get; private set; }
         public LevelItem? PlaylistDialogLevel { get; private set; }
+        public List<string> ClipboardTexts { get; } = new();
+        public List<(string message, string targetElementName)> ToastCalls { get; } = new();
 
         public override void ShowContributorsDialog(List<string> contributors, List<string> objectContributors, List<(long id, string name)> objectOrigins, string levelCreator, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ContributorsDialogCalls = new ContributorsCall(levelCreator, onCreatorClicked, onLevelClicked);
@@ -528,5 +600,7 @@ public class SelectedLevelSnapshotRegressionTests : IDisposable
         public override void ShowObjectUsagesDialog(List<ObjectLineageItem> levels, bool hasMoreThanLimit, string originLevelName, Action<string> onCreatorClicked, Action<long> onLevelClicked)
             => ObjectUsagesDialogCalls = new ObjectUsagesCall(originLevelName, hasMoreThanLimit, onCreatorClicked, onLevelClicked);
         public override void ShowAddToPlaylistDialog(LevelItem level) => PlaylistDialogLevel = level;
+        public override void SetClipboardText(string text) => ClipboardTexts.Add(text);
+        public override void ShowToast(string message, string targetElementName) => ToastCalls.Add((message, targetElementName));
     }
 }

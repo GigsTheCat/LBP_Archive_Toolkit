@@ -22,6 +22,7 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand ToggleTagsCommand { get; private set; } = null!;
         public ICommand HeartLevelCommand { get; private set; } = null!;
         public ICommand CopyHashCommand { get; private set; } = null!;
+        public ICommand CopyLevelIdCommand { get; private set; } = null!;
         public ICommand CopyLevelNameCommand { get; private set; } = null!;
         public ICommand ShowContributorsCommand { get; private set; } = null!;
         public ICommand ShowObjectUsagesCommand { get; private set; } = null!;
@@ -51,6 +52,7 @@ namespace LbpArchiveToolkit.ViewModels
             (BatchDownloadCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (HeartLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (CopyHashCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (CopyLevelIdCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ShowContributorsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ShowObjectUsagesCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (SearchCreatorCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
@@ -185,7 +187,16 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             }, _ => SelectedLevel != null && !string.IsNullOrEmpty(SelectedLevel.Hash));
 
-            CopyLevelNameCommand = new RelayCommand(param => 
+            CopyLevelIdCommand = new RelayCommand(_ =>
+            {
+                if (SelectedLevel != null)
+                {
+                    _viewService.SetClipboardText(SelectedLevel.Id.ToString());
+                    _viewService.ShowToast("Level ID Copied!", "btnCopyLevelId");
+                }
+            }, _ => SelectedLevel != null);
+
+            CopyLevelNameCommand = new RelayCommand(param =>
             {
                 if (param is LevelItem level && !string.IsNullOrEmpty(level.LevelName))
                 {
