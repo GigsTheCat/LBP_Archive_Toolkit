@@ -7,6 +7,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Services;
@@ -43,7 +45,7 @@ public class CreatorPreviewBehaviorTests
     }
 
     // Runs the async body on an STA thread with a live Dispatcher so that continuations
-    // inside HandleToolTipOpeningAsync resume back on the owning UI thread, and pumps
+    // inside HandlePreviewOpeningAsync resume back on the owning UI thread, and pumps
     // messages until the body (including stale-response guards) has finished.
     private static void RunOnStaThreadAsync(Func<Task> asyncBody)
     {
@@ -85,6 +87,8 @@ public class CreatorPreviewBehaviorTests
         public DatabaseService DatabaseService => throw new NotImplementedException();
         public HttpClient HttpClient => SharedHttpClientProvider.Instance;
         public IReadOnlyDictionary<string, string> AvailableThemes => new Dictionary<string, string>();
+        public List<string> InitiateUserSearchCalls { get; } = new();
+        public void InitiateUserSearch(string npHandle) => InitiateUserSearchCalls.Add(npHandle);
         public void InitiateCreatorSearch(string npHandle) { }
         public void InitiateContributionsSearch(string npHandle) { }
         public void InitiateObjectsSearch(string npHandle) { }
@@ -274,7 +278,7 @@ public class CreatorPreviewBehaviorTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void HandleToolTipOpeningAsync_CreatorChangedMidFlight_CancelsOldRequestAndDoesNotOverwriteTooltip(bool aliceThrows)
+    public void HandlePreviewOpeningAsync_CreatorChangedMidFlight_CancelsOldRequestAndDoesNotOverwritePopup(bool aliceThrows)
     {
         RunOnStaThreadAsync(async () =>
         {
@@ -288,7 +292,7 @@ public class CreatorPreviewBehaviorTests
 
                 CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
 
-                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
                 await host.Gates["Alice"].Started;
 
                 // Simulate a DataGrid recycling the cell to another row while "Alice" is in flight.
@@ -306,10 +310,16 @@ public class CreatorPreviewBehaviorTests
 
                 await openTask;
 
-                var toolTip = tb.ToolTip as ToolTip;
-                Assert.NotNull(toolTip);
-                Assert.Null(toolTip!.Tag);
-                Assert.True(IsLoadingText(toolTip));
+                // The recycled element's stale state was torn down; the late "Alice"
+                // response must not recreate a popup for it.
+                Assert.Null(CreatorPreviewBehavior.GetPreviewState(tb));
+
+                // A subsequent hover for the new creator fetches fresh data.
+                await CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+                var bobState = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(bobState);
+                Assert.Equal("Bob", (bobState!.Popup.Child as Border)!.Tag);
+                Assert.Equal("Creator not found in database.", ((bobState.Popup.Child as Border)!.Child as TextBlock)?.Text);
             }
             finally
             {
@@ -318,11 +328,57 @@ public class CreatorPreviewBehaviorTests
         });
     }
 
-    private static bool IsLoadingText(ToolTip toolTip) =>
-        (toolTip.Content as TextBlock)?.Text == "Loading..." || (toolTip.Content as string) == "Loading...";
+    private static bool IsLoadingText(Popup popup) =>
+        (popup.Child as Border)?.Child is TextBlock tb && tb.Text == "Loading...";
+
+    private static Button? FindCreatorNameButton(DependencyObject root)
+    {
+        if (root is Button button) return button;
+        if (root is Visual visual)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(visual);
+            for (int i = 0; i < count; i++)
+            {
+                if (FindCreatorNameButton(VisualTreeHelper.GetChild(visual, i)) is { } found)
+                    return found;
+            }
+        }
+        return null;
+    }
+
+    private static MouseEventArgs NewMouseEventArgs(RoutedEvent routedEvent)
+    {
+        var args = new MouseEventArgs(Mouse.PrimaryDevice, 0)
+        {
+            RoutedEvent = routedEvent
+        };
+        return args;
+    }
+
+    private static TextBlock? FindTextBlock(DependencyObject root, string text)
+    {
+        if (root is TextBlock tb && tb.Text == text) return tb;
+        if (root is Visual visual)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(visual);
+            for (int i = 0; i < count; i++)
+            {
+                if (FindTextBlock(VisualTreeHelper.GetChild(visual, i), text) is { } found)
+                    return found;
+            }
+        }
+        return null;
+    }
+
+    private static void ClickCreatorNameButton(DependencyObject popupRoot)
+    {
+        var button = FindCreatorNameButton(popupRoot);
+        Assert.NotNull(button);
+        button!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    }
 
     [Fact]
-    public void HandleToolTipOpeningAsync_ToolTipClosedMidFlight_CancelsAndAllowsRetry()
+    public void HandlePreviewOpeningAsync_PopupClosedMidFlight_CancelsAndAllowsRetry()
     {
         RunOnStaThreadAsync(async () =>
         {
@@ -336,21 +392,33 @@ public class CreatorPreviewBehaviorTests
 
                 CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
 
-                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
                 await host.Gates["Alice"].Started;
 
-                CreatorPreviewBehavior.HandleToolTipClosing(tb);
+                CreatorPreviewBehavior.HandlePreviewClosing(tb);
                 Assert.True(host.Gates["Alice"].Token.IsCancellationRequested);
 
                 host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
 
                 await openTask;
 
-                var toolTip = tb.ToolTip as ToolTip;
-                Assert.NotNull(toolTip);
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.False(state!.Popup.IsOpen);
                 // Tag stays null so the next hover re-fetches instead of sticking on "Loading...".
-                Assert.Null(toolTip!.Tag);
-                Assert.True(IsLoadingText(toolTip));
+                Assert.Null((state.Popup.Child as Border)!.Tag);
+                Assert.True(IsLoadingText(state.Popup));
+
+                // Retry: a second opening fetches again and populates the preview.
+                var retryTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await retryTask;
+
+                Assert.Equal(2, host.Gates["Alice"].ArmCount);
+                Assert.Equal("Alice", (state.Popup.Child as Border)!.Tag);
+                Assert.IsType<Grid>((state.Popup.Child as Border)!.Child);
+                Assert.Equal("Alice", state.LoadedUser?.NpHandle);
             }
             finally
             {
@@ -360,7 +428,7 @@ public class CreatorPreviewBehaviorTests
     }
 
     [Fact]
-    public void HandleToolTipOpeningAsync_ValidCreator_PopulatesPreviewAndCachesTag()
+    public void HandlePreviewOpeningAsync_ValidCreator_PopulatesPreviewAndCachesTag()
     {
         RunOnStaThreadAsync(async () =>
         {
@@ -374,21 +442,434 @@ public class CreatorPreviewBehaviorTests
 
                 CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
 
-                var openTask = CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
                 await host.Gates["Alice"].Started;
 
                 host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
                 await openTask;
 
-                var toolTip = tb.ToolTip as ToolTip;
-                Assert.NotNull(toolTip);
-                Assert.Equal("Alice", toolTip!.Tag);
-                Assert.IsType<Grid>(toolTip.Content);
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.Popup.IsOpen);
+                Assert.Equal("Alice", (state.Popup.Child as Border)!.Tag);
+                Assert.IsType<Grid>((state.Popup.Child as Border)!.Child);
+                Assert.Equal("Alice", state.LoadedUser?.NpHandle);
+                Assert.NotNull(FindCreatorNameButton(state.Popup.Child!));
 
                 // Second hover hits the cached tag and returns without another fetch.
-                await CreatorPreviewBehavior.HandleToolTipOpeningAsync(tb);
+                await CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
                 Assert.Equal(1, host.Gates["Alice"].ArmCount);
-                Assert.IsType<Grid>(toolTip.Content);
+                Assert.IsType<Grid>((state.Popup.Child as Border)!.Child);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void HandlePreviewOpeningAsync_UnknownCreator_ShowsNotFoundWithoutClickableName()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Nobody");
+
+                await CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.Equal("Nobody", (state!.Popup.Child as Border)!.Tag);
+                Assert.Equal("Creator not found in database.", ((state.Popup.Child as Border)!.Child as TextBlock)?.Text);
+                Assert.Null(FindCreatorNameButton(state.Popup.Child!));
+                Assert.Null(state.LoadedUser);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void ClickingCreatorName_ClosesPopupAndInitiatesUserSearch()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.Popup.IsOpen);
+
+                ClickCreatorNameButton(state.Popup.Child!);
+
+                Assert.False(state.Popup.IsOpen);
+                Assert.False(state.OpenTimer.IsEnabled);
+                Assert.False(state.CloseTimer.IsEnabled);
+                Assert.Equal(new[] { "Alice" }, host.InitiateUserSearchCalls);
+                Assert.True(host.IsVisible);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void ClickingCreatorName_FromChildWindow_ClosesChildWindowAndInitiatesUserSearch()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            var child = new Window
+            {
+                Owner = host,
+                ShowInTaskbar = false,
+                ShowActivated = false,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Opacity = 0,
+                Left = -32000,
+                Top = -32000
+            };
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                child.Content = tb;
+                child.Show();
+                Assert.True(child.IsVisible);
+
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.Popup.IsOpen);
+
+                ClickCreatorNameButton(state.Popup.Child!);
+
+                Assert.False(state.Popup.IsOpen);
+                Assert.False(child.IsVisible);
+                Assert.Equal(new[] { "Alice" }, host.InitiateUserSearchCalls);
+                Assert.True(host.IsVisible);
+            }
+            finally
+            {
+                if (child.IsVisible) child.Close();
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void HandleCreatorNameClicked_EmptyHandle_IsNoOp()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.Popup.IsOpen);
+
+                CreatorPreviewBehavior.HandleCreatorNameClicked(tb, "   ");
+
+                Assert.True(state.Popup.IsOpen);
+                Assert.Empty(host.InitiateUserSearchCalls);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void MouseEnter_StartsOpenTimerAndOpensPopupAfterDelay()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                tb.RaiseEvent(NewMouseEventArgs(UIElement.MouseEnterEvent));
+
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.OpenTimer.IsEnabled);
+                Assert.False(state.Popup.IsOpen);
+
+                // Pump the dispatcher until the open timer fires and the popup opens.
+                for (int i = 0; i < 40 && !state.Popup.IsOpen; i++)
+                    await Task.Delay(50);
+
+                Assert.True(state.Popup.IsOpen);
+                Assert.False(state.OpenTimer.IsEnabled);
+                Assert.Equal("Alice", (state.Popup.Child as Border)!.Tag);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void MouseLeave_BeforeOpenTimerFires_StopsOpenTimerAndPopupStaysClosed()
+    {
+        RunOnStaThread(() =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                tb.RaiseEvent(NewMouseEventArgs(UIElement.MouseEnterEvent));
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.OpenTimer.IsEnabled);
+
+                tb.RaiseEvent(NewMouseEventArgs(UIElement.MouseLeaveEvent));
+
+                Assert.False(state.OpenTimer.IsEnabled);
+                Assert.False(state.Popup.IsOpen);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void HandlePreviewClosing_StopsTimersAndClosesPopup()
+    {
+        RunOnStaThread(() =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                var tb = new TextBlock();
+                host.Content = tb;
+                CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+                tb.RaiseEvent(NewMouseEventArgs(UIElement.MouseEnterEvent));
+                var state = CreatorPreviewBehavior.GetPreviewState(tb);
+                Assert.NotNull(state);
+                Assert.True(state!.OpenTimer.IsEnabled);
+
+                CreatorPreviewBehavior.HandlePreviewClosing(tb);
+
+                Assert.False(state.OpenTimer.IsEnabled);
+                Assert.False(state.CloseTimer.IsEnabled);
+                Assert.False(state.Popup.IsOpen);
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void Hyperlink_Hover_StartsOpenTimerAndOpeningPopulatesClickablePreview()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var textBlock = new TextBlock();
+                var link = new Hyperlink(new Run("Alice"));
+                textBlock.Inlines.Add(link);
+                host.Content = textBlock;
+
+                CreatorPreviewBehavior.SetCreatorName(link, "Alice");
+
+                link.RaiseEvent(NewMouseEventArgs(ContentElement.MouseEnterEvent));
+
+                var state = CreatorPreviewBehavior.GetPreviewState(link);
+                Assert.NotNull(state);
+                Assert.True(state!.OpenTimer.IsEnabled);
+                Assert.False(state.Popup.IsOpen);
+
+                link.RaiseEvent(NewMouseEventArgs(ContentElement.MouseLeaveEvent));
+                Assert.False(state.OpenTimer.IsEnabled);
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(link);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                Assert.True(state.Popup.IsOpen);
+                Assert.Equal("Alice", (state.Popup.Child as Border)!.Tag);
+                Assert.Equal("Alice", state.LoadedUser?.NpHandle);
+                Assert.NotNull(FindCreatorNameButton(state.Popup.Child!));
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void HandlePreviewOpeningAsync_WithoutViewService_DoesNotOpenPopup()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            // Unparented element: ResolveViewService has no window/service to find.
+            var tb = new TextBlock();
+            CreatorPreviewBehavior.SetCreatorName(tb, "Alice");
+
+            await CreatorPreviewBehavior.HandlePreviewOpeningAsync(tb);
+
+            var state = CreatorPreviewBehavior.GetPreviewState(tb);
+            Assert.NotNull(state);
+            Assert.False(state!.Popup.IsOpen);
+            Assert.False(state.HasLoaded);
+            Assert.Null(state.LoadedUser);
+            Assert.Null((state.Popup.Child as Border)!.Child);
+        });
+    }
+
+    [Fact]
+    public void HandlePreviewOpeningAsync_InsideStaysOpenFalsePopup_RendersPlainNameWithoutClickableButton()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var targetBorder = new Border();
+                var rootGrid = new Grid();
+                rootGrid.Children.Add(targetBorder);
+
+                var btn = new Button();
+                var popupBorder = new Border { Child = btn };
+                var autocompletePopup = new Popup
+                {
+                    PlacementTarget = targetBorder,
+                    Child = popupBorder,
+                    StaysOpen = false,
+                    IsOpen = true
+                };
+                rootGrid.Children.Add(autocompletePopup);
+                host.Content = rootGrid;
+
+                CreatorPreviewBehavior.SetCreatorName(btn, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(btn);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var state = CreatorPreviewBehavior.GetPreviewState(btn);
+                Assert.NotNull(state);
+                Assert.True(state!.Popup.IsOpen);
+                Assert.Equal("Alice", (state.Popup.Child as Border)!.Tag);
+                Assert.Equal("Alice", state.LoadedUser?.NpHandle);
+                Assert.Null(FindCreatorNameButton(state.Popup.Child!));
+                Assert.NotNull(FindTextBlock(state.Popup.Child!, "Alice"));
+            }
+            finally
+            {
+                host.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void ClickingCreatorName_InsideStaysOpenTruePopup_ClosesBothPopupsAndInitiatesUserSearch()
+    {
+        RunOnStaThreadAsync(async () =>
+        {
+            var host = CreateShownHostWindow();
+            try
+            {
+                host.Gates["Alice"] = new StubViewServiceWindow.PreviewGate();
+
+                var targetBorder = new Border();
+                var rootGrid = new Grid();
+                rootGrid.Children.Add(targetBorder);
+
+                var btn = new Button();
+                var popupBorder = new Border { Child = btn };
+                var autocompletePopup = new Popup
+                {
+                    PlacementTarget = targetBorder,
+                    Child = popupBorder,
+                    StaysOpen = true,
+                    IsOpen = true
+                };
+                rootGrid.Children.Add(autocompletePopup);
+                host.Content = rootGrid;
+
+                CreatorPreviewBehavior.SetCreatorName(btn, "Alice");
+
+                var openTask = CreatorPreviewBehavior.HandlePreviewOpeningAsync(btn);
+                await host.Gates["Alice"].Started;
+                host.Gates["Alice"].Release((new UserItem { NpHandle = "Alice", HeartCount = 10, Lbp1UsedSlots = 2 }, null));
+                await openTask;
+
+                var state = CreatorPreviewBehavior.GetPreviewState(btn);
+                Assert.NotNull(state);
+                Assert.Equal(PlacementMode.MousePoint, state!.Popup.Placement);
+                Assert.True(state.Popup.IsOpen);
+                Assert.NotNull(FindCreatorNameButton(state.Popup.Child!));
+
+                ClickCreatorNameButton(state.Popup.Child!);
+
+                Assert.False(state.Popup.IsOpen);
+                Assert.False(autocompletePopup.IsOpen);
+                Assert.Equal(new[] { "Alice" }, host.InitiateUserSearchCalls);
             }
             finally
             {

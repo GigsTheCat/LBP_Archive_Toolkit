@@ -17,6 +17,7 @@ namespace LbpArchiveToolkit.ViewModels
         System.Net.Http.HttpClient HttpClient { get; }
         System.Collections.Generic.IReadOnlyDictionary<string, string> AvailableThemes { get; }
 
+        void InitiateUserSearch(string npHandle) => InitiateCreatorSearch(npHandle);
         void InitiateCreatorSearch(string npHandle);
         void InitiateContributionsSearch(string npHandle);
         void InitiateObjectsSearch(string npHandle);

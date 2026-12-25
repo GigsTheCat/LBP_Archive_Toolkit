@@ -42,6 +42,10 @@ internal class TestViewService : IViewService
         return Task.CompletedTask;
     }
 
+    public List<string> InitiateUserSearchCalls { get; } = new();
+
+    public virtual void InitiateUserSearch(string npHandle) => InitiateUserSearchCalls.Add(npHandle);
+
     public virtual void InitiateCreatorSearch(string npHandle) { }
 
     public virtual void InitiateContributionsSearch(string npHandle) { }

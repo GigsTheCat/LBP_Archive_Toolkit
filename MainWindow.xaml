@@ -142,9 +142,9 @@
                                         </TextBox>
                                     </Border>
                                     
-                                    <Popup PlacementTarget="{Binding ElementName=searchBorder}" 
-                                           IsOpen="{Binding IsAutocompleteOpen}" 
-                                           StaysOpen="False" 
+                                    <Popup x:Name="autocompletePopup" PlacementTarget="{Binding ElementName=searchBorder}"
+                                           IsOpen="{Binding IsAutocompleteOpen, Mode=TwoWay}"
+                                           StaysOpen="True" 
                                            AllowsTransparency="True" 
                                            PopupAnimation="Fade"
                                            Width="{Binding ActualWidth, ElementName=searchBorder}">

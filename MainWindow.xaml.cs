@@ -30,6 +30,7 @@ namespace LbpArchiveToolkit
         public Services.DatabaseService DatabaseService => _viewModel.DatabaseService;
         public IReadOnlyDictionary<string, string> AvailableThemes => LbpArchiveToolkit.Themes.ThemeManager.AvailableThemes;
         
+        public void InitiateUserSearch(string npHandle) => _viewModel.InitiateUserSearch(npHandle);
         public void InitiateCreatorSearch(string npHandle) => _viewModel.InitiateCreatorSearch(npHandle);
         public void InitiateContributionsSearch(string npHandle) => _viewModel.InitiateContributionsSearch(npHandle);
         public void InitiateObjectsSearch(string npHandle) => _viewModel.InitiateObjectsSearch(npHandle);
@@ -63,6 +64,60 @@ namespace LbpArchiveToolkit
             };
 
             Loaded += MainWindow_Loaded;
+
+            // autocompletePopup uses StaysOpen="True", so dismiss it explicitly.
+            Deactivated += (_, _) => _viewModel.IsAutocompleteOpen = false;
+            LocationChanged += (_, _) => _viewModel.IsAutocompleteOpen = false;
+            PreviewMouseDown += OnPreviewMouseDown;
+            PreviewKeyDown += OnPreviewKeyDown;
+            txtSearch.LostKeyboardFocus += OnTxtSearchLostKeyboardFocus;
+        }
+
+        private static bool IsDescendantOf(DependencyObject? source, DependencyObject? target)
+        {
+            if (source == null || target == null) return false;
+            var visited = new HashSet<DependencyObject>();
+            var current = source;
+            while (current != null && visited.Add(current))
+            {
+                if (ReferenceEquals(current, target)) return true;
+                DependencyObject? parent = null;
+                // VisualTreeHelper.GetParent throws for non-Visuals such as Run;
+                // only use it for Visual / Visual3D, otherwise walk the logical tree.
+                if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                    parent = VisualTreeHelper.GetParent(current);
+                parent ??= LogicalTreeHelper.GetParent(current);
+                if (parent == null && current is ContentElement ce)
+                    parent = ContentOperations.GetParent(ce);
+                current = parent;
+            }
+            return false;
+        }
+
+        private void OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (!_viewModel.IsAutocompleteOpen) return;
+            var source = e.OriginalSource as DependencyObject;
+            if (!IsDescendantOf(source, searchBorder) && !IsDescendantOf(source, autocompletePopup.Child))
+                _viewModel.IsAutocompleteOpen = false;
+            // Deliberately not marking e.Handled: the click still reaches its target.
+        }
+
+        private void OnTxtSearchLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            if (!_viewModel.IsAutocompleteOpen) return;
+            var newFocus = e.NewFocus as DependencyObject;
+            if (!IsDescendantOf(newFocus, searchBorder) && !IsDescendantOf(newFocus, autocompletePopup.Child))
+                _viewModel.IsAutocompleteOpen = false;
+        }
+
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape && _viewModel.IsAutocompleteOpen)
+            {
+                _viewModel.IsAutocompleteOpen = false;
+                e.Handled = true;
+            }
         }
 
         private void TxtDescription_Copy_CanExecute(object sender, CanExecuteRoutedEventArgs e)
