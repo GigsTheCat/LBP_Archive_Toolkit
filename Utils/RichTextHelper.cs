@@ -266,6 +266,7 @@ namespace LbpArchiveToolkit.Utils
                     Color = Colors.Black
                 }
             };
+            TextBlock.SetTextAlignment(border, TextAlignment.Left);
 
             var openTimer = new DispatcherTimer(DispatcherPriority.Normal)
             {
