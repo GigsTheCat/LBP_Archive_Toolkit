@@ -1719,10 +1719,17 @@ public sealed class EarthViewerTests : IDisposable
         Assert.Equal(128, s0.ColorG);
         Assert.Equal(255, s0.ColorB);
 
-        // At half frame (1 / 48s): offsetX interpolates to 0.5, red ~128
+        // At half frame (1 / 48s): offsetX = 0.5 -> shifted by half a tile (-0.5 * vw = -0.25), red ~128
         var sMid = mat.SampleAnimation(1.0 / 48.0);
-        Assert.InRange(sMid.ViewportX, 0.49, 0.51);
+        Assert.InRange(sMid.ViewportX, -0.26, -0.24);
         Assert.InRange(sMid.ColorR, 126, 129);
+
+        // With PMaterialOverride UV scale (10x10 on earth2), box scale multiplies with override scale
+        // and offset scales proportionally with tile width instead of zooming in 10x.
+        var sOverride = mat.SampleAnimation(1.0 / 48.0, overrideUvScaleX: 10.0f, overrideUvScaleY: 10.0f);
+        Assert.InRange(sOverride.ViewportW, 0.049, 0.051);
+        Assert.InRange(sOverride.ViewportH, 0.024, 0.026);
+        Assert.InRange(sOverride.ViewportX, -0.026, -0.024);
     }
 
     [Fact]

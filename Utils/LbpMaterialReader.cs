@@ -171,7 +171,7 @@ namespace LbpArchiveToolkit.Utils
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
         public bool HasAnimation => HasUvAnimation || HasColorAnimation;
 
-        public MaterialAnimSample SampleAnimation(double timeSeconds, float fallbackUvScaleX = 1.0f, float fallbackUvScaleY = 1.0f)
+        public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             double frame = timeSeconds * DefaultFramesPerSecond;
 
@@ -196,15 +196,21 @@ namespace LbpArchiveToolkit.Utils
                     if ((mask & 8) != 0) oy = sampled.W;
                 }
 
-                float effSx = float.IsFinite(sx) && Math.Abs(sx) > 0.01f ? sx : fallbackUvScaleX;
-                float effSy = float.IsFinite(sy) && Math.Abs(sy) > 0.01f ? sy : fallbackUvScaleY;
-                effSx = float.IsFinite(effSx) && Math.Abs(effSx) > 0.01f ? Math.Abs(effSx) : 1.0f;
-                effSy = float.IsFinite(effSy) && Math.Abs(effSy) > 0.01f ? Math.Abs(effSy) : 1.0f;
+                // Combine the box's local UV scale with PMaterialOverride's planet-layer UV scale
+                // (e.g. 10x10 tiling on earth2) instead of replacing the override scale.
+                float boxSx = float.IsFinite(sx) && Math.Abs(sx) > 0.01f ? Math.Abs(sx) : 1.0f;
+                float boxSy = float.IsFinite(sy) && Math.Abs(sy) > 0.01f ? Math.Abs(sy) : 1.0f;
+                float ovSx = float.IsFinite(overrideUvScaleX) && Math.Abs(overrideUvScaleX) > 0.01f ? Math.Abs(overrideUvScaleX) : 1.0f;
+                float ovSy = float.IsFinite(overrideUvScaleY) && Math.Abs(overrideUvScaleY) > 0.01f ? Math.Abs(overrideUvScaleY) : 1.0f;
 
-                vw = 1.0 / effSx;
-                vh = 1.0 / effSy;
-                vx = float.IsFinite(ox) ? ox : 0.0;
-                vy = float.IsFinite(oy) ? oy : 0.0;
+                vw = Math.Clamp(1.0 / (boxSx * ovSx), 0.005, 10.0);
+                vh = Math.Clamp(1.0 / (boxSy * ovSy), 0.005, 10.0);
+
+                // Scale normalized tile offsets by viewport tile size so scrolling matches tiling density.
+                double offX = float.IsFinite(ox) ? ox : 0.0;
+                double offY = float.IsFinite(oy) ? oy : 0.0;
+                vx = -((offX % 1.0 + 1.0) % 1.0) * vw;
+                vy = -((offY % 1.0 + 1.0) % 1.0) * vh;
                 hasUv = true;
             }
 
