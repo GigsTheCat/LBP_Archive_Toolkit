@@ -1759,6 +1759,127 @@ public sealed class EarthViewerTests : IDisposable
         Assert.False(mat.HasAnimation);
     }
 
+    [Fact]
+    public void LbpMaterialData_DistinguishesMatteNormalMapFromReflectiveCrystal()
+    {
+        static void WriteBE32(List<byte> buf, int value)
+        {
+            buf.Add((byte)((value >> 24) & 0xFF));
+            buf.Add((byte)((value >> 16) & 0xFF));
+            buf.Add((byte)((value >> 8) & 0xFF));
+            buf.Add((byte)(value & 0xFF));
+        }
+
+        static void WriteF32(List<byte> buf, float value) =>
+            WriteBE32(buf, BitConverter.SingleToInt32Bits(value));
+
+        static void WriteEmptyAnim(List<byte> buf)
+        {
+            for (int i = 0; i < 4; i++) WriteF32(buf, 0f);
+            WriteBE32(buf, 0); // keys
+            WriteBE32(buf, 0); // name len
+            buf.Add(0);        // mask
+        }
+
+        static LbpResourceContainer BuildMaterial(int flags, float cosinePower, float reflectionBlur, float refractiveIndex, bool wireSpecAndReflect)
+        {
+            var data = new List<byte>();
+            WriteBE32(data, flags);
+            WriteF32(data, 0.5f); // alphaTestLevel
+            data.Add(0); data.Add(0); data.Add(0); // alphaLayer, alphaMode, shadowCast
+            WriteF32(data, 0.2f);
+            WriteF32(data, cosinePower);
+            WriteF32(data, reflectionBlur);
+            WriteF32(data, refractiveIndex);
+            for (int i = 0; i < 8; i++) WriteBE32(data, 0); // blobOffsets (v0x360)
+            WriteBE32(data, 0); // empty code
+
+            // Texture slot 0 = diffuse (111), slot 1 = specular (222)
+            WriteBE32(data, 0); data.Add(2); WriteBE32(data, 111);
+            WriteBE32(data, 0); data.Add(2); WriteBE32(data, 222);
+            for (int i = 2; i < 8; i++) { WriteBE32(data, 0); data.Add(0); }
+
+            WriteBE32(data, 0); // wrapS
+            WriteBE32(data, 0); // wrapT
+
+            // 2 boxes: [0] OUTPUT, [1] TEXTURE_SAMPLE (unit 1)
+            WriteBE32(data, 2);
+            // Box 0: OUTPUT
+            WriteBE32(data, 0);
+            WriteBE32(data, 8);
+            for (int p = 0; p < 8; p++) WriteBE32(data, 0);
+            for (int f = 0; f < 4; f++) WriteF32(data, 0);
+            WriteBE32(data, 0); WriteEmptyAnim(data); WriteEmptyAnim(data);
+            // Box 1: TEXTURE_SAMPLE unit 1
+            WriteBE32(data, 1);
+            WriteBE32(data, 8);
+            WriteF32(data, 1); WriteF32(data, 1); WriteF32(data, 0); WriteF32(data, 0);
+            WriteBE32(data, 0); WriteBE32(data, 1); WriteBE32(data, 0); WriteBE32(data, 0);
+            for (int f = 0; f < 4; f++) WriteF32(data, 0);
+            WriteBE32(data, 0); WriteEmptyAnim(data); WriteEmptyAnim(data);
+
+            if (wireSpecAndReflect)
+            {
+                WriteBE32(data, 2); // 2 wires (CompressionFlags == 0 -> raw big-endian i32)
+                // Wire 0: box 1 -> box 0 port 2 (SPECULAR)
+                WriteBE32(data, 1); WriteBE32(data, 0); data.Add(0); data.Add(2);
+                for (int s = 0; s < 5; s++) data.Add(0);
+                // Wire 1: box 1 -> box 0 port 6 (REFLECT)
+                WriteBE32(data, 1); WriteBE32(data, 0); data.Add(0); data.Add(6);
+                for (int s = 0; s < 5; s++) data.Add(0);
+            }
+            else
+            {
+                WriteBE32(data, 0);
+            }
+
+            WriteBE32(data, 0); // soundEnum
+            WriteBE32(data, 0); // parameterAnimations
+            return new LbpResourceContainer { RevisionHead = 0x00000360, CompressionFlags = 0, Data = [.. data] };
+        }
+
+        // Matte normal-mapped material (NORMAL_MAP = 0xC0, default gloss values) must stay matte.
+        var matte = LbpMaterialData.TryParse(BuildMaterial(0xC0, 1.0f, 1.0f, 0.01f, wireSpecAndReflect: false));
+        Assert.NotNull(matte);
+        Assert.False(matte!.IsSpecular);
+        Assert.False(matte.IsReflectiveOrGlassy);
+
+        // Reflective crystal material (low blur, high cosinePower/IOR, SPECULAR+REFLECT wired) must shine.
+        var crystal = LbpMaterialData.TryParse(BuildMaterial(0x40, 64.0f, 0.05f, 1.5f, wireSpecAndReflect: true));
+        Assert.NotNull(crystal);
+        Assert.True(crystal!.HasSpecularPort);
+        Assert.True(crystal.HasReflectPort);
+        Assert.Equal(1, crystal.SpecularTextureSlot);
+        Assert.Equal(222u, crystal.SpecularTextureRef?.Guid);
+        Assert.True(crystal.IsSpecular);
+        Assert.True(crystal.IsReflectiveOrGlassy);
+        Assert.True(crystal.ComputeSpecularPower() >= 64.0);
+        Assert.True(crystal.ComputeSpecularIntensity() > 0.8);
+        Assert.True(crystal.ComputeReflectiveSheen() > 0.15);
+
+        // BuildModelGroupUnscaled should emit Diffuse + Specular + Emissive for crystal, Diffuse-only for matte.
+        var dummyGeom = new MeshGeometry3D();
+        dummyGeom.Positions.Add(new Point3D(0, 0, 0));
+        dummyGeom.Freeze();
+
+        var matteGroup = LbpCommonMeshes.BuildModelGroupUnscaled(
+            new LbpCommonMeshes.LoadedLbpMeshAsset(
+                [new LbpCommonMeshes.LoadedMeshPrimitive(dummyGeom, dummyGeom, null, MaterialData: matte)],
+                new Point3D(0, 0, 0), 1.0, []),
+            System.Windows.Media.Colors.Gray);
+        Assert.IsType<System.Windows.Media.Media3D.DiffuseMaterial>(((GeometryModel3D)matteGroup.Children[0]).Material);
+
+        var crystalGroup = LbpCommonMeshes.BuildModelGroupUnscaled(
+            new LbpCommonMeshes.LoadedLbpMeshAsset(
+                [new LbpCommonMeshes.LoadedMeshPrimitive(dummyGeom, dummyGeom, null, MaterialData: crystal)],
+                new Point3D(0, 0, 0), 1.0, []),
+            System.Windows.Media.Colors.LightBlue);
+        var mg = Assert.IsType<MaterialGroup>(((GeometryModel3D)crystalGroup.Children[0]).Material);
+        Assert.Contains(mg.Children, m => m is DiffuseMaterial);
+        Assert.Contains(mg.Children, m => m is SpecularMaterial);
+        Assert.Contains(mg.Children, m => m is EmissiveMaterial);
+    }
+
     private static string? FindSamplePlanetsDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

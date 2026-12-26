@@ -42,7 +42,8 @@ namespace LbpArchiveToolkit.Utils
             int Region = 0,
             float UvScaleX = 1.0f,
             float UvScaleY = 1.0f,
-            LbpMaterialData? MaterialData = null);
+            LbpMaterialData? MaterialData = null,
+            DecodedStickerImage? SpecularTexture = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -101,6 +102,7 @@ namespace LbpArchiveToolkit.Utils
                     : wpfGeom;
 
                 DecodedStickerImage? diffuseTex = null;
+                DecodedStickerImage? specularTex = null;
                 LbpMaterialData? matData = null;
                 LbpResourceRef? effectiveMatRef = prim.MaterialRef;
                 float uvScaleX = 1.0f;
@@ -153,9 +155,30 @@ namespace LbpArchiveToolkit.Utils
                             if (textureMemo != null) textureMemo[texKey] = diffuseTex;
                         }
                     }
+
+                    var specRef = matData?.SpecularTextureRef;
+                    if (specRef.HasValue)
+                    {
+                        string specKey = specRef.Value.DisplayKey;
+                        if (texRef.HasValue && string.Equals(specKey, texRef.Value.DisplayKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            specularTex = diffuseTex;
+                        }
+                        else if (textureMemo != null && textureMemo.TryGetValue(specKey, out var cachedSpec))
+                        {
+                            specularTex = cachedSpec;
+                        }
+                        else
+                        {
+                            byte[]? specBytes = await AssetDownloader.FetchResourceBytesAsync(
+                                specKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+                            specularTex = specBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(specBytes) : null;
+                            if (textureMemo != null) textureMemo[specKey] = specularTex;
+                        }
+                    }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex));
             }
 
             if (loadedPrimitives.Count == 0) return null;
@@ -174,29 +197,62 @@ namespace LbpArchiveToolkit.Utils
             var group = new Model3DGroup();
             foreach (var prim in asset.Primitives)
             {
-                bool isAnimated = animatedBindings != null && prim.MaterialData?.HasAnimation == true;
+                var md = prim.MaterialData;
+                bool isAnimated = animatedBindings != null && md?.HasAnimation == true;
+                bool isGlossy = md?.IsSpecular == true;
+                bool isReflective = md?.IsReflectiveOrGlassy == true;
                 Brush brush = CreatePrimitiveBrush(prim, fallbackColor, freeze: !isAnimated);
 
                 Material mat;
-                if (isAnimated && prim.MaterialData != null)
+                if (isAnimated || isGlossy || isReflective)
                 {
                     var mg = new MaterialGroup();
                     var diffuse = new DiffuseMaterial(brush);
+                    if (!isAnimated) diffuse.Freeze();
                     mg.Children.Add(diffuse);
 
+                    if (isGlossy && md != null)
+                    {
+                        double intensity = md.ComputeSpecularIntensity();
+                        double specPower = md.ComputeSpecularPower();
+                        Brush specBrush = CreateSpecularBrush(prim, intensity, isReflective);
+                        var specMat = new SpecularMaterial(specBrush, specPower);
+                        specMat.Freeze();
+                        mg.Children.Add(specMat);
+                    }
+
                     SolidColorBrush? emissiveBrush = null;
-                    if (prim.MaterialData.HasColorAnimation)
+                    if (isAnimated && md?.HasColorAnimation == true)
                     {
                         emissiveBrush = new SolidColorBrush(Colors.Black);
                         mg.Children.Add(new EmissiveMaterial(emissiveBrush));
                     }
+                    else if (isReflective && md != null)
+                    {
+                        // Subtle icy/crystalline sheen so facets stay bright instead of matte grey in WPF D3D9.
+                        double sheen = md.ComputeReflectiveSheen();
+                        var sheenColor = Color.FromRgb(
+                            (byte)Math.Clamp((int)Math.Round(sheen * 215.0), 0, 255),
+                            (byte)Math.Clamp((int)Math.Round(sheen * 235.0), 0, 255),
+                            (byte)Math.Clamp((int)Math.Round(sheen * 255.0), 0, 255));
+                        var emBrush = new SolidColorBrush(sheenColor);
+                        emBrush.Freeze();
+                        mg.Children.Add(new EmissiveMaterial(emBrush));
+                    }
 
-                    animatedBindings!.Add(new AnimatedMaterialBinding(
-                        brush as ImageBrush,
-                        emissiveBrush,
-                        prim.MaterialData,
-                        prim.UvScaleX,
-                        prim.UvScaleY));
+                    if (isAnimated && md != null)
+                    {
+                        animatedBindings!.Add(new AnimatedMaterialBinding(
+                            brush as ImageBrush,
+                            emissiveBrush,
+                            md,
+                            prim.UvScaleX,
+                            prim.UvScaleY));
+                    }
+                    else
+                    {
+                        mg.Freeze();
+                    }
                     mat = mg;
                 }
                 else
@@ -210,6 +266,32 @@ namespace LbpArchiveToolkit.Utils
                 group.Children.Add(model);
             }
             return group;
+        }
+
+        private static Brush CreateSpecularBrush(LoadedMeshPrimitive prim, double intensity, bool icyTint)
+        {
+            if (prim.SpecularTexture.HasValue && prim.SpecularTexture.Value.Width > 0 && prim.SpecularTexture.Value.Height > 0)
+            {
+                var tex = prim.SpecularTexture.Value;
+                var bmp = BitmapSource.Create(tex.Width, tex.Height, 96, 96, PixelFormats.Bgra32, null, tex.BgraPixels, tex.Width * 4);
+                bmp.Freeze();
+                var ib = new ImageBrush(bmp)
+                {
+                    TileMode = TileMode.Tile,
+                    ViewportUnits = BrushMappingMode.Absolute,
+                    Viewport = new System.Windows.Rect(0, 0, 1.0 / Math.Max(0.05, Math.Abs(prim.UvScaleX)), 1.0 / Math.Max(0.05, Math.Abs(prim.UvScaleY))),
+                    Opacity = Math.Clamp(intensity, 0.25, 1.0)
+                };
+                ib.Freeze();
+                return ib;
+            }
+
+            byte r = (byte)Math.Clamp((int)Math.Round(intensity * (icyTint ? 225.0 : 255.0)), 0, 255);
+            byte g = (byte)Math.Clamp((int)Math.Round(intensity * (icyTint ? 242.0 : 250.0)), 0, 255);
+            byte b = (byte)Math.Clamp((int)Math.Round(intensity * 255.0), 0, 255);
+            var sb = new SolidColorBrush(Color.FromRgb(r, g, b));
+            sb.Freeze();
+            return sb;
         }
 
         /// <summary>

@@ -67,13 +67,33 @@ namespace LbpArchiveToolkit.Utils
     /// </summary>
     public sealed class LbpMaterialData
     {
+        private const int BoxTypeOutput = 0;
         private const int BoxTypeTextureSample = 1;
         private const int BoxTypeColor = 3;
+        private const int BrdfPortOpacity = 1;
+        private const int BrdfPortSpecular = 2;
+        private const int BrdfPortSelfIllumination = 4;
+        private const int BrdfPortReflect = 6;
+        private const int GfxFlagSpecular = 0x40;
         private const double DefaultFramesPerSecond = 24.0;
 
         public int Flags { get; init; }
         public float AlphaTestLevel { get; init; } = 0.5f;
+        public byte AlphaLayer { get; init; }
         public byte AlphaMode { get; init; }
+        public float BumpLevel { get; init; } = 0.2f;
+        public float CosinePower { get; init; } = 1.0f;
+        public float ReflectionBlur { get; init; } = 1.0f;
+        public float RefractiveIndex { get; init; } = 0.01f;
+        public float FresnelFalloffPower { get; init; } = 1.0f;
+        public float FresnelMultiplier { get; init; } = 1.0f;
+        public float FresnelOffset { get; init; }
+        public float FresnelShift { get; init; }
+        public bool HasOpacityPort { get; init; }
+        public bool HasSpecularPort { get; init; }
+        public bool HasSelfIlluminationPort { get; init; }
+        public bool HasReflectPort { get; init; }
+        public int SpecularTextureSlot { get; init; } = -1;
         public LbpResourceRef?[] Textures { get; init; } = new LbpResourceRef?[8];
         public List<MaterialTextureBoxInfo> TextureBoxes { get; init; } = [];
         public List<MaterialParamAnim> ColorAnimations { get; init; } = [];
@@ -81,6 +101,54 @@ namespace LbpArchiveToolkit.Utils
 
         public LbpResourceRef? PrimaryTextureRef =>
             Textures.FirstOrDefault(t => t.HasValue);
+
+        public LbpResourceRef? SpecularTextureRef =>
+            SpecularTextureSlot >= 0 && SpecularTextureSlot < Textures.Length
+                ? Textures[SpecularTextureSlot]
+                : null;
+
+        // Avoid turning matte NORMAL_MAP (0x80 | 0x40) fabrics/cardboard shiny by requiring
+        // either a wired specular/reflect port, refraction, or tuned gloss parameters.
+        public bool IsSpecular =>
+            HasSpecularPort ||
+            HasReflectPort ||
+            RefractiveIndex > 0.25f ||
+            ((Flags & GfxFlagSpecular) != 0 && (ReflectionBlur < 0.85f || CosinePower > 2.5f)) ||
+            (ReflectionBlur < 0.7f && CosinePower > 4.0f);
+
+        public bool IsReflectiveOrGlassy =>
+            HasReflectPort ||
+            RefractiveIndex > 0.25f ||
+            (ReflectionBlur < 0.35f && CosinePower >= 8.0f);
+
+        public double ComputeSpecularPower()
+        {
+            if (!float.IsFinite(CosinePower) || CosinePower <= 0f)
+                return IsReflectiveOrGlassy ? 48.0 : 20.0;
+
+            double fromBlur = IsReflectiveOrGlassy ? (1.0 - Math.Clamp(ReflectionBlur, 0f, 1f)) * 40.0 : 0.0;
+            return Math.Clamp(Math.Max(CosinePower * 1.1, 14.0 + fromBlur), 8.0, 96.0);
+        }
+
+        public double ComputeSpecularIntensity()
+        {
+            if (!IsSpecular) return 0.0;
+
+            double gloss = 1.0 - Math.Clamp(float.IsFinite(ReflectionBlur) ? ReflectionBlur : 1.0f, 0f, 1f);
+            double iorBoost = RefractiveIndex > 0.25f ? Math.Clamp((RefractiveIndex - 0.25) * 0.28, 0.0, 0.35) : 0.0;
+            double reflectBoost = HasReflectPort ? 0.30 : 0.0;
+            double specBoost = HasSpecularPort ? 0.18 : 0.0;
+            return Math.Clamp(0.28 + gloss * 0.48 + iorBoost + reflectBoost + specBoost, 0.25, 1.0);
+        }
+
+        public double ComputeReflectiveSheen()
+        {
+            if (!IsReflectiveOrGlassy) return 0.0;
+            double gloss = 1.0 - Math.Clamp(float.IsFinite(ReflectionBlur) ? ReflectionBlur : 1.0f, 0f, 1f);
+            double iorBoost = RefractiveIndex > 0.25f ? Math.Clamp(RefractiveIndex * 0.06, 0.0, 0.12) : 0.0;
+            double fresnelBoost = Math.Clamp(FresnelMultiplier, 0f, 2f) * 0.04;
+            return Math.Clamp(0.10 + gloss * 0.14 + iorBoost + fresnelBoost, 0.08, 0.28);
+        }
 
         public int PrimaryTextureSlot =>
             Array.FindIndex(Textures, t => t.HasValue);
@@ -175,20 +243,21 @@ namespace LbpArchiveToolkit.Utils
 
                 int flags = r.ReadI32();
                 float alphaTestLevel = r.ReadF32();
-                _ = r.ReadByte(); // alphaLayer
+                byte alphaLayer = r.ReadByte();
                 byte alphaMode = version >= 0x2fa ? r.ReadByte() : (byte)0;
                 _ = r.ReadByte(); // shadowCastMode
-                _ = r.ReadF32();  // bumpLevel
-                _ = r.ReadF32();  // cosinePower
-                _ = r.ReadF32();  // reflectionBlur
-                _ = r.ReadF32();  // refractiveIndex
+                float bumpLevel = r.ReadF32();
+                float cosinePower = r.ReadF32();
+                float reflectionBlur = r.ReadF32();
+                float refractiveIndex = r.ReadF32();
 
+                float fresnelFalloff = 1.0f, fresnelMult = 1.0f, fresnelOffset = 0.0f, fresnelShift = 0.0f;
                 if (subVersion >= 0x13a) // FRESNEL
                 {
-                    _ = r.ReadF32(); // refractiveFresnelFalloffPower
-                    _ = r.ReadF32(); // refractiveFresnelMultiplier
-                    _ = r.ReadF32(); // refractiveFresnelOffset
-                    _ = r.ReadF32(); // refractiveFresnelShift
+                    fresnelFalloff = r.ReadF32();
+                    fresnelMult = r.ReadF32();
+                    fresnelOffset = r.ReadF32();
+                    fresnelShift = r.ReadF32();
                     if (subVersion >= 0x16b) // FUZZ
                     {
                         _ = r.ReadByte(); // fuzzLengthAndRefractiveFlag
@@ -212,6 +281,11 @@ namespace LbpArchiveToolkit.Utils
                 var textureBoxes = new List<MaterialTextureBoxInfo>();
                 var colorAnimations = new List<MaterialParamAnim>();
                 var parameterAnimations = new List<MaterialParamAnim>();
+                bool hasOpacityPort = false;
+                bool hasSpecularPort = false;
+                bool hasSelfIlluminationPort = false;
+                bool hasReflectPort = false;
+                int specularTextureSlot = -1;
 
                 // Parse node graph and parameter animations best-effort so static textures stay
                 // intact even if an exotic material revision diverges after the texture slots.
@@ -224,11 +298,16 @@ namespace LbpArchiveToolkit.Utils
                     int boxCount = r.ReadI32();
                     if (boxCount >= 0 && boxCount <= 512)
                     {
+                        var boxTypes = new int[boxCount];
+                        var boxTexUnits = new int[boxCount];
+                        Array.Fill(boxTexUnits, -1);
+
                         Span<int> prm = stackalloc int[8];
                         for (int i = 0; i < boxCount; i++)
                         {
                             prm.Clear();
                             int boxType = r.ReadI32();
+                            boxTypes[i] = boxType;
                             if (version < 0x2a4)
                             {
                                 for (int p = 0; p < 6; p++) prm[p] = r.ReadI32();
@@ -253,6 +332,7 @@ namespace LbpArchiveToolkit.Utils
 
                             if (boxType == BoxTypeTextureSample)
                             {
+                                boxTexUnits[i] = prm[5];
                                 float sx, sy, ox, oy;
                                 if (subType == 0)
                                 {
@@ -295,11 +375,26 @@ namespace LbpArchiveToolkit.Utils
                         {
                             for (int i = 0; i < wireCount; i++)
                             {
-                                _ = r.ReadS32(); // boxFrom
-                                _ = r.ReadS32(); // boxTo
+                                int boxFrom = r.ReadS32();
+                                int boxTo = r.ReadS32();
                                 _ = r.ReadByte(); // portFrom
-                                _ = r.ReadByte(); // portTo
+                                byte portTo = r.ReadByte();
                                 r.Position += 5;  // swizzle[5]
+
+                                if (boxTo >= 0 && boxTo < boxCount && boxTypes[boxTo] == BoxTypeOutput)
+                                {
+                                    switch (portTo)
+                                    {
+                                        case BrdfPortOpacity: hasOpacityPort = true; break;
+                                        case BrdfPortSpecular:
+                                            hasSpecularPort = true;
+                                            if (boxFrom >= 0 && boxFrom < boxCount && boxTexUnits[boxFrom] >= 0)
+                                                specularTextureSlot = boxTexUnits[boxFrom];
+                                            break;
+                                        case BrdfPortSelfIllumination: hasSelfIlluminationPort = true; break;
+                                        case BrdfPortReflect: hasReflectPort = true; break;
+                                    }
+                                }
                             }
 
                             if (version >= 0x15b)
@@ -322,14 +417,28 @@ namespace LbpArchiveToolkit.Utils
                 }
                 catch
                 {
-                    // Keep textures parsed above; animations are optional.
+                    // Keep textures parsed above; graph/animations are optional.
                 }
 
                 return new LbpMaterialData
                 {
                     Flags = flags,
                     AlphaTestLevel = alphaTestLevel,
+                    AlphaLayer = alphaLayer,
                     AlphaMode = alphaMode,
+                    BumpLevel = bumpLevel,
+                    CosinePower = cosinePower,
+                    ReflectionBlur = reflectionBlur,
+                    RefractiveIndex = refractiveIndex,
+                    FresnelFalloffPower = fresnelFalloff,
+                    FresnelMultiplier = fresnelMult,
+                    FresnelOffset = fresnelOffset,
+                    FresnelShift = fresnelShift,
+                    HasOpacityPort = hasOpacityPort,
+                    HasSpecularPort = hasSpecularPort,
+                    HasSelfIlluminationPort = hasSelfIlluminationPort,
+                    HasReflectPort = hasReflectPort,
+                    SpecularTextureSlot = specularTextureSlot,
                     Textures = textures,
                     TextureBoxes = textureBoxes,
                     ColorAnimations = colorAnimations,
