@@ -504,6 +504,134 @@ namespace LbpArchiveToolkit.Services
             return (items, hasMore);
         }
 
+        public virtual async Task<CreatorEarthData> GetCreatorEarthDataAsync(string npHandle, CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(npHandle))
+                return new CreatorEarthData { User = new EarthUserInfo { NpHandle = npHandle ?? string.Empty } };
+
+            if (!File.Exists(_connManager.DbPath))
+                throw new FileNotFoundException($"Could not find '{_connManager.DbPath}'");
+
+            await Task.Run(() => _connManager.EnsureSchemaResolved(), token).ConfigureAwait(false);
+
+            if (ConfigManager.LoadDbIntoRam)
+            {
+                await _connManager.EnsureRamDbLoadedAsync(null, token).ConfigureAwait(false);
+            }
+
+            using var conn = await _connManager.OpenConnectionAsync(token).ConfigureAwait(false);
+
+            var userInfo = new EarthUserInfo { NpHandle = npHandle };
+            if (Schema.HasUserTable)
+            {
+                string userSql =
+                    $"SELECT npHandle, {Schema.UserColIcon}, {Schema.UserColHeartCount}, " +
+                    $"{Schema.UserColLbp1UsedSlots}, {Schema.UserColLbp2UsedSlots}, {Schema.UserColLbp3UsedSlots}, " +
+                    $"{Schema.UserColLocationX}, {Schema.UserColLocationY}, {Schema.UserColPlanets}, {Schema.UserColCommentsEnabled} " +
+                    "FROM user WHERE npHandle = @handle COLLATE NOCASE LIMIT 1";
+
+                using var userCmd = new SqliteCommand(userSql, conn);
+                userCmd.Parameters.AddWithValue("@handle", npHandle);
+
+                using var ur = await userCmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+                if (await ur.ReadAsync(token).ConfigureAwait(false))
+                {
+                    bool hasUserLoc = Schema.UserColLocationX != "NULL" && Schema.UserColLocationY != "NULL" && !ur.IsDBNull(6) && !ur.IsDBNull(7);
+                    userInfo = new EarthUserInfo
+                    {
+                        NpHandle = ur.IsDBNull(0) ? npHandle : ur.GetString(0),
+                        IconHash = ur.IsDBNull(1) ? string.Empty : DatabaseQueryBuilder.GetHashString(ur.GetValue(1)),
+                        HeartCount = ur.IsDBNull(2) ? 0 : ur.GetInt64(2),
+                        Lbp1UsedSlots = ur.IsDBNull(3) ? 0 : ur.GetInt32(3),
+                        Lbp2UsedSlots = ur.IsDBNull(4) ? 0 : ur.GetInt32(4),
+                        Lbp3UsedSlots = ur.IsDBNull(5) ? 0 : ur.GetInt32(5),
+                        LocationX = hasUserLoc ? ReadUInt16Safe(ur, 6) : (ushort)0,
+                        LocationY = hasUserLoc ? ReadUInt16Safe(ur, 7) : (ushort)0,
+                        HasLocation = hasUserLoc,
+                        PlanetsResourceRef = ur.IsDBNull(8) ? string.Empty : DatabaseQueryBuilder.GetHashString(ur.GetValue(8)),
+                        CommentsEnabled = !ur.IsDBNull(9) && ur.GetBoolean(9)
+                    };
+                }
+            }
+
+            var slots = new List<EarthSlotItem>();
+            bool hasSlotLocCols = Schema.ColLocationX != "NULL" && Schema.ColLocationY != "NULL";
+
+            var queryBuilder = new StringBuilder();
+            DatabaseQueryBuilder.AppendLevelSelectColumns(queryBuilder, Schema, "");
+            queryBuilder.Append(", ")
+                        .Append(Schema.ColLocationX).Append(", ")
+                        .Append(Schema.ColLocationY).Append(", ")
+                        .Append(Schema.ColIsAdventurePlanet).Append(", ")
+                        .Append(Schema.ColBackground).Append(", ")
+                        .Append(Schema.ColDesc)
+                        .Append(" FROM slot WHERE npHandle = @handle COLLATE NOCASE");
+
+            if (Schema.ColHeart != "NULL")
+                queryBuilder.Append($" ORDER BY {Schema.ColHeart} DESC");
+
+            using var cmd = new SqliteCommand(queryBuilder.ToString(), conn);
+            cmd.Parameters.AddWithValue("@handle", npHandle);
+
+            var creatorCache = new Dictionary<string, string>();
+            var dateCache = new DatabaseQueryBuilder.DateCache();
+            var nameCache = new Dictionary<string, string>();
+
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                long id = reader.GetInt64(0);
+                var level = DatabaseQueryBuilder.ReadLevelItem(reader, id, null, null, null, creatorCache, dateCache, nameCache);
+
+                // Populate hash, icon, and description eagerly so badges load without extra DB round-trips.
+                level.Hash = reader.IsDBNull(9) ? string.Empty : DatabaseQueryBuilder.GetHashString(reader.GetValue(9));
+                level.IconHash = reader.IsDBNull(10) ? string.Empty : DatabaseQueryBuilder.GetHashString(reader.GetValue(10));
+                level.Description = reader.IsDBNull(23) ? string.Empty : reader.GetString(23);
+
+                bool hasLoc = hasSlotLocCols && !reader.IsDBNull(19) && !reader.IsDBNull(20);
+                ushort locX = hasLoc ? ReadUInt16Safe(reader, 19) : (ushort)0;
+                ushort locY = hasLoc ? ReadUInt16Safe(reader, 20) : (ushort)0;
+                bool isAdventure = !reader.IsDBNull(21) && reader.GetBoolean(21);
+                uint bgGuid = reader.IsDBNull(22) ? 0u : unchecked((uint)reader.GetInt64(22));
+
+                int gameVer = level.Game switch
+                {
+                    "LBP1" => 1,
+                    "LBP2" => 2,
+                    "LBP3" => 3,
+                    _ => 0
+                };
+
+                slots.Add(new EarthSlotItem
+                {
+                    Level = level,
+                    LocationX = locX,
+                    LocationY = locY,
+                    HasLocation = hasLoc,
+                    IsAdventurePlanet = isAdventure,
+                    BackgroundGuid = bgGuid,
+                    GameVersion = gameVer
+                });
+            }
+
+            return new CreatorEarthData
+            {
+                User = userInfo,
+                Slots = slots,
+                HasUserTable = Schema.HasUserTable,
+                HasUserLocationColumns = Schema.UserColLocationX != "NULL" && Schema.UserColLocationY != "NULL",
+                HasPlanetsColumn = Schema.UserColPlanets != "NULL",
+                HasSlotLocationColumns = hasSlotLocCols
+            };
+        }
+
+        private static ushort ReadUInt16Safe(SqliteDataReader reader, int ordinal)
+        {
+            long raw = reader.GetInt64(ordinal);
+            if (raw < 0) return unchecked((ushort)(short)Math.Clamp(raw, short.MinValue, short.MaxValue));
+            return (ushort)Math.Min(raw, ushort.MaxValue);
+        }
+
         public Task<HashSet<string>> GetGenresAsync() =>
             Task.FromResult(new HashSet<string>(DatabaseQueryBuilder.ActualGenres));
 

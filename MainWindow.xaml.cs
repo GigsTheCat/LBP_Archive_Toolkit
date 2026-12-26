@@ -401,6 +401,11 @@ namespace LbpArchiveToolkit
         public void OpenBackupManager() => new BackupManagerWindow(this) { Owner = this }.ShowDialog();
         public void OpenHeartedLevels() => new HeartedLevelsWindow(this) { Owner = this }.ShowDialog();
         public void OpenHeartedCreators() => new HeartedCreatorsWindow(this) { Owner = this }.ShowDialog();
+        public void OpenCreatorEarth(string npHandle)
+        {
+            if (string.IsNullOrWhiteSpace(npHandle)) return;
+            new EarthViewerWindow(npHandle, this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
+        }
         public void OpenPlaylists() => new PlaylistsWindow(this) { Owner = this }.ShowDialog();
         public void ShowAddToPlaylistDialog(LevelItem level) => new AddToPlaylistDialog(level, this) { Owner = this }.ShowDialog();
         public void OpenDownloads() => new DownloadsWindow(this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();

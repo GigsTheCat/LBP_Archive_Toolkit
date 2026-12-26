@@ -63,6 +63,7 @@ namespace LbpArchiveToolkit.ViewModels
         void OpenBackupManager();
         void OpenHeartedLevels();
         void OpenHeartedCreators();
+        void OpenCreatorEarth(string npHandle) { }
         void OpenPlaylists();
         void ShowAddToPlaylistDialog(LevelItem level);
         void OpenDownloads();

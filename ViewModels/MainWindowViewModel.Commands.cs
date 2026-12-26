@@ -28,6 +28,7 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand ShowObjectUsagesCommand { get; private set; } = null!;
         
         public ICommand SearchCreatorCommand { get; private set; } = null!;
+        public ICommand OpenCreatorEarthCommand { get; private set; } = null!;
         public ICommand HeartUserCommand { get; private set; } = null!;
         public ICommand ViewUserLevelsCommand { get; private set; } = null!;
         public ICommand ViewUserContributionsCommand { get; private set; } = null!;
@@ -56,6 +57,7 @@ namespace LbpArchiveToolkit.ViewModels
             (ShowContributorsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ShowObjectUsagesCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (SearchCreatorCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (OpenCreatorEarthCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (HeartUserCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
@@ -215,6 +217,28 @@ namespace LbpArchiveToolkit.ViewModels
                     InitiateUserSearch(level.Creator ?? "");
                 }
             }, param => !IsExtracting && param is LevelItem l && !string.IsNullOrEmpty(l.Creator));
+
+            OpenCreatorEarthCommand = new RelayCommand(param =>
+            {
+                string? handle = param switch
+                {
+                    LevelItem l => l.Creator,
+                    UserItem u => u.NpHandle,
+                    string s => s,
+                    _ => SelectedUser?.NpHandle
+                };
+                if (!string.IsNullOrWhiteSpace(handle))
+                {
+                    _viewService.OpenCreatorEarth(handle);
+                    RefreshHeartStates();
+                }
+            }, param => !IsExtracting && param switch
+            {
+                LevelItem l => !string.IsNullOrEmpty(l.Creator),
+                UserItem u => !string.IsNullOrEmpty(u.NpHandle),
+                string s => !string.IsNullOrWhiteSpace(s),
+                _ => SelectedUser != null
+            });
 
             HeartUserCommand = new AsyncRelayCommand(param =>
             {

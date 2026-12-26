@@ -250,6 +250,7 @@
                                                     <TextBlock.ContextMenu>
                                                         <ContextMenu>
                                                             <MenuItem Header="Search Creator" Command="{Binding PlacementTarget.Tag.SearchCreatorCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
+                                                            <MenuItem Header="View Earth (3D)" Command="{Binding PlacementTarget.Tag.OpenCreatorEarthCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
                                                             <MenuItem x:Name="MenuSearchContributions" Header="Search Contributions" Command="{Binding PlacementTarget.Tag.ViewUserContributionsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
                                                             <MenuItem x:Name="MenuSearchObjects" Header="Search Objects By" Command="{Binding PlacementTarget.Tag.ViewUserObjectsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
                                                             <MenuItem x:Name="MenuHeartCreator" Header="Heart Creator" Command="{Binding PlacementTarget.Tag.HeartUserCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
@@ -301,7 +302,13 @@
                                     <DataGridTemplateColumn Header="CREATOR" Width="*" SortMemberPath="NpHandle">
                                         <DataGridTemplateColumn.CellTemplate>
                                             <DataTemplate>
-                                                <TextBlock Text="{Binding NpHandle}" Style="{StaticResource DataGridTextCenterStyle}" utils:CreatorPreviewBehavior.CreatorName="{Binding NpHandle}"/>
+                                                <TextBlock Text="{Binding NpHandle}" Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}" Style="{StaticResource DataGridTextCenterStyle}" utils:CreatorPreviewBehavior.CreatorName="{Binding NpHandle}">
+                                                    <TextBlock.ContextMenu>
+                                                        <ContextMenu>
+                                                            <MenuItem Header="View Earth (3D)" Command="{Binding PlacementTarget.Tag.OpenCreatorEarthCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding}" />
+                                                        </ContextMenu>
+                                                    </TextBlock.ContextMenu>
+                                                </TextBlock>
                                             </DataTemplate>
                                         </DataGridTemplateColumn.CellTemplate>
                                     </DataGridTemplateColumn>
@@ -355,6 +362,7 @@
                                         <TextBlock.ContextMenu>
                                             <ContextMenu>
                                                 <MenuItem Header="Search Creator" Command="{Binding PlacementTarget.Tag.SearchCreatorCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding PlacementTarget.Tag.SelectedLevel, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <MenuItem Header="View Earth (3D)" Command="{Binding PlacementTarget.Tag.OpenCreatorEarthCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding PlacementTarget.Tag.SelectedLevel, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <MenuItem x:Name="MenuSearchContributions" Header="Search Contributions" Command="{Binding PlacementTarget.Tag.ViewUserContributionsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding PlacementTarget.Tag.SelectedLevel, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <MenuItem x:Name="MenuSearchObjects" Header="Search Objects By" Command="{Binding PlacementTarget.Tag.ViewUserObjectsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding PlacementTarget.Tag.SelectedLevel, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <MenuItem x:Name="MenuHeartCreator" Header="Heart Creator" Command="{Binding PlacementTarget.Tag.HeartUserCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" CommandParameter="{Binding PlacementTarget.Tag.SelectedLevel, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
@@ -470,6 +478,7 @@
 
                                 <StackPanel Grid.Row="3" VerticalAlignment="Bottom">
                                     <Button Content="{Binding UserHeartButtonText}" Command="{Binding HeartUserCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnSecondary}" />
+                                    <Button Content="VIEW EARTH (3D)" Command="{Binding OpenCreatorEarthCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button Content="VIEW CREATOR'S LEVELS" Command="{Binding ViewUserLevelsCommand}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button Content="VIEW CONTRIBUTIONS" Command="{Binding ViewUserContributionsCommand}" Visibility="{Binding IsContributorsVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />
                                     <Button Content="VIEW OBJECTS BY" Command="{Binding ViewUserObjectsCommand}" Visibility="{Binding IsObjectContributorsVisible, Converter={StaticResource BoolToVis}}" Margin="0,0,0,6" Padding="12,6" FontSize="12" Style="{DynamicResource BtnActionBlue}" />

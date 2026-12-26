@@ -1,0 +1,1172 @@
+using LbpArchiveToolkit.Configuration;
+using LbpArchiveToolkit.Models;
+using LbpArchiveToolkit.Services;
+using LbpArchiveToolkit.Utils;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace LbpArchiveToolkit.ViewModels
+{
+    public sealed class EarthViewerViewModel : ViewModelBase
+    {
+        private const int PlanetTexWidth = 768;
+        private const int PlanetTexHeight = 384;
+
+        private readonly IViewService _viewService;
+        private readonly string _creatorHandle;
+        private readonly CancellationTokenSource _lifetimeCts = new();
+        private CancellationTokenSource? _iconLoadCts;
+        private CancellationTokenSource? _stickerLoadCts;
+        private CancellationTokenSource? _avatarLoadCts;
+        private bool _isCleanedUp;
+        private bool _hasAutoSelectedProjection;
+
+        public sealed record LoadedEarthDecoration(
+            PlanetDecorationInfo Info,
+            LbpCommonMeshes.LoadedLbpMeshAsset Asset);
+
+        private byte[]? _basePlanetBgra;
+        private BitmapSource? _basePlanetBitmap;
+        private BitmapSource? _stickeredPlanetBitmap;
+        // Single reference swap so background planet loads never tear against Export Planet clicks.
+        private volatile Tuple<string, byte[]>? _cachedPlanetEntry;
+        private List<LoadedEarthDecoration> _loadedDecorations = [];
+        private LbpCommonMeshes.LoadedLbpMeshAsset? _levelBadgeAsset;
+        private LbpCommonMeshes.LoadedLbpMeshAsset? _adventureBadgeAsset;
+        private LbpCommonMeshes.LoadedLbpMeshAsset? _realEarthAsset;
+        private LbpCommonMeshes.LoadedLbpMeshAsset? _realMoonAsset;
+        private BitmapSource? _layeredPlanetBitmap;
+        private BitmapSource? _layeredStickeredPlanetBitmap;
+        private BitmapSource? _stickerOverlayBitmap;
+        private PlanetLevelData? _planetLevelData;
+
+        public IReadOnlyList<LoadedEarthDecoration> LoadedDecorations => _loadedDecorations;
+        public LbpCommonMeshes.LoadedLbpMeshAsset? LevelBadgeAsset => _levelBadgeAsset;
+        public LbpCommonMeshes.LoadedLbpMeshAsset? AdventureBadgeAsset => _adventureBadgeAsset;
+        public LbpCommonMeshes.LoadedLbpMeshAsset? RealEarthAsset => _realEarthAsset;
+        public LbpCommonMeshes.LoadedLbpMeshAsset? RealMoonAsset => _realMoonAsset;
+        public BitmapSource? StickerOverlayBitmap => _stickerOverlayBitmap;
+        public PlanetLevelData? PlanetLevelData => _planetLevelData;
+        public PlanetBackdropData? PlanetBackdrop => _planetLevelData?.Backdrop;
+
+        public ImageSource? CreatorAvatarSource
+        {
+            get => field;
+            private set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    OnPropertyChanged(nameof(HasCreatorAvatar));
+                    AvatarUpdated?.Invoke();
+                }
+            }
+        }
+
+        public bool HasCreatorAvatar => CreatorAvatarSource != null;
+
+        public bool ShowAvatar
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    AvatarUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        public bool UsePlanetLighting
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    LightingUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        private CreatorEarthData? _earthData;
+        private List<EarthSlotItem> _allSlots = [];
+
+        public string CreatorHandle => _creatorHandle;
+        public string WindowTitle => $"Earth Viewer — {_creatorHandle}";
+
+        public EarthUserInfo? UserInfo
+        {
+            get => field;
+            private set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    OnPropertyChanged(nameof(UserStatsText));
+                    OnPropertyChanged(nameof(PlanetsArchiveStatusText));
+                    OnPropertyChanged(nameof(UserLocationText));
+                    OnPropertyChanged(nameof(HasPlanetsResource));
+                    InvalidateCommands();
+                }
+            }
+        }
+
+        public string UserStatsText
+        {
+            get
+            {
+                if (UserInfo == null) return $"{_allSlots.Count:N0} archived level(s)";
+                return $"{UserInfo.HeartCount:N0} ♥  ·  {_allSlots.Count:N0} archived  ·  LBP1: {UserInfo.Lbp1UsedSlots}  LBP2: {UserInfo.Lbp2UsedSlots}  LBP3: {UserInfo.Lbp3UsedSlots}";
+            }
+        }
+
+        public string UserLocationText =>
+            UserInfo != null && UserInfo.HasLocation
+                ? $"Earth Coords: ({UserInfo.LocationX}, {UserInfo.LocationY})"
+                : "Earth Coords: N/A";
+
+        public string PlanetsArchiveStatusText
+        {
+            get => field;
+            private set => SetProperty(ref field, value);
+        } = "Checking planet stickers...";
+
+        public bool ShowStickers
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    PushCurrentPlanetTexture();
+                    StickerOverlayUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        public bool ShowLayers
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    PushCurrentPlanetTexture();
+                    GlobeModelUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        public bool ShowMoon
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    MoonModelUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        public bool ShowDecorations
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    DecorationsUpdated?.Invoke();
+                }
+            }
+        } = true;
+
+        public bool UseAuthenticBadges
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    PositionsInvalidated?.Invoke();
+                }
+            }
+        } = GameDataService.IsConfigured;
+
+        public BulkObservableCollection<EarthSlotItem> VisibleSlots { get; } = new();
+
+        public EarthSlotItem? SelectedSlot
+        {
+            get => field;
+            set
+            {
+                var previous = field;
+                if (SetProperty(ref field, value))
+                {
+                    if (previous != null) previous.IsSelected = false;
+                    if (value != null) value.IsSelected = true;
+
+                    OnPropertyChanged(nameof(HasSelectedSlot));
+                    OnPropertyChanged(nameof(SelectedLevelDescription));
+                    OnPropertyChanged(nameof(SelectedIconStatusText));
+                    OnPropertyChanged(nameof(SelectedIconScale));
+                    OnPropertyChanged(nameof(SelectedIsHearted));
+                    OnPropertyChanged(nameof(HeartLevelButtonText));
+                    InvalidateCommands();
+                    SelectionChanged?.Invoke(value);
+                }
+            }
+        }
+
+        public bool HasSelectedSlot => SelectedSlot != null;
+        public bool HasPlanetsResource => UserInfo?.HasPlanetsResource == true;
+
+        public string SelectedLevelDescription =>
+            SelectedSlot == null
+                ? string.Empty
+                : (string.IsNullOrWhiteSpace(SelectedSlot.Level.Description)
+                    ? "No description provided."
+                    : SelectedSlot.Level.Description);
+
+        public string SelectedIconStatusText =>
+            SelectedSlot == null
+                ? "Click a badge\non the Earth"
+                : (SelectedSlot.IconSource != null ? string.Empty : "No icon\navailable");
+
+        public double SelectedIconScale =>
+            SelectedSlot?.Level.IsSubLevel == true ? 0.85 : 1.0;
+
+        public bool SelectedIsHearted =>
+            SelectedSlot != null && HeartedLevelsManager.IsHearted(SelectedSlot.Level.Id);
+
+        public string HeartLevelButtonText =>
+            SelectedIsHearted ? "♡ UNHEART LEVEL" : "♥ HEART LEVEL";
+
+        public bool IsLoading
+        {
+            get => field;
+            private set => SetProperty(ref field, value);
+        }
+
+        public string StatusText
+        {
+            get => field;
+            set => SetProperty(ref field, value);
+        } = "Loading creator Earth...";
+
+        public string FilterText
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                    ApplyFilters();
+            }
+        } = string.Empty;
+
+        public int GameFilterIndex
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                    ApplyFilters();
+            }
+        } = 0; // 0=All, 1=LBP1, 2=LBP2, 3=LBP3
+
+        public bool ShowSubLevels
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                    ApplyFilters();
+            }
+        } = true;
+
+        public int ProjectionModeIndex
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    OnPropertyChanged(nameof(ProjectionMode));
+                    PositionsInvalidated?.Invoke();
+                }
+            }
+        } = 0;
+
+        public EarthProjectionMode ProjectionMode => ProjectionModeIndex switch
+        {
+            1 => EarthProjectionMode.SignedInt16,
+            2 => EarthProjectionMode.CraterRing,
+            _ => EarthProjectionMode.SphericalUInt16
+        };
+
+        public bool AutoRotate
+        {
+            get => field;
+            set => SetProperty(ref field, value);
+        } = true;
+
+        public bool ShowPins
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                    PositionsInvalidated?.Invoke();
+            }
+        } = true;
+
+        public ICommand RefreshCommand { get; }
+        public ICommand ExportPlanetCommand { get; }
+        public ICommand ViewCreatorLevelsCommand { get; }
+        public ICommand CopyLevelIdCommand { get; }
+        public ICommand CopyHashCommand { get; }
+        public ICommand HeartLevelCommand { get; }
+        public ICommand ExtractLevelCommand { get; }
+        public ICommand CloseCommand { get; }
+
+        public event Action? PositionsInvalidated;
+        public event Action<EarthSlotItem>? IconUpdated;
+        public event Action<BitmapSource>? PlanetTextureUpdated;
+        public event Action? GlobeModelUpdated;
+        public event Action? StickerOverlayUpdated;
+        public event Action? MoonModelUpdated;
+        public event Action? DecorationsUpdated;
+        public event Action? AvatarUpdated;
+        public event Action? LightingUpdated;
+        public event Action<EarthSlotItem?>? SelectionChanged;
+        public event Action? RequestClose;
+
+        public EarthViewerViewModel(string creatorHandle, IViewService viewService) : base(viewService)
+        {
+            _creatorHandle = creatorHandle ?? string.Empty;
+            _viewService = viewService;
+
+            RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(), _ => !IsLoading, ex => StatusText = $"Load failed: {ex.Message}");
+            ExportPlanetCommand = new AsyncRelayCommand(_ => ExportPlanetAsync(), _ => !IsLoading && HasPlanetsResource,
+                ex => _viewService.Alert($"Failed to export planet resource: {ex.Message}", "Export Failed"));
+            ViewCreatorLevelsCommand = new RelayCommand(_ =>
+            {
+                RequestClose?.Invoke();
+                _viewService.InitiateCreatorSearch(_creatorHandle);
+            }, _ => !string.IsNullOrWhiteSpace(_creatorHandle));
+
+            CopyLevelIdCommand = new RelayCommand(_ =>
+            {
+                if (SelectedSlot != null)
+                {
+                    _viewService.SetClipboardText(SelectedSlot.Level.Id.ToString());
+                    StatusText = $"Copied Level ID: {SelectedSlot.Level.Id}";
+                }
+            }, _ => SelectedSlot != null);
+
+            CopyHashCommand = new RelayCommand(_ =>
+            {
+                if (!string.IsNullOrEmpty(SelectedSlot?.Level.Hash))
+                {
+                    _viewService.SetClipboardText(SelectedSlot.Level.Hash);
+                    StatusText = "Copied level root hash.";
+                }
+            }, _ => SelectedSlot != null && !string.IsNullOrEmpty(SelectedSlot.Level.Hash));
+
+            HeartLevelCommand = new AsyncRelayCommand(_ => ToggleHeartSelectedLevelAsync(), _ => SelectedSlot != null,
+                ex => _viewService.Alert($"Failed to update heart: {ex.Message}", "Error"));
+
+            ExtractLevelCommand = new AsyncRelayCommand(async _ =>
+            {
+                if (SelectedSlot == null) return;
+                await LevelExtractionService.ExtractLevelsAsync([SelectedSlot.Level], _viewService);
+            }, _ => SelectedSlot != null, ex => _viewService.Alert($"Extraction failed: {ex.Message}", "Error"));
+
+            CloseCommand = new RelayCommand(_ => RequestClose?.Invoke());
+        }
+
+        private void InvalidateCommands()
+        {
+            (RefreshCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ExportPlanetCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (CopyLevelIdCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (CopyHashCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (HeartLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ExtractLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+        }
+
+        public async Task LoadAsync()
+        {
+            if (_isCleanedUp) return;
+
+            CancelCts(ref _iconLoadCts);
+            CancelCts(ref _stickerLoadCts);
+            CancelCts(ref _avatarLoadCts);
+            IsLoading = true;
+            StatusText = $"Loading Earth for {_creatorHandle}...";
+            InvalidateCommands();
+
+            try
+            {
+                EnsureBasePlanetTexture();
+
+                var data = await _viewService.DatabaseService.GetCreatorEarthDataAsync(_creatorHandle, _lifetimeCts.Token);
+                if (_isCleanedUp) return;
+
+                _earthData = data;
+                _allSlots = data.Slots;
+                UserInfo = data.User;
+
+                if (!_hasAutoSelectedProjection)
+                {
+                    _hasAutoSelectedProjection = true;
+                    // Fall back to Crater Ring layout automatically when slot coordinates aren't available.
+                    if (!data.HasSlotLocationColumns || (data.Slots.Count > 0 && !data.HasAnyNonZeroSlotLocation))
+                    {
+                        ProjectionModeIndex = 2;
+                    }
+                }
+
+                ApplyFilters();
+
+                if (_allSlots.Count == 0)
+                {
+                    StatusText = $"No archived levels found for {_creatorHandle}.";
+                }
+                else if (!data.HasSlotLocationColumns)
+                {
+                    StatusText = $"Loaded {_allSlots.Count:N0} level(s) using Crater Ring layout (locationX/Y columns missing).";
+                }
+                else if (!data.HasAnyNonZeroSlotLocation)
+                {
+                    StatusText = $"Loaded {_allSlots.Count:N0} level(s) using Crater Ring layout (all stored coords are 0,0).";
+                }
+                else
+                {
+                    StatusText = $"Loaded {_allSlots.Count:N0} level(s). Drag to orbit, scroll to zoom, click any badge.";
+                }
+
+                _ = RunSafeAsync(() => LoadIconsAsync(_allSlots), "EarthViewerViewModel.LoadIconsAsync");
+                _ = RunSafeAsync(() => LoadCreatorAvatarAsync(data.User.IconHash), "EarthViewerViewModel.LoadCreatorAvatarAsync");
+                _ = RunSafeAsync(() => LoadCommonBadgeMeshesAsync(), "EarthViewerViewModel.LoadCommonBadgeMeshesAsync");
+                _ = RunSafeAsync(() => LoadPlanetStickersAsync(data), "EarthViewerViewModel.LoadPlanetStickersAsync");
+            }
+            catch (OperationCanceledException)
+            {
+                // Window closed or refreshed.
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerViewModel.LoadAsync", ex);
+                StatusText = $"Failed to load Earth data: {ex.Message}";
+            }
+            finally
+            {
+                IsLoading = false;
+                InvalidateCommands();
+            }
+        }
+
+        public void ApplyFilters()
+        {
+            var previousSelectedId = SelectedSlot?.Level.Id;
+            string search = (FilterText ?? string.Empty).Trim();
+
+            var filtered = _allSlots.Where(s =>
+            {
+                if (!ShowSubLevels && s.Level.IsSubLevel)
+                    return false;
+
+                if (GameFilterIndex > 0 && s.GameVersion != GameFilterIndex)
+                    return false;
+
+                if (!string.IsNullOrEmpty(search) &&
+                    (s.Level.LevelName == null || !s.Level.LevelName.Contains(search, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+
+                return true;
+            }).ToList();
+
+            VisibleSlots.Clear();
+            VisibleSlots.AddRange(filtered);
+
+            if (previousSelectedId.HasValue)
+            {
+                SelectedSlot = filtered.FirstOrDefault(s => s.Level.Id == previousSelectedId.Value);
+            }
+            else if (filtered.Count > 0 && SelectedSlot == null)
+            {
+                SelectedSlot = filtered[0];
+            }
+
+            PositionsInvalidated?.Invoke();
+        }
+
+        private async Task LoadIconsAsync(List<EarthSlotItem> slots)
+        {
+            if (_isCleanedUp || slots.Count == 0) return;
+
+            var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            var previousCts = Interlocked.Exchange(ref _iconLoadCts, localCts);
+            previousCts?.Cancel();
+
+            using var throttle = new SemaphoreSlim(4, 4);
+            var token = localCts.Token;
+
+            try
+            {
+                var tasks = new List<Task>(slots.Count);
+                // Prioritize higher-hearted/visible slots first (already ordered by hearts DESC from DB).
+                foreach (var slot in slots)
+                {
+                    if (string.IsNullOrEmpty(slot.Level.IconHash) || slot.IconSource != null)
+                        continue;
+
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        await throttle.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                            var img = await IconLoaderService.LoadIconSourceAsync(
+                                slot.Level.IconHash,
+                                _viewService.HttpClient,
+                                _viewService,
+                                token,
+                                slot.GameVersion).ConfigureAwait(false);
+
+                            if (img == null || token.IsCancellationRequested || _isCleanedUp) return;
+
+                            await _viewService.InvokeOnUIThreadAsync(() =>
+                            {
+                                if (_isCleanedUp || token.IsCancellationRequested) return;
+                                slot.IconSource = img;
+                                if (SelectedSlot == slot)
+                                {
+                                    OnPropertyChanged(nameof(SelectedIconStatusText));
+                                }
+                                IconUpdated?.Invoke(slot);
+                            }).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { }
+                        catch (Exception ex)
+                        {
+                            LogManager.Log("EarthViewerViewModel.LoadIcon", ex);
+                        }
+                        finally
+                        {
+                            throttle.Release();
+                        }
+                    }, token));
+                }
+
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (ReferenceEquals(_iconLoadCts, localCts))
+                    Interlocked.CompareExchange(ref _iconLoadCts, null, localCts);
+                localCts.Dispose();
+            }
+        }
+
+        private async Task LoadCreatorAvatarAsync(string iconHash)
+        {
+            if (_isCleanedUp) return;
+
+            var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            var prev = Interlocked.Exchange(ref _avatarLoadCts, localCts);
+            prev?.Cancel();
+            var token = localCts.Token;
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(iconHash))
+                {
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (!_isCleanedUp && !token.IsCancellationRequested)
+                            CreatorAvatarSource = null;
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                var img = await IconLoaderService.LoadIconSourceAsync(
+                    iconHash,
+                    _viewService.HttpClient,
+                    _viewService,
+                    token,
+                    preferredGame: 3).ConfigureAwait(false);
+
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
+                    CreatorAvatarSource = img as ImageSource;
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerViewModel.LoadCreatorAvatarAsync", ex);
+            }
+            finally
+            {
+                if (ReferenceEquals(_avatarLoadCts, localCts))
+                    Interlocked.CompareExchange(ref _avatarLoadCts, null, localCts);
+                localCts.Dispose();
+            }
+        }
+
+        private async Task ToggleHeartSelectedLevelAsync()
+        {
+            var slot = SelectedSlot;
+            if (slot == null) return;
+
+            var lvl = slot.Level;
+            if (HeartedLevelsManager.IsHearted(lvl.Id))
+            {
+                HeartedLevelsManager.Remove(lvl.Id);
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(lvl.Hash) || lvl.Description == null)
+                {
+                    await _viewService.DatabaseService.FetchLevelDetailsAsync(lvl, _lifetimeCts.Token);
+                }
+                HeartedLevelsManager.Add(lvl);
+            }
+
+            OnPropertyChanged(nameof(SelectedIsHearted));
+            OnPropertyChanged(nameof(HeartLevelButtonText));
+        }
+
+        private void EnsureBasePlanetTexture()
+        {
+            if (_basePlanetBitmap != null) return;
+            _basePlanetBgra = EarthTextureGenerator.GeneratePlanetBgra(_creatorHandle, PlanetTexWidth, PlanetTexHeight);
+            var bmp = BitmapSource.Create(PlanetTexWidth, PlanetTexHeight, 96, 96, PixelFormats.Bgra32, null, _basePlanetBgra, PlanetTexWidth * 4);
+            bmp.Freeze();
+            _basePlanetBitmap = bmp;
+            PushCurrentPlanetTexture();
+        }
+
+        private void PushCurrentPlanetTexture()
+        {
+            BitmapSource? bmp;
+            if (ShowLayers && _layeredStickeredPlanetBitmap != null && ShowStickers)
+                bmp = _layeredStickeredPlanetBitmap;
+            else if (ShowLayers && _layeredPlanetBitmap != null)
+                bmp = _layeredPlanetBitmap;
+            else if (ShowStickers && _stickeredPlanetBitmap != null)
+                bmp = _stickeredPlanetBitmap;
+            else
+                bmp = _basePlanetBitmap;
+
+            if (bmp != null)
+                PlanetTextureUpdated?.Invoke(bmp);
+        }
+
+        private async Task LoadPlanetStickersAsync(CreatorEarthData data)
+        {
+            if (_isCleanedUp) return;
+
+            if (!data.HasPlanetsColumn)
+            {
+                PlanetsArchiveStatusText = "No user.planets column in DB";
+                return;
+            }
+
+            string planetRef = data.User.PlanetsResourceRef;
+            if (string.IsNullOrWhiteSpace(planetRef))
+            {
+                PlanetsArchiveStatusText = "No custom planet resource";
+                return;
+            }
+
+            var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            var prev = Interlocked.Exchange(ref _stickerLoadCts, localCts);
+            prev?.Cancel();
+            var token = localCts.Token;
+
+            try
+            {
+                PlanetsArchiveStatusText = $"Fetching planet {TruncateHash(planetRef)}...";
+                byte[]? rawLevel = await AssetDownloader.FetchResourceBytesAsync(
+                    planetRef,
+                    _viewService.HttpClient,
+                    preferredGame: 3,
+                    maxBytes: 16 * 1024 * 1024,
+                    token).ConfigureAwait(false);
+
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+                if (rawLevel == null)
+                {
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                        PlanetsArchiveStatusText = $"Planet {TruncateHash(planetRef)} unavailable").ConfigureAwait(false);
+                    return;
+                }
+
+                _cachedPlanetEntry = Tuple.Create(planetRef, rawLevel);
+
+                var container = await Task.Run(() => LbpResourceContainer.TryParse(rawLevel), token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                if (container == null)
+                {
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                        PlanetsArchiveStatusText = "Could not parse planet LVL header").ConfigureAwait(false);
+                    return;
+                }
+
+                var levelData = await Task.Run(() => PlanetLevelParser.Parse(container), token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                _planetLevelData = levelData;
+                if (levelData.Backdrop != null)
+                {
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (_isCleanedUp || token.IsCancellationRequested) return;
+                        LightingUpdated?.Invoke();
+                    }).ConfigureAwait(false);
+                }
+
+                var earthBody = levelData.Earth;
+                var moonBody = levelData.Moon;
+                var parsedDecals = earthBody?.Stickers ?? [];
+                var parsedDecors = earthBody?.Decorations ?? [];
+                var earthOverrides = earthBody?.OverridesByRegion;
+
+                // Load real earth2 & moon2 meshes with PMaterialOverride layers + decoration meshes in parallel.
+                var sharedMatMemo = new ConcurrentDictionary<string, LbpMaterialData?>(StringComparer.OrdinalIgnoreCase);
+                var sharedTexMemo = new ConcurrentDictionary<string, DecodedStickerImage?>(StringComparer.OrdinalIgnoreCase);
+
+                if (parsedDecors.Count > 0)
+                {
+                    _ = RunSafeAsync(() => LoadDecorationsAsync(parsedDecors, token), "EarthViewerViewModel.LoadDecorationsAsync");
+                }
+
+                // Resolve Planet Material layer textures (0..4) for both real earth2 mesh and procedural fallback.
+                var layerTextures = new Dictionary<int, DecodedStickerImage>();
+                int earthLayersResolved = 0;
+                int earthLayersTotal = 0;
+                int moonLayersResolved = 0;
+                int moonLayersTotal = 0;
+
+                if (earthBody != null && earthBody.MaterialOverrides.Count > 0)
+                {
+                    var activeEarthLayers = earthBody.MaterialOverrides.Where(o => o.MaterialRef.HasValue).ToList();
+                    earthLayersTotal = activeEarthLayers.Count;
+
+                    foreach (var ov in activeEarthLayers)
+                    {
+                        if (token.IsCancellationRequested || _isCleanedUp) return;
+                        var tex = await ResolveMaterialDiffuseTextureAsync(ov.MaterialRef!.Value.DisplayKey, sharedMatMemo, sharedTexMemo, token).ConfigureAwait(false);
+                        if (tex.HasValue)
+                        {
+                            earthLayersResolved++;
+                            if (ov.LayerIndex >= 0 && ov.LayerIndex <= 4)
+                                layerTextures[ov.LayerIndex] = tex.Value;
+                        }
+                    }
+                }
+
+                // Try loading the authentic multi-region earth2 (GUID 10173) and moon2 (GUID 15982) meshes.
+                if (GameDataService.IsConfigured)
+                {
+                    string earthMeshKey = earthBody?.MeshRef?.DisplayKey ?? $"{LbpCommonMeshes.EarthMeshGuid:x8}";
+                    var realEarth = await LbpCommonMeshes.LoadMeshAssetAsync(
+                        earthMeshKey,
+                        _viewService.HttpClient,
+                        3,
+                        token,
+                        sharedTexMemo,
+                        sharedMatMemo,
+                        earthOverrides,
+                        applySkinning: true,
+                        boneLocalPoses: earthBody?.BoneLocalPoses).ConfigureAwait(false);
+
+                    LbpCommonMeshes.LoadedLbpMeshAsset? realMoon = null;
+                    if (moonBody != null)
+                    {
+                        var activeMoonLayers = moonBody.MaterialOverrides.Where(o => o.MaterialRef.HasValue).ToList();
+                        moonLayersTotal = activeMoonLayers.Count;
+                        string moonMeshKey = moonBody.MeshRef?.DisplayKey ?? $"{LbpCommonMeshes.MoonMeshGuid:x8}";
+                        realMoon = await LbpCommonMeshes.LoadMeshAssetAsync(
+                            moonMeshKey,
+                            _viewService.HttpClient,
+                            3,
+                            token,
+                            sharedTexMemo,
+                            sharedMatMemo,
+                            moonBody.OverridesByRegion,
+                            applySkinning: true,
+                            boneLocalPoses: moonBody.BoneLocalPoses).ConfigureAwait(false);
+                        if (realMoon != null)
+                            moonLayersResolved = activeMoonLayers.Count(o => o.MaterialRef.HasValue && sharedMatMemo.TryGetValue(o.MaterialRef.Value.DisplayKey, out var md) && md != null);
+                    }
+
+                    if (!token.IsCancellationRequested && !_isCleanedUp && (realEarth != null || realMoon != null))
+                    {
+                        await _viewService.InvokeOnUIThreadAsync(() =>
+                        {
+                            if (_isCleanedUp || token.IsCancellationRequested) return;
+                            _realEarthAsset = realEarth;
+                            _realMoonAsset = realMoon;
+                            GlobeModelUpdated?.Invoke();
+                            MoonModelUpdated?.Invoke();
+                        }).ConfigureAwait(false);
+                    }
+                }
+
+                // Rebuild procedural fallback texture with custom layer 0..4 elevation bands if any resolved.
+                byte[]? layeredBgra = null;
+                if (layerTextures.Count > 0)
+                {
+                    layeredBgra = await Task.Run(() =>
+                        EarthTextureGenerator.GeneratePlanetBgra(_creatorHandle, PlanetTexWidth, PlanetTexHeight, layerTextures), token).ConfigureAwait(false);
+                    var layeredBmp = BitmapSource.Create(PlanetTexWidth, PlanetTexHeight, 96, 96, PixelFormats.Bgra32, null, layeredBgra, PlanetTexWidth * 4);
+                    layeredBmp.Freeze();
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (_isCleanedUp || token.IsCancellationRequested) return;
+                        _layeredPlanetBitmap = layeredBmp;
+                        PushCurrentPlanetTexture();
+                    }).ConfigureAwait(false);
+                }
+
+                string layerNote = earthLayersTotal > 0 ? $" · Layers: {earthLayersResolved}/{earthLayersTotal}" : string.Empty;
+                string moonNote = moonLayersTotal > 0 ? $" · Moon: {moonLayersResolved}/{moonLayersTotal}" : string.Empty;
+                string bgNote = levelData.Backdrop?.BackdropPlanRef is { IsGuid: true } bpRef
+                    ? $" · BG #{bpRef.Guid}"
+                    : (levelData.Backdrop?.MainSettings != null ? " · Light" : string.Empty);
+
+                if (parsedDecals.Count == 0)
+                {
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                        PlanetsArchiveStatusText = parsedDecors.Count > 0
+                            ? $"0 stickers{layerNote}{moonNote}{bgNote} · loading {parsedDecors.Count} decor(s)..."
+                            : (levelData.TotalMeshDependencies > 0
+                                ? $"0 stickers{layerNote}{moonNote}{bgNote} · {levelData.TotalMeshDependencies} mesh(es)"
+                                : $"Planet loaded (0 stickers{layerNote}{moonNote}{bgNote})")).ConfigureAwait(false);
+                    return;
+                }
+
+                var uniqueRefs = parsedDecals
+                    .Select(d => d.TextureRef)
+                    .DistinctBy(r => r.DisplayKey, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                    PlanetsArchiveStatusText = $"Loading {uniqueRefs.Count} sticker texture(s)...").ConfigureAwait(false);
+
+                var stickerCache = new ConcurrentDictionary<string, DecodedStickerImage>(StringComparer.OrdinalIgnoreCase);
+                using var throttle = new SemaphoreSlim(4, 4);
+
+                var fetchTasks = uniqueRefs.Select(texRef => Task.Run(async () =>
+                {
+                    await throttle.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (token.IsCancellationRequested || _isCleanedUp) return;
+                        byte[]? rawTex = await AssetDownloader.FetchResourceBytesAsync(
+                            texRef.DisplayKey,
+                            _viewService.HttpClient,
+                            preferredGame: 3,
+                            maxBytes: 8 * 1024 * 1024,
+                            token).ConfigureAwait(false);
+                        if (rawTex == null || token.IsCancellationRequested || _isCleanedUp) return;
+
+                        var decoded = PlanetTextureCompositor.DecodeStickerToBgra(rawTex);
+                        if (decoded.HasValue)
+                        {
+                            stickerCache[texRef.DisplayKey] = decoded.Value;
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("EarthViewerViewModel.FetchStickerTexture", ex);
+                    }
+                    finally
+                    {
+                        throttle.Release();
+                    }
+                }, token)).ToList();
+
+                await Task.WhenAll(fetchTasks).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isCleanedUp || _basePlanetBgra == null) return;
+
+                var (composited, layeredComposited, stickerOverlay, applied) = await Task.Run(() =>
+                {
+                    var bmpBase = PlanetTextureCompositor.CompositeToBitmap(
+                        _basePlanetBgra,
+                        PlanetTexWidth,
+                        PlanetTexHeight,
+                        parsedDecals,
+                        stickerCache,
+                        out int count);
+                    var bmpOverlay = PlanetTextureCompositor.CompositeStickersTransparentToBitmap(
+                        1024,
+                        1024,
+                        parsedDecals,
+                        stickerCache,
+                        out _);
+                    BitmapSource? bmpLayered = layeredBgra != null
+                        ? PlanetTextureCompositor.CompositeToBitmap(
+                            layeredBgra,
+                            PlanetTexWidth,
+                            PlanetTexHeight,
+                            parsedDecals,
+                            stickerCache,
+                            out _)
+                        : null;
+                    return (bmpBase, bmpLayered, bmpOverlay, count);
+                }, token).ConfigureAwait(false);
+
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
+                    _stickeredPlanetBitmap = composited;
+                    _layeredStickeredPlanetBitmap = layeredComposited;
+                    _stickerOverlayBitmap = stickerOverlay;
+                    PushCurrentPlanetTexture();
+                    StickerOverlayUpdated?.Invoke();
+
+                    int missing = parsedDecals.Count - applied;
+                    string summary = missing > 0
+                        ? $"Stickers: {applied}/{parsedDecals.Count} ({missing} missing)"
+                        : $"Stickers: {applied}";
+                    summary += layerNote + moonNote + bgNote;
+                    if (levelData.TotalMeshDependencies > 0)
+                        summary += $" · {levelData.TotalMeshDependencies} mesh(es)";
+                    PlanetsArchiveStatusText = summary;
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerViewModel.LoadPlanetStickersAsync", ex);
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                    PlanetsArchiveStatusText = $"Sticker load failed: {ex.Message}").ConfigureAwait(false);
+            }
+            finally
+            {
+                if (ReferenceEquals(_stickerLoadCts, localCts))
+                    Interlocked.CompareExchange(ref _stickerLoadCts, null, localCts);
+                localCts.Dispose();
+            }
+        }
+
+        private async Task<DecodedStickerImage?> ResolveMaterialDiffuseTextureAsync(
+            string materialKey,
+            ConcurrentDictionary<string, LbpMaterialData?> matMemo,
+            ConcurrentDictionary<string, DecodedStickerImage?> texMemo,
+            CancellationToken token)
+        {
+            LbpMaterialData? matData;
+            if (!matMemo.TryGetValue(materialKey, out matData))
+            {
+                byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
+                    materialKey, _viewService.HttpClient, 3, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
+                matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
+                matMemo[materialKey] = matData;
+            }
+
+            var texRef = matData?.PrimaryTextureRef;
+            if (!texRef.HasValue) return null;
+
+            string texKey = texRef.Value.DisplayKey;
+            if (texMemo.TryGetValue(texKey, out var cachedTex))
+                return cachedTex;
+
+            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
+                texKey, _viewService.HttpClient, 3, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+            var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
+            texMemo[texKey] = decoded;
+            return decoded;
+        }
+
+        private async Task LoadCommonBadgeMeshesAsync()
+        {
+            if (_isCleanedUp || !GameDataService.IsConfigured) return;
+            var token = _lifetimeCts.Token;
+
+            try
+            {
+                var matMemo = new ConcurrentDictionary<string, LbpMaterialData?>(StringComparer.OrdinalIgnoreCase);
+                var texMemo = new ConcurrentDictionary<string, DecodedStickerImage?>(StringComparer.OrdinalIgnoreCase);
+
+                var levelTask = LbpCommonMeshes.LoadMeshAssetAsync(
+                    $"{LbpCommonMeshes.LevelBadgeGuid:x8}", _viewService.HttpClient, 3, token, texMemo, matMemo);
+                var advTask = LbpCommonMeshes.LoadMeshAssetAsync(
+                    $"{LbpCommonMeshes.AdventureBadgeGuid:x8}", _viewService.HttpClient, 3, token, texMemo, matMemo);
+
+                await Task.WhenAll(levelTask, advTask).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                var levelAsset = await levelTask.ConfigureAwait(false);
+                var advAsset = await advTask.ConfigureAwait(false);
+                if (levelAsset == null && advAsset == null) return;
+
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
+                    _levelBadgeAsset = levelAsset;
+                    _adventureBadgeAsset = advAsset;
+                    if (UseAuthenticBadges)
+                        PositionsInvalidated?.Invoke();
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerViewModel.LoadCommonBadgeMeshesAsync", ex);
+            }
+        }
+
+        private async Task LoadDecorationsAsync(List<PlanetDecorationInfo> decorInfos, CancellationToken token)
+        {
+            if (_isCleanedUp || decorInfos.Count == 0) return;
+
+            var uniqueMeshKeys = decorInfos
+                .Select(d => d.MeshRef.DisplayKey)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var assetCache = new ConcurrentDictionary<string, LbpCommonMeshes.LoadedLbpMeshAsset?>(StringComparer.OrdinalIgnoreCase);
+            var matMemo = new ConcurrentDictionary<string, LbpMaterialData?>(StringComparer.OrdinalIgnoreCase);
+            var texMemo = new ConcurrentDictionary<string, DecodedStickerImage?>(StringComparer.OrdinalIgnoreCase);
+            using var throttle = new SemaphoreSlim(4, 4);
+
+            var tasks = uniqueMeshKeys.Select(key => Task.Run(async () =>
+            {
+                await throttle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (token.IsCancellationRequested || _isCleanedUp) return;
+                    var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
+                        key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                    assetCache[key] = asset;
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    LogManager.Log("EarthViewerViewModel.LoadDecorationMesh", ex);
+                }
+                finally
+                {
+                    throttle.Release();
+                }
+            }, token)).ToList();
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            if (token.IsCancellationRequested || _isCleanedUp) return;
+
+            var loaded = new List<LoadedEarthDecoration>(decorInfos.Count);
+            foreach (var info in decorInfos)
+            {
+                if (assetCache.TryGetValue(info.MeshRef.DisplayKey, out var asset) && asset != null)
+                {
+                    loaded.Add(new LoadedEarthDecoration(info, asset));
+                }
+            }
+
+            await _viewService.InvokeOnUIThreadAsync(() =>
+            {
+                if (_isCleanedUp || token.IsCancellationRequested) return;
+                _loadedDecorations = loaded;
+                DecorationsUpdated?.Invoke();
+                PlanetsArchiveStatusText = $"{PlanetsArchiveStatusText} · Decors: {loaded.Count}/{decorInfos.Count}";
+            }).ConfigureAwait(false);
+        }
+
+        private async Task ExportPlanetAsync()
+        {
+            if (_isCleanedUp || UserInfo == null || !UserInfo.HasPlanetsResource)
+                return;
+
+            string planetRef = UserInfo.PlanetsResourceRef;
+            string safeHandle = SanitizeFileName(_creatorHandle);
+            string shortRef = planetRef.Length > 8 ? planetRef[..8] : planetRef;
+            string defaultFileName = $"{safeHandle}_planet_{shortRef}.bin";
+
+            string? savePath = _viewService.ShowSaveFileDialog(
+                "LBP Level Resource (*.bin;*.lvl)|*.bin;*.lvl|All Files (*.*)|*.*",
+                "Export Creator Planet Resource",
+                defaultFileName);
+            if (string.IsNullOrWhiteSpace(savePath))
+                return;
+
+            StatusText = $"Exporting planet {TruncateHash(planetRef)}...";
+            var cached = _cachedPlanetEntry;
+            byte[]? rawBytes = (cached != null && string.Equals(cached.Item1, planetRef, StringComparison.OrdinalIgnoreCase))
+                ? cached.Item2
+                : null;
+
+            if (rawBytes == null || rawBytes.Length == 0)
+            {
+                rawBytes = await AssetDownloader.FetchResourceBytesAsync(
+                    planetRef,
+                    _viewService.HttpClient,
+                    preferredGame: 3,
+                    maxBytes: 16 * 1024 * 1024,
+                    _lifetimeCts.Token);
+            }
+
+            if (rawBytes == null || rawBytes.Length == 0)
+            {
+                StatusText = $"Could not fetch planet resource {TruncateHash(planetRef)}.";
+                _viewService.Alert(
+                    $"Planet resource '{planetRef}' could not be retrieved from the configured archive or local game data.",
+                    "Export Unavailable");
+                return;
+            }
+
+            _cachedPlanetEntry = Tuple.Create(planetRef, rawBytes);
+
+            await File.WriteAllBytesAsync(savePath, rawBytes, _lifetimeCts.Token);
+            StatusText = $"Exported planet ({rawBytes.Length:N0} bytes) to {Path.GetFileName(savePath)}.";
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "creator";
+            var invalid = Path.GetInvalidFileNameChars();
+            var chars = name.ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                if (Array.IndexOf(invalid, chars[i]) >= 0)
+                    chars[i] = '_';
+            }
+            return new string(chars);
+        }
+
+        private static string TruncateHash(string hash) =>
+            hash.Length > 12 ? $"{hash[..8]}…{hash[^4..]}" : hash;
+
+        public void Cleanup()
+        {
+            if (_isCleanedUp) return;
+            _isCleanedUp = true;
+            CancelCts(ref _iconLoadCts);
+            CancelCts(ref _stickerLoadCts);
+            CancelCts(ref _avatarLoadCts);
+            _lifetimeCts.Cancel();
+            _lifetimeCts.Dispose();
+        }
+    }
+}

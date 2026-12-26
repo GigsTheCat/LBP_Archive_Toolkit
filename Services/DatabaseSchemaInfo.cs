@@ -37,6 +37,19 @@ namespace LbpArchiveToolkit.Services
         public string ColLevelType { get; private set; } = "NULL";
         public string ColBackground { get; private set; } = "NULL";
         public string ColIsAdventurePlanet { get; private set; } = "NULL";
+        public string ColLocationX { get; private set; } = "NULL";
+        public string ColLocationY { get; private set; } = "NULL";
+
+        public bool HasUserTable { get; private set; }
+        public string UserColIcon { get; private set; } = "NULL";
+        public string UserColHeartCount { get; private set; } = "NULL";
+        public string UserColLbp1UsedSlots { get; private set; } = "NULL";
+        public string UserColLbp2UsedSlots { get; private set; } = "NULL";
+        public string UserColLbp3UsedSlots { get; private set; } = "NULL";
+        public string UserColLocationX { get; private set; } = "NULL";
+        public string UserColLocationY { get; private set; } = "NULL";
+        public string UserColPlanets { get; private set; } = "NULL";
+        public string UserColCommentsEnabled { get; private set; } = "NULL";
 
         public void Resolve(SqliteConnection conn)
         {
@@ -86,6 +99,26 @@ namespace LbpArchiveToolkit.Services
             ColLevelType = GetDbColumn(columns, "levelType", "level_type");
             ColBackground = GetDbColumn(columns, "background", "backgroundGuid", "background_guid");
             ColIsAdventurePlanet = GetDbColumn(columns, "isAdventurePlanet", "adventurePlanet", "is_adventure_planet");
+            ColLocationX = GetDbColumn(columns, "locationX", "location_x");
+            ColLocationY = GetDbColumn(columns, "locationY", "location_y");
+
+            var userColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var cmdUserInfo = new SqliteCommand("PRAGMA table_info(user)", conn))
+            using (var readerUser = cmdUserInfo.ExecuteReader())
+            {
+                while (readerUser.Read()) userColumns.Add(readerUser.GetString(1));
+            }
+
+            HasUserTable = userColumns.Count > 0;
+            UserColIcon = GetDbColumn(userColumns, "icon", "iconHash");
+            UserColHeartCount = GetDbColumn(userColumns, "heartCount", "hearts", "heart_count");
+            UserColLbp1UsedSlots = GetDbColumn(userColumns, "lbp1UsedSlots");
+            UserColLbp2UsedSlots = GetDbColumn(userColumns, "lbp2UsedSlots");
+            UserColLbp3UsedSlots = GetDbColumn(userColumns, "lbp3UsedSlots");
+            UserColLocationX = GetDbColumn(userColumns, "locationX", "location_x");
+            UserColLocationY = GetDbColumn(userColumns, "locationY", "location_y");
+            UserColPlanets = GetDbColumn(userColumns, "planets");
+            UserColCommentsEnabled = GetDbColumn(userColumns, "commentsEnabled", "comments_enabled");
 
             using var cmdIndex = new SqliteCommand("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_slot_hash'", conn);
             HasHashIndex = Convert.ToInt32(cmdIndex.ExecuteScalar()) > 0;

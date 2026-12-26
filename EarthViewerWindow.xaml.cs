@@ -1,0 +1,1029 @@
+using LbpArchiveToolkit.Models;
+using LbpArchiveToolkit.Utils;
+using LbpArchiveToolkit.ViewModels;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
+using System.Windows.Shapes;
+
+namespace LbpArchiveToolkit
+{
+    public partial class EarthViewerWindow : Window
+    {
+        private const double GlobeRadius = 1.65;
+        private const double DefaultDistance = 5.4;
+        private const double MinDistance = 2.65;
+        private const double MaxDistance = 10.5;
+
+        private sealed class BadgeVisualRefs
+        {
+            public required EarthSlotItem Slot { get; init; }
+            public required Vector3D UnitNormal { get; init; }
+            public required GeometryModel3D FrameModel { get; init; }
+            public required GeometryModel3D IconModel { get; init; }
+            public required MaterialGroup FrameMaterial { get; init; }
+            public required DiffuseMaterial FrameDiffuse { get; init; }
+            public required EmissiveMaterial FrameEmissive { get; init; }
+            public required DiffuseMaterial IconDiffuse { get; init; }
+            public required EmissiveMaterial IconEmissive { get; init; }
+            public required Color BaseFrameColor { get; init; }
+        }
+
+        private readonly EarthViewerViewModel _viewModel;
+        private readonly Dictionary<GeometryModel3D, BadgeVisualRefs> _hitTargets = new();
+        private readonly Dictionary<EarthSlotItem, BadgeVisualRefs> _slotVisuals = new();
+        private readonly Dictionary<EarthSlotItem, Vector3D> _slotNormals = new();
+
+        private double _yaw = Math.PI + 0.35;
+        private double _pitch = 0.25;
+        private double _distance = DefaultDistance;
+
+        private bool _isDragging;
+        private bool _dragMoved;
+        private Point _lastMousePos;
+        private Point _mouseDownPos;
+
+        private bool _isFocusingCamera;
+        private double _targetYaw;
+        private double _targetPitch;
+        private double _lastRenderTime;
+        private readonly Stopwatch _renderClock = Stopwatch.StartNew();
+
+        private BadgeVisualRefs? _hoveredBadge;
+        private BadgeVisualRefs? _selectedBadge;
+        private bool _suppressAutoFocusOnce;
+        private DiffuseMaterial? _globeDiffuseMaterial;
+        private GeometryModel3D? _proceduralGlobeModel;
+        private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _globeAnimatedMaterials = [];
+        private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _moonAnimatedMaterials = [];
+        private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _decorAnimatedMaterials = [];
+
+        public EarthViewerWindow(string creatorHandle, IViewService viewService)
+        {
+            InitializeComponent();
+
+            _viewModel = new EarthViewerViewModel(creatorHandle, viewService);
+            _viewModel.PositionsInvalidated += RebuildBadges;
+            _viewModel.IconUpdated += OnSlotIconUpdated;
+            _viewModel.PlanetTextureUpdated += OnPlanetTextureUpdated;
+            _viewModel.GlobeModelUpdated += RebuildGlobeModel;
+            _viewModel.StickerOverlayUpdated += RebuildStickerOverlay;
+            _viewModel.MoonModelUpdated += RebuildMoonModel;
+            _viewModel.DecorationsUpdated += RebuildDecorations;
+            _viewModel.AvatarUpdated += RebuildPolaroid;
+            _viewModel.LightingUpdated += ApplyPlanetLighting;
+            _viewModel.SelectionChanged += OnViewModelSelectionChanged;
+            _viewModel.RequestClose += Close;
+            DataContext = _viewModel;
+
+            BuildStarfield();
+            BuildGlobe(creatorHandle);
+            ApplyCamera();
+
+            Loaded += async (_, _) =>
+            {
+                CompositionTarget.Rendering += OnRendering;
+                await _viewModel.LoadAsync();
+            };
+        }
+
+        private void BuildStarfield()
+        {
+            starfieldCanvas.Children.Clear();
+            var rng = new Random(1337);
+            const int starCount = 160;
+            for (int i = 0; i < starCount; i++)
+            {
+                double size = rng.NextDouble() < 0.85 ? rng.NextDouble() * 1.6 + 0.7 : rng.NextDouble() * 2.2 + 1.4;
+                var star = new Ellipse
+                {
+                    Width = size,
+                    Height = size,
+                    Opacity = rng.NextDouble() * 0.65 + 0.25,
+                    Fill = new SolidColorBrush(rng.NextDouble() < 0.2
+                        ? Color.FromRgb(185, 222, 255)
+                        : (rng.NextDouble() < 0.15 ? Color.FromRgb(255, 232, 198) : Colors.White))
+                };
+                star.Tag = (rng.NextDouble(), rng.NextDouble());
+                starfieldCanvas.Children.Add(star);
+            }
+            LayoutStarfield();
+        }
+
+        private void LayoutStarfield()
+        {
+            double w = viewportHost.ActualWidth;
+            double h = viewportHost.ActualHeight;
+            if (w <= 0 || h <= 0) return;
+
+            foreach (var child in starfieldCanvas.Children)
+            {
+                if (child is Ellipse e && e.Tag is ValueTuple<double, double> pos)
+                {
+                    Canvas.SetLeft(e, pos.Item1 * w);
+                    Canvas.SetTop(e, pos.Item2 * h);
+                }
+            }
+
+            UpdateAtmosphereHalo();
+        }
+
+        private void UpdateAtmosphereHalo()
+        {
+            double w = viewportHost.ActualWidth;
+            double h = viewportHost.ActualHeight;
+            if (w <= 0 || h <= 0) return;
+
+            // WPF PerspectiveCamera.FieldOfView is horizontal FOV (depends on viewport width),
+            // and the true perspective silhouette radius of a sphere is R / sqrt(d^2 - R^2).
+            double fovRad = earthCamera.FieldOfView * (Math.PI / 180.0);
+            double denomSq = Math.Max(0.01, _distance * _distance - GlobeRadius * GlobeRadius);
+            double projectedDiameter = w * (GlobeRadius / (Math.Sqrt(denomSq) * Math.Tan(fovRad * 0.5)));
+            double haloSize = Math.Clamp(projectedDiameter * 1.15, 60, Math.Max(w, h) * 1.4);
+            atmosphereHalo.Width = haloSize;
+            atmosphereHalo.Height = haloSize;
+        }
+
+        private void RebuildPolaroid()
+        {
+            if (!_viewModel.ShowAvatar || _viewModel.CreatorAvatarSource == null)
+            {
+                polaroidVisual.Content = null;
+                return;
+            }
+
+            var earthAsset = _viewModel.ShowLayers ? _viewModel.RealEarthAsset : null;
+            var userInfo = _viewModel.UserInfo;
+            Vector3D unitNormal;
+            if (userInfo != null && userInfo.HasLocation && (userInfo.LocationX != 0 || userInfo.LocationY != 0))
+            {
+                var avatarMode = _viewModel.ProjectionMode == EarthProjectionMode.SignedInt16
+                    ? EarthProjectionMode.SignedInt16
+                    : EarthProjectionMode.SphericalUInt16;
+                unitNormal = EarthGeometryHelper.LocationToUnitVector(
+                    userInfo.LocationX,
+                    userInfo.LocationY,
+                    avatarMode,
+                    slotIndex: 0,
+                    gameVersion: 2,
+                    hasLocation: true,
+                    out _);
+            }
+            else
+            {
+                unitNormal = new Vector3D(0, 1, 0);
+            }
+
+            double surfaceRadius = earthAsset != null
+                ? LbpCommonMeshes.SampleSurfaceRadius(earthAsset, unitNormal, GlobeRadius)
+                : GlobeRadius;
+
+            // Lay the polaroid flat (tangent) at the creator's Earth coordinates, tilted slightly CCW (+3.5 deg)
+            // so it moves and rotates with the Earth just like in LittleBigPlanet.
+            var frontNormal = unitNormal;
+            EarthGeometryHelper.ComputeTangentBasis(frontNormal, out var baseRight, out var baseUp);
+            const double tiltRad = 3.5 * (Math.PI / 180.0);
+            double cosT = Math.Cos(tiltRad);
+            double sinT = Math.Sin(tiltRad);
+            var right = baseRight * cosT + baseUp * sinT;
+            var up = -baseRight * sinT + baseUp * cosT;
+
+            const double frameHalfW = 0.42;
+            const double frameHalfH = 0.44;
+            const double frameHalfThick = 0.012;
+            const double photoHalf = 0.34;
+            // Shift the photo slightly upward inside the frame for the classic thicker polaroid bottom chin.
+            const double photoOffsetY = 0.025;
+
+            double centerDist = surfaceRadius + 0.04 + frameHalfThick;
+            var cardCenter = new Point3D(frontNormal.X * centerDist, frontNormal.Y * centerDist, frontNormal.Z * centerDist);
+
+            var group = new Model3DGroup();
+
+            // Warm taupe-brown polaroid matte frame slab (front, back, and edges).
+            var frameMat = new MaterialGroup();
+            frameMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(0x7B, 0x62, 0x56))));
+            frameMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(0x22, 0x1A, 0x16))));
+            frameMat.Freeze();
+            var frameMesh = EarthGeometryHelper.BuildOrientedSlab(
+                cardCenter, frontNormal, right, up, frameHalfW, frameHalfH, frameHalfThick);
+            group.Children.Add(new GeometryModel3D(frameMesh, frameMat));
+
+            // Center-cropped square avatar image matching how creator avatars are centered across the app.
+            ImageSource avatarImg = CenterCropSquare(_viewModel.CreatorAvatarSource);
+            var photoBrush = new ImageBrush(avatarImg)
+            {
+                Stretch = Stretch.UniformToFill,
+                AlignmentX = AlignmentX.Center,
+                AlignmentY = AlignmentY.Center
+            };
+            photoBrush.Freeze();
+
+            var photoEmissiveBrush = new ImageBrush(avatarImg)
+            {
+                Stretch = Stretch.UniformToFill,
+                AlignmentX = AlignmentX.Center,
+                AlignmentY = AlignmentY.Center,
+                Opacity = 0.45
+            };
+            photoEmissiveBrush.Freeze();
+
+            var photoMat = new MaterialGroup();
+            photoMat.Children.Add(new DiffuseMaterial(photoBrush));
+            photoMat.Children.Add(new EmissiveMaterial(photoEmissiveBrush));
+            photoMat.Freeze();
+
+            var photoCenter = cardCenter + up * photoOffsetY + frontNormal * (frameHalfThick + 0.004);
+            var photoMesh = EarthGeometryHelper.BuildOrientedQuad(
+                photoCenter, frontNormal, right, up, photoHalf, photoHalf);
+            group.Children.Add(new GeometryModel3D(photoMesh, photoMat));
+
+            polaroidVisual.Content = group;
+        }
+
+        private static ImageSource CenterCropSquare(ImageSource source)
+        {
+            if (source is BitmapSource bmp && bmp.PixelWidth > 0 && bmp.PixelHeight > 0 && bmp.PixelWidth != bmp.PixelHeight)
+            {
+                var (x, y, size) = EarthGeometryHelper.ComputeCenteredSquareCrop(bmp.PixelWidth, bmp.PixelHeight);
+                if (size > 0)
+                {
+                    var cropped = new CroppedBitmap(bmp, new Int32Rect(x, y, size, size));
+                    cropped.Freeze();
+                    return cropped;
+                }
+            }
+            return source;
+        }
+
+        private void ApplyPlanetLighting()
+        {
+            var settings = _viewModel.UsePlanetLighting ? _viewModel.PlanetBackdrop?.MainSettings : null;
+            var group = new Model3DGroup();
+
+            if (settings == null)
+            {
+                group.Children.Add(new AmbientLight(Color.FromRgb(0x5A, 0x64, 0x7A)));
+                group.Children.Add(new DirectionalLight(Color.FromRgb(0xFF, 0xF4, 0xDC), new Vector3D(-0.6, -0.35, -0.72)));
+                group.Children.Add(new DirectionalLight(Color.FromRgb(0x3D, 0x6E, 0xA8), new Vector3D(0.7, 0.4, 0.45)));
+                lightsVisual.Content = group;
+
+                bgStopInner.Color = Color.FromRgb(0x19, 0x23, 0x3D);
+                bgStopMid.Color = Color.FromRgb(0x0D, 0x12, 0x24);
+                bgStopOuter.Color = Color.FromRgb(0x06, 0x08, 0x11);
+                haloStop0.Color = Color.FromArgb(0x00, 0x38, 0xA8, 0xFF);
+                haloStop1.Color = Color.FromArgb(0x00, 0x38, 0xA8, 0xFF);
+                haloStop2.Color = Color.FromArgb(0x38, 0x5C, 0xC4, 0xFF);
+                haloStop3.Color = Color.FromArgb(0x00, 0x22, 0x66, 0xCC);
+                return;
+            }
+
+            static Color ToHdrColor(PlanetColorRgba c, double gain, double minFloor = 0.0, double maxCap = 1.0)
+            {
+                double r = Math.Clamp(Math.Max(c.R, 0.0f) * gain, minFloor, maxCap);
+                double g = Math.Clamp(Math.Max(c.G, 0.0f) * gain, minFloor, maxCap);
+                double b = Math.Clamp(Math.Max(c.B, 0.0f) * gain, minFloor, maxCap);
+                return Color.FromRgb(
+                    (byte)Math.Round(r * 255.0),
+                    (byte)Math.Round(g * 255.0),
+                    (byte)Math.Round(b * 255.0));
+            }
+
+            double exposure = Math.Clamp(settings.Exposure, 0.45, 1.5);
+            double sunGain = Math.Clamp(settings.SunMultiplier * exposure, 0.5, 1.45);
+            double ambGain = Math.Clamp(exposure * 0.65, 0.3, 0.85);
+
+            var sunDir = new Vector3D(-settings.SunPosition.X, -settings.SunPosition.Y, -settings.SunPosition.Z);
+            if (sunDir.LengthSquared < 1e-6)
+                sunDir = new Vector3D(-0.6, -0.35, -0.72);
+            else
+                sunDir.Normalize();
+
+            var rimDir = new Vector3D(-sunDir.X * 0.8 + 0.25, -sunDir.Y * 0.5 + 0.3, -sunDir.Z * 0.8);
+            if (rimDir.LengthSquared < 1e-6)
+                rimDir = new Vector3D(0.7, 0.4, 0.45);
+            else
+                rimDir.Normalize();
+
+            // Keep a minimum ambient floor so the shadow side of the planet stays legible.
+            group.Children.Add(new AmbientLight(ToHdrColor(settings.AmbientColor, ambGain, minFloor: 0.16, maxCap: 0.72)));
+            group.Children.Add(new DirectionalLight(ToHdrColor(settings.SunColor, sunGain, minFloor: 0.05, maxCap: 1.0), sunDir));
+            group.Children.Add(new DirectionalLight(ToHdrColor(settings.RimColor, Math.Clamp(exposure * 0.72, 0.35, 0.9), minFloor: 0.04, maxCap: 0.85), rimDir));
+            lightsVisual.Content = group;
+
+            // Subtle viewport backdrop + atmospheric rim tint from fogColor / ambientColor.
+            var fog = ToHdrColor(settings.FogColor, 1.0, minFloor: 0.0, maxCap: 1.0);
+            var amb = ToHdrColor(settings.AmbientColor, 1.0, minFloor: 0.0, maxCap: 1.0);
+            bgStopInner.Color = BlendColor(Color.FromRgb(0x19, 0x23, 0x3D), fog, 0.28);
+            bgStopMid.Color = BlendColor(Color.FromRgb(0x0D, 0x12, 0x24), amb, 0.20);
+            bgStopOuter.Color = BlendColor(Color.FromRgb(0x06, 0x08, 0x11), amb, 0.10);
+
+            var haloTint = BlendColor(Color.FromRgb(0x5C, 0xC4, 0xFF), fog, 0.55);
+            haloStop0.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
+            haloStop1.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
+            haloStop2.Color = Color.FromArgb(0x42, haloTint.R, haloTint.G, haloTint.B);
+            haloStop3.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
+        }
+
+        private static Color BlendColor(Color a, Color b, double t)
+        {
+            double inv = 1.0 - t;
+            return Color.FromRgb(
+                (byte)Math.Clamp((int)Math.Round(a.R * inv + b.R * t), 0, 255),
+                (byte)Math.Clamp((int)Math.Round(a.G * inv + b.G * t), 0, 255),
+                (byte)Math.Clamp((int)Math.Round(a.B * inv + b.B * t), 0, 255));
+        }
+
+        private void BuildGlobe(string seedKey)
+        {
+            var data = EarthTextureGenerator.GeneratePlanetTexture(seedKey, width: 768, height: 384);
+            var meshData = EarthGeometryHelper.BuildSphereMeshData(GlobeRadius, lonSegments: 72, latSegments: 36);
+
+            var mesh = new MeshGeometry3D
+            {
+                Positions = new Point3DCollection(meshData.Positions),
+                Normals = new Vector3DCollection(meshData.Normals),
+                TextureCoordinates = new PointCollection(meshData.TextureCoordinates),
+                TriangleIndices = new Int32Collection(meshData.TriangleIndices)
+            };
+            mesh.Freeze();
+
+            var brush = new ImageBrush(data)
+            {
+                TileMode = TileMode.None,
+                ViewportUnits = BrushMappingMode.Absolute,
+                Viewport = new Rect(0, 0, 1, 1)
+            };
+            brush.Freeze();
+
+            _globeDiffuseMaterial = new DiffuseMaterial(brush);
+            var material = new MaterialGroup();
+            material.Children.Add(_globeDiffuseMaterial);
+            material.Children.Add(new SpecularMaterial(new SolidColorBrush(Color.FromArgb(48, 175, 220, 255)), 22));
+
+            _proceduralGlobeModel = new GeometryModel3D(mesh, material) { BackMaterial = null };
+            globeVisual.Content = _proceduralGlobeModel;
+        }
+
+        private void RebuildGlobeModel()
+        {
+            _globeAnimatedMaterials.Clear();
+            if (_viewModel.ShowLayers && _viewModel.RealEarthAsset != null)
+            {
+                globeVisual.Content = LbpCommonMeshes.BuildModelGroup(
+                    _viewModel.RealEarthAsset,
+                    GlobeRadius,
+                    Color.FromRgb(64, 128, 176),
+                    animatedBindings: _globeAnimatedMaterials);
+            }
+            else if (_proceduralGlobeModel != null)
+            {
+                globeVisual.Content = _proceduralGlobeModel;
+            }
+
+            RebuildStickerOverlay();
+            RebuildDecorations();
+            RebuildPolaroid();
+            RebuildBadges();
+        }
+
+        private void RebuildStickerOverlay()
+        {
+            if (!_viewModel.ShowStickers ||
+                !_viewModel.ShowLayers ||
+                _viewModel.RealEarthAsset == null ||
+                _viewModel.StickerOverlayBitmap == null)
+            {
+                earthStickersVisual.Content = null;
+                return;
+            }
+
+            earthStickersVisual.Content = LbpCommonMeshes.BuildStickerOverlayGroup(
+                _viewModel.RealEarthAsset,
+                _viewModel.StickerOverlayBitmap,
+                GlobeRadius,
+                normalLiftWorldUnits: 2.5);
+        }
+
+        private void RebuildMoonModel()
+        {
+            _moonAnimatedMaterials.Clear();
+            if (!_viewModel.ShowMoon || _viewModel.RealMoonAsset == null)
+            {
+                moonVisual.Content = null;
+                return;
+            }
+
+            var moonModel = LbpCommonMeshes.BuildModelGroup(
+                _viewModel.RealMoonAsset,
+                targetRadius: 0.62,
+                Color.FromRgb(180, 186, 198),
+                animatedBindings: _moonAnimatedMaterials);
+            var wrapper = new Model3DGroup
+            {
+                Transform = new TranslateTransform3D(2.95, 0.75, -1.15)
+            };
+            wrapper.Children.Add(moonModel);
+            moonVisual.Content = wrapper;
+        }
+
+        private void RebuildDecorations()
+        {
+            _decorAnimatedMaterials.Clear();
+            if (!_viewModel.ShowDecorations || _viewModel.LoadedDecorations.Count == 0)
+            {
+                decorationsVisual.Content = null;
+                return;
+            }
+
+            var group = new Model3DGroup();
+            var decors = _viewModel.LoadedDecorations;
+            var earthAsset = _viewModel.RealEarthAsset;
+
+            if (earthAsset != null && _viewModel.ShowLayers)
+            {
+                // Exact LBP parity: place each decoration mesh's bind-pose vertices into earth2's
+                // skinned root-locator space using its 4x4 Offset matrix multiplied by its parentBone
+                // local pose (cloth_earth_land / cloth_earth_sea), sharing earth2's center+scale transform.
+                foreach (var d in decors)
+                {
+                    var decorModel = LbpCommonMeshes.BuildModelGroupUnscaled(d.Asset, Color.FromRgb(200, 210, 226), _decorAnimatedMaterials);
+                    var parentBonePose = LbpCommonMeshes.GetBoneLocalPose(earthAsset, d.Info.ParentBone);
+                    var decorMatrix = LbpCommonMeshes.BuildDecorationMatrix(d.Asset, d.Info.Offset, parentBonePose);
+                    var offsetXform = new MatrixTransform3D(decorMatrix);
+                    offsetXform.Freeze();
+                    decorModel.Transform = offsetXform;
+                    group.Children.Add(decorModel);
+                }
+
+                double earthScale = GlobeRadius / Math.Max(1e-5, earthAsset.BoundsRadius);
+                var earthXform = new Transform3DGroup();
+                earthXform.Children.Add(new TranslateTransform3D(-earthAsset.BoundsCenter.X, -earthAsset.BoundsCenter.Y, -earthAsset.BoundsCenter.Z));
+                earthXform.Children.Add(new ScaleTransform3D(earthScale, earthScale, earthScale));
+                earthXform.Freeze();
+                group.Transform = earthXform;
+            }
+            else
+            {
+                // Procedural fallback: orient each decoration outward using its Offset rotation direction.
+                for (int i = 0; i < decors.Count; i++)
+                {
+                    var d = decors[i];
+                    var m = d.Info.Offset;
+                    var dir = new Vector3D(m.OffsetX, m.OffsetY, m.OffsetZ);
+                    if (dir.LengthSquared < 1e-6)
+                    {
+                        int fallbackIdx = d.Info.ParentTriVert >= 0 ? d.Info.ParentTriVert : i;
+                        dir = EarthGeometryHelper.GetCraterNormal(fallbackIdx, 1);
+                    }
+                    else
+                    {
+                        dir.Normalize();
+                    }
+
+                    EarthGeometryHelper.ComputeTangentBasis(dir, out var right, out var up);
+                    var surfacePt = new Point3D(dir.X * GlobeRadius, dir.Y * GlobeRadius, dir.Z * GlobeRadius);
+                    double targetRadius = Math.Clamp(0.14 * d.Info.DecorationScale, 0.06, 0.42);
+
+                    var model = LbpCommonMeshes.BuildModelGroup(d.Asset, targetRadius, Color.FromRgb(200, 210, 226), preservePivot: true, animatedBindings: _decorAnimatedMaterials);
+                    var wrapper = new Model3DGroup
+                    {
+                        Transform = LbpCommonMeshes.BuildSurfacePlacementTransform(
+                            surfacePt, dir, right, up, d.Info.DecorationAngle, uniformScale: 1.0, reversed: d.Info.Reversed, localNegYOutward: true)
+                    };
+                    wrapper.Children.Add(model);
+                    group.Children.Add(wrapper);
+                }
+            }
+
+            decorationsVisual.Content = group;
+        }
+
+        private void OnPlanetTextureUpdated(System.Windows.Media.Imaging.BitmapSource bitmap)
+        {
+            if (_globeDiffuseMaterial == null) return;
+            var brush = new ImageBrush(bitmap)
+            {
+                TileMode = TileMode.None,
+                ViewportUnits = BrushMappingMode.Absolute,
+                Viewport = new Rect(0, 0, 1, 1)
+            };
+            brush.Freeze();
+            _globeDiffuseMaterial.Brush = brush;
+        }
+
+        private void RebuildBadges()
+        {
+            RebuildPolaroid();
+            _hitTargets.Clear();
+            _slotVisuals.Clear();
+            _slotNormals.Clear();
+            _hoveredBadge = null;
+            _selectedBadge = null;
+            hoverTooltip.Visibility = Visibility.Collapsed;
+
+            var group = new Model3DGroup();
+            var earthAsset = _viewModel.ShowLayers ? _viewModel.RealEarthAsset : null;
+            Func<Vector3D, double>? surfaceSampler = earthAsset != null
+                ? dir => LbpCommonMeshes.SampleSurfaceRadius(earthAsset, dir, GlobeRadius)
+                : null;
+            var resolved = EarthGeometryHelper.ResolveSlotPositions(
+                _viewModel.VisibleSlots,
+                _viewModel.ProjectionMode,
+                GlobeRadius,
+                surfaceSampler,
+                _viewModel.ShowPins);
+
+            var stalkMaterial = new DiffuseMaterial(new SolidColorBrush(Color.FromArgb(220, 210, 224, 248)));
+            stalkMaterial.Freeze();
+
+            foreach (var badge in resolved)
+            {
+                var slot = badge.Slot;
+                _slotNormals[slot] = badge.UnitNormal;
+
+                if (_viewModel.ShowPins)
+                {
+                    var stalkTop = badge.BadgeCenter - badge.UnitNormal * 0.012;
+                    var stalkMesh = EarthGeometryHelper.BuildPinStalk(badge.SurfacePoint, stalkTop, badge.Right, badge.Up);
+                    group.Children.Add(new GeometryModel3D(stalkMesh, stalkMaterial));
+                }
+
+                // Circular border ring sits slightly behind the icon disc to avoid Z-fighting.
+                double borderPad = badge.HalfWidth * 0.14;
+                var frameCenter = badge.BadgeCenter - badge.UnitNormal * 0.006;
+
+                if (slot.Level.IsMmPick)
+                {
+                    var rosetteCenter = badge.BadgeCenter - badge.UnitNormal * 0.012;
+                    var rosetteMesh = EarthGeometryHelper.BuildOrientedScallopedDisc(
+                        rosetteCenter,
+                        badge.UnitNormal,
+                        badge.Right,
+                        badge.Up,
+                        badge.HalfWidth + borderPad * 1.15,
+                        badge.HalfWidth * 0.11,
+                        lobes: 12);
+                    var rosetteMat = new MaterialGroup();
+                    rosetteMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 62, 142))));
+                    rosetteMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(110, 18, 56))));
+                    rosetteMat.Freeze();
+                    var rosetteModel = new GeometryModel3D(rosetteMesh, rosetteMat) { BackMaterial = rosetteMat };
+                    group.Children.Add(rosetteModel);
+                }
+
+                Color frameColor = GetBadgeFrameColor(slot);
+
+                if (_viewModel.UseAuthenticBadges)
+                {
+                    var badgeAsset = slot.IsAdventurePlanet
+                        ? (_viewModel.AdventureBadgeAsset ?? _viewModel.LevelBadgeAsset)
+                        : _viewModel.LevelBadgeAsset;
+
+                    if (badgeAsset != null)
+                    {
+                        var backingGroup = LbpCommonMeshes.BuildModelGroup(badgeAsset, badge.HalfWidth * 1.28, frameColor);
+                        var backingCenter = badge.BadgeCenter - badge.UnitNormal * 0.025;
+                        // LBP badge meshes (16006 / 642431) face local -Y outward, matching LBP decoration orientation.
+                        var backingWrapper = new Model3DGroup
+                        {
+                            Transform = LbpCommonMeshes.BuildSurfacePlacementTransform(
+                                backingCenter, badge.UnitNormal, badge.Right, badge.Up, localNegYOutward: true)
+                        };
+                        backingWrapper.Children.Add(backingGroup);
+                        group.Children.Add(backingWrapper);
+                    }
+                }
+
+                var frameMesh = EarthGeometryHelper.BuildOrientedDisc(
+                    frameCenter,
+                    badge.UnitNormal,
+                    badge.Right,
+                    badge.Up,
+                    badge.HalfWidth + borderPad,
+                    segments: 32);
+
+                var frameDiffuse = new DiffuseMaterial(new SolidColorBrush(frameColor));
+                var frameEmissive = new EmissiveMaterial(new SolidColorBrush(ScaleColor(frameColor, 0.35)));
+                var frameMaterial = new MaterialGroup();
+                frameMaterial.Children.Add(frameDiffuse);
+                frameMaterial.Children.Add(frameEmissive);
+
+                var frameModel = new GeometryModel3D(frameMesh, frameMaterial)
+                {
+                    BackMaterial = frameMaterial
+                };
+                group.Children.Add(frameModel);
+
+                // Circular icon face disc (matches LevelIconBadge circular styling)
+                var iconMesh = EarthGeometryHelper.BuildOrientedDisc(
+                    badge.BadgeCenter,
+                    badge.UnitNormal,
+                    badge.Right,
+                    badge.Up,
+                    badge.HalfWidth,
+                    segments: 32);
+
+                var iconDiffuse = new DiffuseMaterial(CreateFaceBrush(slot, frameColor));
+                var iconEmissive = new EmissiveMaterial(CreateFaceEmissiveBrush(slot));
+                var iconMaterial = new MaterialGroup();
+                iconMaterial.Children.Add(iconDiffuse);
+                iconMaterial.Children.Add(iconEmissive);
+
+                var iconModel = new GeometryModel3D(iconMesh, iconMaterial)
+                {
+                    BackMaterial = null
+                };
+                group.Children.Add(iconModel);
+
+                var refs = new BadgeVisualRefs
+                {
+                    Slot = slot,
+                    UnitNormal = badge.UnitNormal,
+                    FrameModel = frameModel,
+                    IconModel = iconModel,
+                    FrameMaterial = frameMaterial,
+                    FrameDiffuse = frameDiffuse,
+                    FrameEmissive = frameEmissive,
+                    IconDiffuse = iconDiffuse,
+                    IconEmissive = iconEmissive,
+                    BaseFrameColor = frameColor
+                };
+
+                _hitTargets[frameModel] = refs;
+                _hitTargets[iconModel] = refs;
+                _slotVisuals[slot] = refs;
+
+                if (_viewModel.SelectedSlot == slot)
+                {
+                    _selectedBadge = refs;
+                    ApplyBadgeHighlight(refs, isSelected: true, isHovered: false);
+                }
+            }
+
+            badgesVisual.Content = group;
+        }
+
+        private void OnSlotIconUpdated(EarthSlotItem slot)
+        {
+            if (!_slotVisuals.TryGetValue(slot, out var refs)) return;
+
+            var brush = CreateFaceBrush(slot, refs.BaseFrameColor);
+            refs.IconDiffuse.Brush = brush;
+            refs.IconEmissive.Brush = CreateFaceEmissiveBrush(slot);
+        }
+
+        private void OnViewModelSelectionChanged(EarthSlotItem? slot)
+        {
+            if (_selectedBadge != null)
+            {
+                ApplyBadgeHighlight(_selectedBadge, isSelected: false, isHovered: _hoveredBadge == _selectedBadge);
+                _selectedBadge = null;
+            }
+
+            if (slot != null && _slotVisuals.TryGetValue(slot, out var refs))
+            {
+                _selectedBadge = refs;
+                ApplyBadgeHighlight(refs, isSelected: true, isHovered: _hoveredBadge == refs);
+
+                if (!_suppressAutoFocusOnce && !_isDragging)
+                {
+                    FocusOnNormal(refs.UnitNormal);
+                }
+            }
+
+            _suppressAutoFocusOnce = false;
+        }
+
+        private void FocusOnNormal(Vector3D normal)
+        {
+            var (yaw, pitch) = EarthGeometryHelper.VectorToYawPitch(normal);
+            _targetYaw = yaw;
+            _targetPitch = pitch;
+            _isFocusingCamera = true;
+        }
+
+        private void ApplyBadgeHighlight(BadgeVisualRefs refs, bool isSelected, bool isHovered)
+        {
+            if (isSelected)
+            {
+                refs.FrameDiffuse.Brush = new SolidColorBrush(Colors.White);
+                refs.FrameEmissive.Brush = new SolidColorBrush(Color.FromRgb(255, 224, 102));
+            }
+            else if (isHovered)
+            {
+                refs.FrameDiffuse.Brush = new SolidColorBrush(Color.FromRgb(220, 245, 255));
+                refs.FrameEmissive.Brush = new SolidColorBrush(ScaleColor(refs.BaseFrameColor, 0.72));
+            }
+            else
+            {
+                refs.FrameDiffuse.Brush = new SolidColorBrush(refs.BaseFrameColor);
+                refs.FrameEmissive.Brush = new SolidColorBrush(ScaleColor(refs.BaseFrameColor, 0.35));
+            }
+        }
+
+        private static Brush CreateFaceBrush(EarthSlotItem slot, Color fallbackColor)
+        {
+            if (slot.IconSource is ImageSource img)
+            {
+                var ib = new ImageBrush(img) { Stretch = Stretch.UniformToFill };
+                ib.Freeze();
+                return ib;
+            }
+
+            var placeholder = new SolidColorBrush(ScaleColor(fallbackColor, 0.55));
+            placeholder.Freeze();
+            return placeholder;
+        }
+
+        private static Brush CreateFaceEmissiveBrush(EarthSlotItem slot)
+        {
+            if (slot.IconSource is ImageSource img)
+            {
+                var ib = new ImageBrush(img) { Stretch = Stretch.UniformToFill, Opacity = 0.42 };
+                ib.Freeze();
+                return ib;
+            }
+
+            var dim = new SolidColorBrush(Color.FromRgb(18, 22, 34));
+            dim.Freeze();
+            return dim;
+        }
+
+        private static Color GetBadgeFrameColor(EarthSlotItem slot)
+        {
+            if (slot.IsAdventurePlanet || slot.Level.IsMmPick)
+                return Color.FromRgb(255, 212, 71); // Gold
+
+            return slot.GameVersion switch
+            {
+                1 => Color.FromRgb(255, 152, 56), // LBP1 Orange
+                2 => Color.FromRgb(53, 198, 255), // LBP2 Cyan
+                3 => Color.FromRgb(255, 92, 168), // LBP3 Pink
+                _ => Color.FromRgb(190, 200, 220)
+            };
+        }
+
+        private static Color ScaleColor(Color c, double factor) => Color.FromRgb(
+            (byte)Math.Clamp((int)(c.R * factor), 0, 255),
+            (byte)Math.Clamp((int)(c.G * factor), 0, 255),
+            (byte)Math.Clamp((int)(c.B * factor), 0, 255));
+
+        private void ApplyCamera()
+        {
+            var (pos, look, up) = EarthGeometryHelper.BuildOrbitCamera(_yaw, _pitch, _distance);
+            earthCamera.Position = pos;
+            earthCamera.LookDirection = look;
+            earthCamera.UpDirection = up;
+            UpdateAtmosphereHalo();
+        }
+
+        private void OnRendering(object? sender, EventArgs e)
+        {
+            double now = _renderClock.Elapsed.TotalSeconds;
+            double dt = Math.Clamp(now - _lastRenderTime, 0.0, 0.05);
+            _lastRenderTime = now;
+
+            bool dirty = false;
+
+            if (_isFocusingCamera && !_isDragging)
+            {
+                double dYaw = EarthGeometryHelper.ShortestAngleDelta(_yaw, _targetYaw);
+                double dPitch = _targetPitch - _pitch;
+                double lerp = 1.0 - Math.Exp(-7.5 * dt);
+
+                _yaw += dYaw * lerp;
+                _pitch = EarthGeometryHelper.ClampPitch(_pitch + dPitch * lerp);
+                dirty = true;
+
+                if (Math.Abs(dYaw) < 0.002 && Math.Abs(dPitch) < 0.002)
+                {
+                    _yaw = _targetYaw;
+                    _pitch = _targetPitch;
+                    _isFocusingCamera = false;
+                }
+            }
+            else if (_viewModel.AutoRotate && !_isDragging && _hoveredBadge == null)
+            {
+                _yaw += dt * 0.14;
+                dirty = true;
+            }
+
+            if (dirty)
+            {
+                ApplyCamera();
+            }
+
+            UpdateAnimatedMaterials(now);
+        }
+
+        private void UpdateAnimatedMaterials(double timeSeconds)
+        {
+            if (_globeAnimatedMaterials.Count == 0 &&
+                _moonAnimatedMaterials.Count == 0 &&
+                _decorAnimatedMaterials.Count == 0)
+            {
+                return;
+            }
+
+            static void Apply(List<LbpCommonMeshes.AnimatedMaterialBinding> bindings, double t)
+            {
+                for (int i = 0; i < bindings.Count; i++)
+                {
+                    var b = bindings[i];
+                    var sample = b.Material.SampleAnimation(t, b.BaseUvScaleX, b.BaseUvScaleY);
+                    if (sample.HasUv && b.DiffuseBrush != null)
+                    {
+                        b.DiffuseBrush.Viewport = new Rect(
+                            sample.ViewportX,
+                            sample.ViewportY,
+                            Math.Max(0.01, sample.ViewportW),
+                            Math.Max(0.01, sample.ViewportH));
+                    }
+                    if (sample.HasColor && b.EmissiveBrush != null)
+                    {
+                        b.EmissiveBrush.Color = Color.FromRgb(sample.ColorR, sample.ColorG, sample.ColorB);
+                    }
+                }
+            }
+
+            Apply(_globeAnimatedMaterials, timeSeconds);
+            Apply(_moonAnimatedMaterials, timeSeconds);
+            Apply(_decorAnimatedMaterials, timeSeconds);
+        }
+
+        private BadgeVisualRefs? HitTestBadge(Point pos)
+        {
+            BadgeVisualRefs? hit = null;
+            VisualTreeHelper.HitTest(
+                earthViewport,
+                null,
+                result =>
+                {
+                    if (result is RayMeshGeometry3DHitTestResult meshHit &&
+                        meshHit.ModelHit is GeometryModel3D gm)
+                    {
+                        if (_hitTargets.TryGetValue(gm, out var refs))
+                        {
+                            hit = refs;
+                        }
+                        // Stop at the closest hit (including the globe itself) so back-side
+                        // badges behind the planet cannot be clicked through the Earth.
+                        return HitTestResultBehavior.Stop;
+                    }
+                    return HitTestResultBehavior.Continue;
+                },
+                new PointHitTestParameters(pos));
+            return hit;
+        }
+
+        private void Viewport_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            _isDragging = true;
+            _dragMoved = false;
+            _isFocusingCamera = false;
+            _lastMousePos = e.GetPosition(viewportHost);
+            _mouseDownPos = _lastMousePos;
+            ((UIElement)sender).CaptureMouse();
+        }
+
+        private void Viewport_MouseMove(object sender, MouseEventArgs e)
+        {
+            var pos = e.GetPosition(viewportHost);
+
+            if (_isDragging)
+            {
+                double dx = pos.X - _lastMousePos.X;
+                double dy = pos.Y - _lastMousePos.Y;
+                _lastMousePos = pos;
+
+                if (!_dragMoved && (pos - _mouseDownPos).Length > 4.0)
+                    _dragMoved = true;
+
+                if (_dragMoved)
+                {
+                    _yaw -= dx * 0.0068;
+                    _pitch = EarthGeometryHelper.ClampPitch(_pitch + dy * 0.0068);
+                    ApplyCamera();
+                }
+
+                hoverTooltip.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var badge = HitTestBadge(pos);
+            if (!ReferenceEquals(badge, _hoveredBadge))
+            {
+                if (_hoveredBadge != null)
+                {
+                    ApplyBadgeHighlight(_hoveredBadge, isSelected: _selectedBadge == _hoveredBadge, isHovered: false);
+                }
+
+                _hoveredBadge = badge;
+
+                if (_hoveredBadge != null)
+                {
+                    ApplyBadgeHighlight(_hoveredBadge, isSelected: _selectedBadge == _hoveredBadge, isHovered: true);
+                    hoverTitle.Text = _hoveredBadge.Slot.Level.LevelName ?? "Unnamed Level";
+                    hoverMeta.Text = $"{_hoveredBadge.Slot.GameLabel} · {_hoveredBadge.Slot.StatsSummary}";
+                    hoverTooltip.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    hoverTooltip.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            if (badge != null && hoverTooltip.Visibility == Visibility.Visible)
+            {
+                double left = Math.Min(pos.X + 16, Math.Max(8, viewportHost.ActualWidth - 260));
+                double top = Math.Min(pos.Y + 16, Math.Max(8, viewportHost.ActualHeight - 56));
+                hoverTooltip.Margin = new Thickness(left, top, 0, 0);
+            }
+        }
+
+        private void Viewport_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_isDragging) return;
+            _isDragging = false;
+            ((UIElement)sender).ReleaseMouseCapture();
+
+            if (!_dragMoved)
+            {
+                var pos = e.GetPosition(viewportHost);
+                var badge = HitTestBadge(pos);
+                if (badge != null)
+                {
+                    if (!ReferenceEquals(_viewModel.SelectedSlot, badge.Slot))
+                    {
+                        _suppressAutoFocusOnce = true;
+                        _viewModel.SelectedSlot = badge.Slot;
+                    }
+                    lstSlots.ScrollIntoView(badge.Slot);
+                }
+            }
+        }
+
+        private void Viewport_MouseLeave(object sender, MouseEventArgs e)
+        {
+            if (_hoveredBadge != null)
+            {
+                ApplyBadgeHighlight(_hoveredBadge, isSelected: _selectedBadge == _hoveredBadge, isHovered: false);
+                _hoveredBadge = null;
+            }
+            hoverTooltip.Visibility = Visibility.Collapsed;
+        }
+
+        private void Viewport_MouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            double delta = -e.Delta * 0.0022;
+            _distance = Math.Clamp(_distance + delta, MinDistance, MaxDistance);
+            ApplyCamera();
+        }
+
+        private void ViewportHost_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            LayoutStarfield();
+        }
+
+        private void LstSlots_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (_viewModel.SelectedSlot != null && _slotNormals.TryGetValue(_viewModel.SelectedSlot, out var normal))
+            {
+                FocusOnNormal(normal);
+            }
+        }
+
+        private void BtnResetView_Click(object sender, RoutedEventArgs e)
+        {
+            _distance = DefaultDistance;
+            _targetYaw = Math.PI + 0.35;
+            _targetPitch = 0.25;
+            _isFocusingCamera = true;
+            ApplyCamera();
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            CompositionTarget.Rendering -= OnRendering;
+            _viewModel.PositionsInvalidated -= RebuildBadges;
+            _viewModel.IconUpdated -= OnSlotIconUpdated;
+            _viewModel.PlanetTextureUpdated -= OnPlanetTextureUpdated;
+            _viewModel.GlobeModelUpdated -= RebuildGlobeModel;
+            _viewModel.StickerOverlayUpdated -= RebuildStickerOverlay;
+            _viewModel.MoonModelUpdated -= RebuildMoonModel;
+            _viewModel.DecorationsUpdated -= RebuildDecorations;
+            _viewModel.AvatarUpdated -= RebuildPolaroid;
+            _viewModel.LightingUpdated -= ApplyPlanetLighting;
+            _viewModel.SelectionChanged -= OnViewModelSelectionChanged;
+            _viewModel.Cleanup();
+            base.OnClosed(e);
+        }
+    }
+}

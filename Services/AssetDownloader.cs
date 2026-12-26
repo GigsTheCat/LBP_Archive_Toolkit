@@ -1,3 +1,4 @@
+using LbpArchiveToolkit.Configuration;
 using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Utils;
 using Microsoft.Data.Sqlite;
@@ -814,6 +815,88 @@ namespace LbpArchiveToolkit.Services
             if (srv == "bonsai" || srv == "refresh") return $"https://lbp.lbpbonsai.com/api/v3/assets/{h}/download";
             if (srv == "archive") return $"https://archive.org/download/dry23r{h[0]}/dry{h.Substring(0, 2)}.zip/{h.Substring(0, 2)}%2F{h.Substring(2, 2)}%2F{h}";
             return $"https://lbparchive.zaprit.fish/{h.Substring(0, 2)}/{h.Substring(2, 2)}/{h}";
+        }
+
+        /// <summary>
+        /// Fetches raw serialized bytes for a single resource reference (GUID via GameDataService,
+        /// or SHA-1 via configured local archive / HTTP server) with a strict size cap.
+        /// </summary>
+        public static async Task<byte[]?> FetchResourceBytesAsync(
+            string? resourceRef,
+            HttpClient client,
+            int preferredGame,
+            int maxBytes,
+            CancellationToken token)
+        {
+            if (string.IsNullOrWhiteSpace(resourceRef) || !IsValidHash(resourceRef) || maxBytes <= 0)
+                return null;
+
+            string normalized = resourceRef.Trim().ToLowerInvariant();
+            if (normalized.Length <= 8)
+            {
+                if (!GameDataService.IsConfigured || !GameDataService.TryParseGuid(normalized, out _))
+                    return null;
+
+                byte[]? guidBytes = await GameDataService.TryExtractGuidAssetAsync(normalized, preferredGame, token).ConfigureAwait(false);
+                if (guidBytes == null || guidBytes.Length == 0 || guidBytes.Length > maxBytes)
+                    return null;
+                return guidBytes;
+            }
+
+            if (normalized.Length != 40)
+                return null;
+
+            bool useLocal = string.Equals(ConfigManager.DownloadServer, "local", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrWhiteSpace(ConfigManager.LocalArchivePath);
+            if (useLocal)
+            {
+                byte[]? localBytes = await ExtractLocalArchiveToMemoryAsync(normalized, ConfigManager.LocalArchivePath, token).ConfigureAwait(false);
+                if (localBytes != null && localBytes.Length > 0 && localBytes.Length <= maxBytes)
+                    return localBytes;
+            }
+
+            string url = GetDownloadUrl(normalized, ConfigManager.DownloadServer);
+            if (string.IsNullOrEmpty(url))
+                return null;
+
+            try
+            {
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    return null;
+
+                long? contentLength = response.Content.Headers.ContentLength;
+                if (contentLength.HasValue && contentLength.Value > maxBytes)
+                    return null;
+
+                await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                using var ms = new MemoryStream(contentLength.HasValue ? (int)Math.Min(contentLength.Value, maxBytes) : 4096);
+                byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16384);
+                try
+                {
+                    int read;
+                    while ((read = await stream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                    {
+                        if (ms.Length + read > maxBytes)
+                            return null;
+                        ms.Write(buffer, 0, read);
+                    }
+                    return ms.Length > 0 ? ms.ToArray() : null;
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("AssetDownloader.FetchResourceBytesAsync", ex);
+                return null;
+            }
         }
 
         private class DownloadContext

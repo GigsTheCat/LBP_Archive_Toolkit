@@ -1,0 +1,471 @@
+using LbpArchiveToolkit.Services;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
+
+namespace LbpArchiveToolkit.Utils
+{
+    /// <summary>
+    /// Built-in mesh GUIDs from cwlib's CommonMeshes.java and reusable loader for turning
+    /// RMesh + diffuse-only RGfxMaterial + RTexture resources into WPF Model3DGroups.
+    /// </summary>
+    public static class LbpCommonMeshes
+    {
+        public const uint PolaroidGuid = 27162;
+        public const uint BubbleGuid = 68653;
+        public const uint LevelBadgeGuid = 16006;
+        public const uint AdventureBadgeGuid = 642431;
+
+        // Verified from real user.planets archive files (earth2 / moon2 Things).
+        public const uint EarthMeshGuid = 10173;
+        public const uint EarthShadowMeshGuid = 144897;
+        public const uint MoonMeshGuid = 15982;
+        public const uint MoonShadowMeshGuid = 145741;
+
+        public sealed record AnimatedMaterialBinding(
+            ImageBrush? DiffuseBrush,
+            SolidColorBrush? EmissiveBrush,
+            LbpMaterialData Material,
+            float BaseUvScaleX,
+            float BaseUvScaleY);
+
+        public sealed record LoadedMeshPrimitive(
+            MeshGeometry3D Geometry,
+            MeshGeometry3D? DecalGeometry,
+            DecodedStickerImage? DiffuseTexture,
+            int Region = 0,
+            float UvScaleX = 1.0f,
+            float UvScaleY = 1.0f,
+            LbpMaterialData? MaterialData = null);
+
+        public sealed record LoadedLbpMeshAsset(
+            List<LoadedMeshPrimitive> Primitives,
+            Point3D BoundsCenter,
+            double BoundsRadius,
+            LbpMeshBone[] Bones,
+            IReadOnlyList<Matrix3D>? BoneLocalPoses = null);
+
+        /// <summary>
+        /// Maps built-in LBP1 <c>cloth_earth.mol</c> (GUID 10173) default layer material GUIDs
+        /// to their corresponding LBP2/LBP3 <c>PMaterialOverride</c> region IDs when <c>Primitive.Region == 0</c>.
+        /// </summary>
+        public static uint MapDefaultPlanetMaterialToRegion(uint matGuid) => matGuid switch
+        {
+            15758u => PlanetLevelParser.EarthLayer0OceanRegion,
+            15760u => PlanetLevelParser.EarthLayer1Region,
+            15762u => PlanetLevelParser.EarthLayer2Region,
+            15764u => PlanetLevelParser.EarthLayer3Region,
+            15766u => PlanetLevelParser.EarthLayer4Region,
+            _ => 0u
+        };
+
+        public static async Task<LoadedLbpMeshAsset?> LoadMeshAssetAsync(
+            string meshRefHex,
+            HttpClient client,
+            int preferredGame,
+            CancellationToken token,
+            ConcurrentDictionary<string, DecodedStickerImage?>? textureMemo = null,
+            ConcurrentDictionary<string, LbpMaterialData?>? materialMemo = null,
+            IReadOnlyDictionary<uint, PlanetRegionOverride>? regionOverrides = null,
+            bool applySkinning = false,
+            IReadOnlyList<Matrix3D>? boneLocalPoses = null)
+        {
+            byte[]? meshBytes = await AssetDownloader.FetchResourceBytesAsync(
+                meshRefHex, client, preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
+            if (meshBytes == null || token.IsCancellationRequested) return null;
+
+            var meshData = LbpMeshData.TryParse(meshBytes);
+            if (meshData == null || meshData.Primitives.Count == 0) return null;
+
+            if (applySkinning && meshData.Bones.Length > 0)
+            {
+                meshData = meshData.ApplySkinning(boneLocalPoses);
+            }
+
+            var loadedPrimitives = new List<LoadedMeshPrimitive>(meshData.Primitives.Count);
+
+            foreach (var prim in meshData.Primitives)
+            {
+                if (token.IsCancellationRequested) return null;
+
+                var wpfGeom = meshData.BuildWpfMesh(prim, useDecalUv: false);
+                if (wpfGeom == null) continue;
+                var decalGeom = meshData.AttributeCount > 1
+                    ? meshData.BuildWpfMesh(prim, useDecalUv: true)
+                    : wpfGeom;
+
+                DecodedStickerImage? diffuseTex = null;
+                LbpMaterialData? matData = null;
+                LbpResourceRef? effectiveMatRef = prim.MaterialRef;
+                float uvScaleX = 1.0f;
+                float uvScaleY = 1.0f;
+
+                uint regionKey = unchecked((uint)prim.Region);
+                if (regionKey == 0 && prim.MaterialRef is { IsGuid: true } defaultMat)
+                {
+                    regionKey = MapDefaultPlanetMaterialToRegion(defaultMat.Guid);
+                }
+
+                if (regionOverrides != null && regionKey != 0 && regionOverrides.TryGetValue(regionKey, out var ov))
+                {
+                    if (ov.MaterialRef.HasValue)
+                        effectiveMatRef = ov.MaterialRef;
+                    if (float.IsFinite(ov.UvScaleX) && Math.Abs(ov.UvScaleX) > 0.01f)
+                        uvScaleX = ov.UvScaleX;
+                    if (float.IsFinite(ov.UvScaleY) && Math.Abs(ov.UvScaleY) > 0.01f)
+                        uvScaleY = ov.UvScaleY;
+                }
+
+                if (effectiveMatRef.HasValue)
+                {
+                    string matKey = effectiveMatRef.Value.DisplayKey;
+                    if (materialMemo != null && materialMemo.TryGetValue(matKey, out var cachedMat))
+                    {
+                        matData = cachedMat;
+                    }
+                    else
+                    {
+                        byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
+                            matKey, client, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
+                        matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
+                        if (materialMemo != null) materialMemo[matKey] = matData;
+                    }
+
+                    var texRef = matData?.PrimaryTextureRef;
+                    if (texRef.HasValue)
+                    {
+                        string texKey = texRef.Value.DisplayKey;
+                        if (textureMemo != null && textureMemo.TryGetValue(texKey, out var cachedTex))
+                        {
+                            diffuseTex = cachedTex;
+                        }
+                        else
+                        {
+                            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
+                                texKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+                            diffuseTex = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
+                            if (textureMemo != null) textureMemo[texKey] = diffuseTex;
+                        }
+                    }
+                }
+
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData));
+            }
+
+            if (loadedPrimitives.Count == 0) return null;
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses);
+        }
+
+        /// <summary>
+        /// Builds a WPF Model3DGroup in the mesh's native LBP local space (preserving pivot &amp; scale),
+        /// used for decorations positioned directly via their exact 4x4 Offset matrix.
+        /// </summary>
+        public static Model3DGroup BuildModelGroupUnscaled(
+            LoadedLbpMeshAsset asset,
+            Color fallbackColor,
+            List<AnimatedMaterialBinding>? animatedBindings = null)
+        {
+            var group = new Model3DGroup();
+            foreach (var prim in asset.Primitives)
+            {
+                bool isAnimated = animatedBindings != null && prim.MaterialData?.HasAnimation == true;
+                Brush brush = CreatePrimitiveBrush(prim, fallbackColor, freeze: !isAnimated);
+
+                Material mat;
+                if (isAnimated && prim.MaterialData != null)
+                {
+                    var mg = new MaterialGroup();
+                    var diffuse = new DiffuseMaterial(brush);
+                    mg.Children.Add(diffuse);
+
+                    SolidColorBrush? emissiveBrush = null;
+                    if (prim.MaterialData.HasColorAnimation)
+                    {
+                        emissiveBrush = new SolidColorBrush(Colors.Black);
+                        mg.Children.Add(new EmissiveMaterial(emissiveBrush));
+                    }
+
+                    animatedBindings!.Add(new AnimatedMaterialBinding(
+                        brush as ImageBrush,
+                        emissiveBrush,
+                        prim.MaterialData,
+                        prim.UvScaleX,
+                        prim.UvScaleY));
+                    mat = mg;
+                }
+                else
+                {
+                    var dm = new DiffuseMaterial(brush);
+                    dm.Freeze();
+                    mat = dm;
+                }
+
+                var model = new GeometryModel3D(prim.Geometry, mat) { BackMaterial = mat };
+                group.Children.Add(model);
+            }
+            return group;
+        }
+
+        /// <summary>
+        /// Builds a transparent decal overlay mesh using the mesh's last UV channel (matching cwlib-gl),
+        /// slightly lifted along vertex normals so stickers sit flush on earth2 without Z-fighting.
+        /// </summary>
+        public static Model3DGroup BuildStickerOverlayGroup(
+            LoadedLbpMeshAsset earthAsset,
+            BitmapSource stickerAtlas,
+            double targetRadius,
+            double normalLiftWorldUnits = 2.5)
+        {
+            var group = new Model3DGroup();
+            double scale = targetRadius / Math.Max(1e-5, earthAsset.BoundsRadius);
+
+            var ib = new ImageBrush(stickerAtlas)
+            {
+                TileMode = TileMode.Tile,
+                ViewportUnits = BrushMappingMode.Absolute,
+                Viewport = new System.Windows.Rect(0, 0, 1, 1)
+            };
+            ib.Freeze();
+            var mat = new DiffuseMaterial(ib);
+            mat.Freeze();
+
+            foreach (var prim in earthAsset.Primitives)
+            {
+                var src = prim.DecalGeometry ?? prim.Geometry;
+                var lifted = new MeshGeometry3D();
+                for (int i = 0; i < src.Positions.Count; i++)
+                {
+                    var p = src.Positions[i];
+                    var n = i < src.Normals.Count ? src.Normals[i] : new Vector3D(0, 0, 1);
+                    if (n.LengthSquared > 1e-10) n.Normalize();
+                    lifted.Positions.Add(p + n * normalLiftWorldUnits);
+                    lifted.Normals.Add(n);
+                    if (i < src.TextureCoordinates.Count)
+                        lifted.TextureCoordinates.Add(src.TextureCoordinates[i]);
+                }
+                lifted.TriangleIndices = src.TriangleIndices.Clone();
+                lifted.Freeze();
+                group.Children.Add(new GeometryModel3D(lifted, mat) { BackMaterial = null });
+            }
+
+            var xform = new Transform3DGroup();
+            xform.Children.Add(new TranslateTransform3D(-earthAsset.BoundsCenter.X, -earthAsset.BoundsCenter.Y, -earthAsset.BoundsCenter.Z));
+            xform.Children.Add(new ScaleTransform3D(scale, scale, scale));
+            xform.Freeze();
+            group.Transform = xform;
+            return group;
+        }
+
+        /// <summary>
+        /// Intersects a ray from the origin along <paramref name="unitDir"/> with the transformed mesh
+        /// (centered at BoundsCenter and scaled to <paramref name="targetRadius"/>) to find the exact
+        /// surface radius at that direction. Returns <paramref name="targetRadius"/> when no triangle is hit.
+        /// </summary>
+        public static double SampleSurfaceRadius(LoadedLbpMeshAsset asset, Vector3D unitDir, double targetRadius)
+        {
+            var dir = unitDir;
+            if (dir.LengthSquared < 1e-12) return targetRadius;
+            dir.Normalize();
+
+            double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
+            var cx = asset.BoundsCenter.X;
+            var cy = asset.BoundsCenter.Y;
+            var cz = asset.BoundsCenter.Z;
+
+            double bestT = -1.0;
+            const double eps = 1e-7;
+
+            foreach (var prim in asset.Primitives)
+            {
+                var positions = prim.Geometry.Positions;
+                var indices = prim.Geometry.TriangleIndices;
+                for (int i = 0; i + 2 < indices.Count; i += 3)
+                {
+                    var p0 = positions[indices[i]];
+                    var p1 = positions[indices[i + 1]];
+                    var p2 = positions[indices[i + 2]];
+
+                    // Transform triangle into centered/scaled world space (ray origin is 0,0,0).
+                    var v0 = new Vector3D((p0.X - cx) * scale, (p0.Y - cy) * scale, (p0.Z - cz) * scale);
+                    var v1 = new Vector3D((p1.X - cx) * scale, (p1.Y - cy) * scale, (p1.Z - cz) * scale);
+                    var v2 = new Vector3D((p2.X - cx) * scale, (p2.Y - cy) * scale, (p2.Z - cz) * scale);
+
+                    var e1 = v1 - v0;
+                    var e2 = v2 - v0;
+                    var h = Vector3D.CrossProduct(dir, e2);
+                    double a = Vector3D.DotProduct(e1, h);
+                    if (Math.Abs(a) < eps) continue;
+
+                    double f = 1.0 / a;
+                    var s = -v0; // origin - v0
+                    double u = f * Vector3D.DotProduct(s, h);
+                    if (u < -1e-4 || u > 1.0 + 1e-4) continue;
+
+                    var q = Vector3D.CrossProduct(s, e1);
+                    double v = f * Vector3D.DotProduct(dir, q);
+                    if (v < -1e-4 || u + v > 1.0 + 1e-4) continue;
+
+                    double t = f * Vector3D.DotProduct(e2, q);
+                    if (t > bestT && t > 1e-4)
+                        bestT = t;
+                }
+            }
+
+            return bestT > 0 ? bestT : targetRadius;
+        }
+
+        private static Brush CreatePrimitiveBrush(LoadedMeshPrimitive prim, Color fallbackColor, bool freeze = true)
+        {
+            if (prim.DiffuseTexture.HasValue && prim.DiffuseTexture.Value.Width > 0 && prim.DiffuseTexture.Value.Height > 0)
+            {
+                var tex = prim.DiffuseTexture.Value;
+                var bmp = BitmapSource.Create(tex.Width, tex.Height, 96, 96, PixelFormats.Bgra32, null, tex.BgraPixels, tex.Width * 4);
+                bmp.Freeze();
+                var ib = new ImageBrush(bmp)
+                {
+                    TileMode = TileMode.Tile,
+                    ViewportUnits = BrushMappingMode.Absolute,
+                    Viewport = new System.Windows.Rect(0, 0, 1.0 / Math.Max(0.05, Math.Abs(prim.UvScaleX)), 1.0 / Math.Max(0.05, Math.Abs(prim.UvScaleY)))
+                };
+                if (freeze) ib.Freeze();
+                return ib;
+            }
+
+            var sb = new SolidColorBrush(fallbackColor);
+            if (freeze) sb.Freeze();
+            return sb;
+        }
+
+        /// <summary>
+        /// Builds a WPF Model3DGroup centered on its bounds (or preserving its native local pivot when
+        /// <paramref name="preservePivot"/> is true) and scaled to targetRadius.
+        /// </summary>
+        public static Model3DGroup BuildModelGroup(
+            LoadedLbpMeshAsset asset,
+            double targetRadius,
+            Color fallbackColor,
+            bool preservePivot = false,
+            List<AnimatedMaterialBinding>? animatedBindings = null)
+        {
+            var group = BuildModelGroupUnscaled(asset, fallbackColor, animatedBindings);
+            double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
+
+            var xform = new Transform3DGroup();
+            if (!preservePivot)
+                xform.Children.Add(new TranslateTransform3D(-asset.BoundsCenter.X, -asset.BoundsCenter.Y, -asset.BoundsCenter.Z));
+            xform.Children.Add(new ScaleTransform3D(scale, scale, scale));
+            xform.Freeze();
+            group.Transform = xform;
+            return group;
+        }
+
+        /// <summary>
+        /// Resolves the local pose matrix (relative to the planet's root locator bone) for the specified
+        /// bone index, preferring live <c>PRenderMesh.boneThings</c> poses from the planet LVL and
+        /// falling back to the mesh's rest-pose bone transform relative to the root bone.
+        /// </summary>
+        public static Matrix3D GetBoneLocalPose(LoadedLbpMeshAsset earthAsset, int boneIndex)
+        {
+            if (earthAsset.BoneLocalPoses != null && (uint)boneIndex < (uint)earthAsset.BoneLocalPoses.Count)
+            {
+                return earthAsset.BoneLocalPoses[boneIndex];
+            }
+
+            if (earthAsset.Bones != null && (uint)boneIndex < (uint)earthAsset.Bones.Length)
+            {
+                var root = GetRootBone(earthAsset);
+                if (root != null)
+                {
+                    return Matrix3D.Multiply(earthAsset.Bones[boneIndex].SkinPoseMatrix, root.InvSkinPoseMatrix);
+                }
+            }
+
+            return Matrix3D.Identity;
+        }
+
+        /// <summary>
+        /// Builds the placement matrix for a decoration mesh in earth2's root-locator coordinate space.
+        /// Uses <paramref name="offset"/> directly on the decoration's bind-pose vertices (without the
+        /// decoration's own <c>InvSkinPoseMatrix</c>) and transforms from <c>boneThings[parentBone]</c>
+        /// local space into earth2's root space via <paramref name="parentBoneLocalPose"/>.
+        /// </summary>
+        public static Matrix3D BuildDecorationMatrix(
+            LoadedLbpMeshAsset asset,
+            Matrix3D offset,
+            Matrix3D? parentBoneLocalPose = null)
+        {
+            _ = asset;
+            if (parentBoneLocalPose is Matrix3D bonePose && !bonePose.IsIdentity)
+            {
+                return Matrix3D.Multiply(offset, bonePose);
+            }
+
+            return offset;
+        }
+
+        public static LbpMeshBone? GetRootBone(LoadedLbpMeshAsset asset)
+        {
+            if (asset.Bones == null || asset.Bones.Length == 0)
+                return null;
+            for (int i = 0; i < asset.Bones.Length; i++)
+            {
+                if (asset.Bones[i].Parent == -1)
+                    return asset.Bones[i];
+            }
+            return asset.Bones[0];
+        }
+
+        /// <summary>
+        /// Builds an orthonormal world transform placing a local +Z-facing centered mesh onto a globe surface,
+        /// or (when <paramref name="localNegYOutward"/> is true) matching LBP decoration orientation where local -Y points outward.
+        /// </summary>
+        public static MatrixTransform3D BuildSurfacePlacementTransform(
+            Point3D surfacePoint,
+            Vector3D unitNormal,
+            Vector3D right,
+            Vector3D up,
+            double spinAngleRad = 0.0,
+            double uniformScale = 1.0,
+            bool reversed = false,
+            bool localNegYOutward = false)
+        {
+            double c = Math.Cos(spinAngleRad);
+            double s = Math.Sin(spinAngleRad);
+            var r = right * c + up * s;
+            var u = -right * s + up * c;
+            if (reversed) r = -r;
+
+            double sx = uniformScale;
+            Matrix3D m;
+            if (localNegYOutward)
+            {
+                // LBP decorations align local -Y outward along unitNormal (rowY = -unitNormal).
+                var yAxis = -unitNormal;
+                var zAxis = Vector3D.CrossProduct(r, yAxis);
+                if (zAxis.LengthSquared > 1e-12) zAxis.Normalize();
+                m = new Matrix3D(
+                    r.X * sx, r.Y * sx, r.Z * sx, 0,
+                    yAxis.X * sx, yAxis.Y * sx, yAxis.Z * sx, 0,
+                    zAxis.X * sx, zAxis.Y * sx, zAxis.Z * sx, 0,
+                    surfacePoint.X, surfacePoint.Y, surfacePoint.Z, 1);
+            }
+            else
+            {
+                m = new Matrix3D(
+                    r.X * sx, r.Y * sx, r.Z * sx, 0,
+                    u.X * sx, u.Y * sx, u.Z * sx, 0,
+                    unitNormal.X * sx, unitNormal.Y * sx, unitNormal.Z * sx, 0,
+                    surfacePoint.X, surfacePoint.Y, surfacePoint.Z, 1);
+            }
+            var t = new MatrixTransform3D(m);
+            t.Freeze();
+            return t;
+        }
+    }
+}

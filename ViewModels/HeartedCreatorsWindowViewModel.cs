@@ -28,6 +28,7 @@ namespace LbpArchiveToolkit.ViewModels
         private void InvalidateCommands()
         {
             (RemoveCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewUserEarthCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ViewUserObjectsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
@@ -45,6 +46,7 @@ namespace LbpArchiveToolkit.ViewModels
         public bool IsViewObjectsVisible { get; set => SetProperty(ref field, value); }
 
         public ICommand RemoveCommand { get; }
+        public ICommand ViewUserEarthCommand { get; }
         public ICommand ViewUserLevelsCommand { get; }
         public ICommand ViewUserContributionsCommand { get; }
         public ICommand ViewUserObjectsCommand { get; }
@@ -57,6 +59,7 @@ namespace LbpArchiveToolkit.ViewModels
             _viewService = viewService;
 
             RemoveCommand = new RelayCommand(ExecuteRemove, CanExecuteAction);
+            ViewUserEarthCommand = new RelayCommand(ExecuteViewUserEarth, CanExecuteAction);
             ViewUserLevelsCommand = new RelayCommand(ExecuteViewUserLevels, CanExecuteAction);
             ViewUserContributionsCommand = new RelayCommand(ExecuteViewUserContributions, CanExecuteAction);
             ViewUserObjectsCommand = new RelayCommand(ExecuteViewUserObjects, CanExecuteAction);
@@ -148,6 +151,14 @@ namespace LbpArchiveToolkit.ViewModels
                         SelectedUser = HeartedList[0];
                     }
                 }
+            }
+        }
+
+        private void ExecuteViewUserEarth(object? parameter)
+        {
+            if (SelectedUser != null)
+            {
+                _viewService.OpenCreatorEarth(SelectedUser.NpHandle);
             }
         }
 
