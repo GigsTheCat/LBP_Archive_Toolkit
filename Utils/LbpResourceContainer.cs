@@ -15,8 +15,23 @@ namespace LbpArchiveToolkit.Utils
         public string DisplayKey => IsSha1 ? Sha1Hex : $"{Guid:x8}";
     }
 
+    public sealed record StaticMeshPrimitiveInfo(
+        LbpResourceRef? MaterialRef,
+        int VertexStart,
+        int IndexStart,
+        int NumIndices,
+        byte PrimitiveType);
+
+    public sealed record StaticMeshHeaderInfo(
+        LbpResourceRef? LightmapRef,
+        LbpResourceRef? RisemapRef,
+        LbpResourceRef? FallmapRef,
+        int IndexBufferSize,
+        int VertexStreamSize,
+        List<StaticMeshPrimitiveInfo> Primitives);
+
     /// <summary>
-    /// Minimal read-only parser for LittleBigPlanet binary resource containers (e.g. LVLb / LVLe),
+    /// Minimal read-only parser for LittleBigPlanet binary resource containers (e.g. LVLb / LVLe / SMHb),
     /// ported directly from cwlib's SerializedResource and Compressor classes.
     /// </summary>
     public sealed class LbpResourceContainer
@@ -43,6 +58,7 @@ namespace LbpArchiveToolkit.Utils
         public byte CompressionFlags { get; init; }
         public bool IsCompressed { get; init; }
         public List<LbpResourceRef> Dependencies { get; init; } = [];
+        public StaticMeshHeaderInfo? MeshInfo { get; init; }
         public byte[] Data { get; init; } = [];
 
         public static LbpResourceContainer? TryParse(byte[]? raw)
@@ -63,8 +79,8 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (method == (byte)'b')
                 {
-                    if (!TryReadHeader(work, workLen, ref pos, out int head, out int depTableOffset,
-                            out short branchId, out short branchRev, out byte compFlags, out bool isComp, out var deps))
+                    if (!TryReadHeader(magic, work, workLen, ref pos, out int head, out int depTableOffset,
+                            out short branchId, out short branchRev, out byte compFlags, out bool isComp, out var deps, out var meshInfo))
                         return null;
 
                     byte[]? payload = ExtractPayload(work, workLen, pos, depTableOffset, isComp);
@@ -80,14 +96,15 @@ namespace LbpArchiveToolkit.Utils
                         CompressionFlags = compFlags,
                         IsCompressed = isComp,
                         Dependencies = deps,
+                        MeshInfo = meshInfo,
                         Data = payload
                     };
                 }
                 else
                 {
                     // 'e' = XXTEA-encrypted binary resource: read header up to encrypted block, decrypt, then parse payload.
-                    if (!TryReadHeader(raw, raw.Length, ref pos, out int head, out int depTableOffset,
-                            out short branchId, out short branchRev, out byte compFlags, out bool isComp, out var deps))
+                    if (!TryReadHeader(magic, raw, raw.Length, ref pos, out int head, out int depTableOffset,
+                            out short branchId, out short branchRev, out byte compFlags, out bool isComp, out var deps, out var meshInfo))
                         return null;
 
                     if (pos + 4 > raw.Length) return null;
@@ -116,6 +133,7 @@ namespace LbpArchiveToolkit.Utils
                         CompressionFlags = compFlags,
                         IsCompressed = isComp,
                         Dependencies = deps,
+                        MeshInfo = meshInfo,
                         Data = payload
                     };
                 }
@@ -133,6 +151,7 @@ namespace LbpArchiveToolkit.Utils
         }
 
         private static bool TryReadHeader(
+            string magic,
             byte[] buf,
             int len,
             ref int pos,
@@ -142,7 +161,8 @@ namespace LbpArchiveToolkit.Utils
             out short branchRev,
             out byte compFlags,
             out bool isComp,
-            out List<LbpResourceRef> deps)
+            out List<LbpResourceRef> deps,
+            out StaticMeshHeaderInfo? meshInfo)
         {
             head = 0;
             depTableOffset = -1;
@@ -151,6 +171,7 @@ namespace LbpArchiveToolkit.Utils
             compFlags = 0;
             isComp = true;
             deps = [];
+            meshInfo = null;
 
             if (pos + 4 > len) return false;
             head = BinaryPrimitives.ReadInt32BigEndian(buf.AsSpan(pos, 4));
@@ -171,27 +192,86 @@ namespace LbpArchiveToolkit.Utils
 
                 if (head >= 0x189)
                 {
-                    if (head >= 0x271)
+                    if (string.Equals(magic, "SMH", StringComparison.Ordinal))
                     {
-                        if (pos + 4 > len) return false;
-                        branchId = BinaryPrimitives.ReadInt16BigEndian(buf.AsSpan(pos, 2));
-                        branchRev = BinaryPrimitives.ReadInt16BigEndian(buf.AsSpan(pos + 2, 2));
-                        pos += 4;
+                        meshInfo = TryReadStaticMeshInfo(buf, depTableOffset, ref pos, head & 0xFFFF);
+                        if (meshInfo == null) return false;
                     }
-
-                    bool isLeerdammerComp = head == 0x4C440272 && branchId == 0x4C44 && branchRev >= 2;
-                    if (head >= 0x297 || isLeerdammerComp)
+                    else
                     {
+                        if (head >= 0x271)
+                        {
+                            if (pos + 4 > len) return false;
+                            branchId = BinaryPrimitives.ReadInt16BigEndian(buf.AsSpan(pos, 2));
+                            branchRev = BinaryPrimitives.ReadInt16BigEndian(buf.AsSpan(pos + 2, 2));
+                            pos += 4;
+                        }
+
+                        bool isLeerdammerComp = head == 0x4C440272 && branchId == 0x4C44 && branchRev >= 2;
+                        if (head >= 0x297 || isLeerdammerComp)
+                        {
+                            if (pos + 1 > len) return false;
+                            compFlags = buf[pos++];
+                        }
+
                         if (pos + 1 > len) return false;
-                        compFlags = buf[pos++];
+                        isComp = buf[pos++] != 0;
                     }
-
-                    if (pos + 1 > len) return false;
-                    isComp = buf[pos++] != 0;
                 }
             }
 
             return true;
+        }
+
+        private static StaticMeshHeaderInfo? TryReadStaticMeshInfo(byte[] buf, int limit, ref int pos, int version)
+        {
+            try
+            {
+                var r = new LbpBinaryReader(buf, 0) { Position = pos };
+
+                var lightmap = r.ReadResourceDescriptor(version, ResTypeTexture);
+                var risemap = r.ReadResourceDescriptor(version, ResTypeTexture);
+                var fallmap = r.ReadResourceDescriptor(version, ResTypeTexture);
+
+                int primCount = r.ReadI32();
+                int nodeCount = r.ReadI32();
+                int indexBufferSize = r.ReadI32();
+                int vertexStreamSize = r.ReadI32();
+
+                if (primCount < 0 || primCount > 4096 || nodeCount < 0 || nodeCount > 16384 ||
+                    indexBufferSize < 0 || vertexStreamSize < 0)
+                    return null;
+
+                var primitives = new List<StaticMeshPrimitiveInfo>(primCount);
+                for (int i = 0; i < primCount; i++)
+                {
+                    _ = r.ReadV4(); // min
+                    _ = r.ReadV4(); // max
+                    var gmat = r.ReadResourceDescriptor(version, 7 /* GFX_MATERIAL */);
+                    int vertexStart = r.ReadI32();
+                    int indexStart = r.ReadI32();
+                    int numIndices = r.ReadI32();
+                    byte primType = r.ReadByte();
+                    primitives.Add(new StaticMeshPrimitiveInfo(gmat, vertexStart, indexStart, numIndices, primType));
+                }
+
+                // Skip StaticMeshTreeNode entries: min(v3=12) + firstChild(2) + nextSibling(2) + max(v3=12) + firstPrim(2) + numPrims(2) = 32 bytes each
+                long skipNodes = (long)nodeCount * 32;
+                if (r.Position + skipNodes + 4 > limit)
+                    return null;
+                r.Position += (int)skipNodes;
+
+                int marker = r.ReadI32();
+                if (marker != 0x48454C50) // "HELP"
+                    return null;
+
+                pos = r.Position;
+                return new StaticMeshHeaderInfo(lightmap, risemap, fallmap, indexBufferSize, vertexStreamSize, primitives);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static bool TryReadDependencies(byte[] buf, int len, int tableOffset, out List<LbpResourceRef> deps)

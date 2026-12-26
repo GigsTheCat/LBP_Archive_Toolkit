@@ -66,6 +66,88 @@ namespace LbpArchiveToolkit.Utils
             _ => 0u
         };
 
+        public static async Task<LoadedLbpMeshAsset?> LoadStaticMeshAssetAsync(
+            string staticMeshRefHex,
+            HttpClient client,
+            int preferredGame,
+            CancellationToken token,
+            ConcurrentDictionary<string, DecodedStickerImage?>? textureMemo = null,
+            ConcurrentDictionary<string, LbpMaterialData?>? materialMemo = null)
+        {
+            byte[]? meshBytes = await AssetDownloader.FetchResourceBytesAsync(
+                staticMeshRefHex, client, preferredGame, maxBytes: 24 * 1024 * 1024, token).ConfigureAwait(false);
+            if (meshBytes == null || token.IsCancellationRequested) return null;
+
+            var meshData = LbpStaticMeshData.TryParse(meshBytes);
+            if (meshData == null || meshData.Primitives.Count == 0) return null;
+
+            var loadedPrimitives = new List<LoadedMeshPrimitive>(meshData.Primitives.Count);
+            foreach (var prim in meshData.Primitives)
+            {
+                if (token.IsCancellationRequested) return null;
+
+                var wpfGeom = meshData.BuildWpfMesh(prim);
+                if (wpfGeom == null) continue;
+
+                DecodedStickerImage? diffuseTex = null;
+                DecodedStickerImage? specularTex = null;
+                LbpMaterialData? matData = null;
+
+                if (prim.MaterialRef.HasValue)
+                {
+                    string matKey = prim.MaterialRef.Value.DisplayKey;
+                    if (materialMemo != null && materialMemo.TryGetValue(matKey, out var cachedMat))
+                    {
+                        matData = cachedMat;
+                    }
+                    else
+                    {
+                        byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
+                            matKey, client, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
+                        matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
+                        if (materialMemo != null) materialMemo[matKey] = matData;
+                    }
+
+                    var texRef = matData?.PrimaryTextureRef;
+                    if (texRef.HasValue)
+                    {
+                        string texKey = texRef.Value.DisplayKey;
+                        if (textureMemo != null && textureMemo.TryGetValue(texKey, out var cachedTex))
+                            diffuseTex = cachedTex;
+                        else
+                        {
+                            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
+                                texKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+                            diffuseTex = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
+                            if (textureMemo != null) textureMemo[texKey] = diffuseTex;
+                        }
+                    }
+
+                    var specRef = matData?.SpecularTextureRef;
+                    if (specRef.HasValue)
+                    {
+                        string specKey = specRef.Value.DisplayKey;
+                        if (texRef.HasValue && string.Equals(specKey, texRef.Value.DisplayKey, StringComparison.OrdinalIgnoreCase))
+                            specularTex = diffuseTex;
+                        else if (textureMemo != null && textureMemo.TryGetValue(specKey, out var cachedSpec))
+                            specularTex = cachedSpec;
+                        else
+                        {
+                            byte[]? specBytes = await AssetDownloader.FetchResourceBytesAsync(
+                                specKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+                            specularTex = specBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(specBytes) : null;
+                            if (textureMemo != null) textureMemo[specKey] = specularTex;
+                        }
+                    }
+                }
+
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, null, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex));
+            }
+
+            if (loadedPrimitives.Count == 0) return null;
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, []);
+        }
+
         public static async Task<LoadedLbpMeshAsset?> LoadMeshAssetAsync(
             string meshRefHex,
             HttpClient client,

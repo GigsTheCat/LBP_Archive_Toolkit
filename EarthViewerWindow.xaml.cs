@@ -63,6 +63,9 @@ namespace LbpArchiveToolkit
         private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _globeAnimatedMaterials = [];
         private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _moonAnimatedMaterials = [];
         private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _decorAnimatedMaterials = [];
+        private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _backdropAnimatedMaterials = [];
+        private MatrixTransform3D? _backdropCameraTransform;
+        private readonly MatrixTransform3D _lightsCameraTransform = new(Matrix3D.Identity);
 
         public EarthViewerWindow(string creatorHandle, IViewService viewService)
         {
@@ -78,10 +81,12 @@ namespace LbpArchiveToolkit
             _viewModel.DecorationsUpdated += RebuildDecorations;
             _viewModel.AvatarUpdated += RebuildPolaroid;
             _viewModel.LightingUpdated += ApplyPlanetLighting;
+            _viewModel.BackdropModelUpdated += RebuildBackdropModel;
             _viewModel.SelectionChanged += OnViewModelSelectionChanged;
             _viewModel.RequestClose += Close;
             DataContext = _viewModel;
 
+            lightsVisual.Transform = _lightsCameraTransform;
             BuildStarfield();
             BuildGlobe(creatorHandle);
             ApplyCamera();
@@ -317,13 +322,13 @@ namespace LbpArchiveToolkit
             group.Children.Add(new DirectionalLight(ToHdrColor(settings.RimColor, Math.Clamp(exposure * 0.72, 0.35, 0.9), minFloor: 0.04, maxCap: 0.85), rimDir));
             lightsVisual.Content = group;
 
-            // Subtle viewport backdrop + atmospheric rim tint from fogColor / ambientColor.
-            var fog = ToHdrColor(settings.FogColor, 1.0, minFloor: 0.0, maxCap: 1.0);
-            var amb = ToHdrColor(settings.AmbientColor, 1.0, minFloor: 0.0, maxCap: 1.0);
-            bgStopInner.Color = BlendColor(Color.FromRgb(0x19, 0x23, 0x3D), fog, 0.28);
-            bgStopMid.Color = BlendColor(Color.FromRgb(0x0D, 0x12, 0x24), amb, 0.20);
-            bgStopOuter.Color = BlendColor(Color.FromRgb(0x06, 0x08, 0x11), amb, 0.10);
+            // Keep the starfield sky background neutral so planet lighting only affects the planet.
+            bgStopInner.Color = Color.FromRgb(0x19, 0x23, 0x3D);
+            bgStopMid.Color = Color.FromRgb(0x0D, 0x12, 0x24);
+            bgStopOuter.Color = Color.FromRgb(0x06, 0x08, 0x11);
 
+            // Subtle atmospheric rim tint hugging the planet limb from fogColor.
+            var fog = ToHdrColor(settings.FogColor, 1.0, minFloor: 0.0, maxCap: 1.0);
             var haloTint = BlendColor(Color.FromRgb(0x5C, 0xC4, 0xFF), fog, 0.55);
             haloStop0.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
             haloStop1.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
@@ -369,6 +374,95 @@ namespace LbpArchiveToolkit
 
             _proceduralGlobeModel = new GeometryModel3D(mesh, material) { BackMaterial = null };
             globeVisual.Content = _proceduralGlobeModel;
+        }
+
+        private void RebuildBackdropModel()
+        {
+            _backdropAnimatedMaterials.Clear();
+            var assets = _viewModel.LoadedBackdropAssets;
+            if (!_viewModel.ShowBackground || assets.Count == 0)
+            {
+                backdropVisual.Content = null;
+                starfieldCanvas.Opacity = 1.0;
+                return;
+            }
+
+            // Compute a shared bounding sphere so multi-mesh backgrounds keep their relative layout.
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+            foreach (var asset in assets)
+            {
+                var c = asset.BoundsCenter;
+                double r = Math.Max(1e-5, asset.BoundsRadius);
+                if (c.X - r < minX) minX = c.X - r;
+                if (c.Y - r < minY) minY = c.Y - r;
+                if (c.Z - r < minZ) minZ = c.Z - r;
+                if (c.X + r > maxX) maxX = c.X + r;
+                if (c.Y + r > maxY) maxY = c.Y + r;
+                if (c.Z + r > maxZ) maxZ = c.Z + r;
+            }
+
+            // Normalize the room upright (+90 deg CCW around +Z) and scale generously so the
+            // camera stays cleanly inside the backdrop with no edge gaps.
+            var center = new Point3D((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+            double maxExtent = Math.Max(1e-5, new Vector3D(maxX - minX, maxY - minY, maxZ - minZ).Length * 0.5);
+            double scale = 56.0 / maxExtent;
+
+            var group = new Model3DGroup();
+            foreach (var asset in assets)
+            {
+                var model = LbpCommonMeshes.BuildModelGroupUnscaled(asset, Color.FromRgb(40, 48, 72), _backdropAnimatedMaterials);
+                group.Children.Add(model);
+            }
+
+            var meshNormalize = new Transform3DGroup();
+            meshNormalize.Children.Add(new TranslateTransform3D(-center.X, -center.Y, -center.Z));
+            meshNormalize.Children.Add(new ScaleTransform3D(scale, scale, scale));
+            // Verified upright orientation for LBP backdrop meshes (det = +1 proper rotation):
+            //   raw +X -> -Z (straight ahead), raw +Y -> -X (left), raw +Z -> +Y (up).
+            meshNormalize.Children.Add(new MatrixTransform3D(new Matrix3D(
+                 0,  0, -1, 0,
+                -1,  0,  0, 0,
+                 0,  1,  0, 0,
+                 0,  0,  0, 1)));
+            meshNormalize.Freeze();
+            group.Transform = meshNormalize;
+
+            // Attach a camera-locked transform so the background stays fixed while only the Earth rotates.
+            _backdropCameraTransform = new MatrixTransform3D(Matrix3D.Identity);
+            backdropVisual.Transform = _backdropCameraTransform;
+            backdropVisual.Content = group;
+            starfieldCanvas.Opacity = 0.2;
+            UpdateBackdropCameraTransform(earthCamera.Position, earthCamera.LookDirection, earthCamera.UpDirection);
+        }
+
+        private void UpdateBackdropCameraTransform(Point3D camPos, Vector3D camLook, Vector3D camUpHint)
+        {
+            var forward = camLook;
+            if (forward.LengthSquared < 1e-10) return;
+            forward.Normalize();
+
+            var right = Vector3D.CrossProduct(forward, camUpHint);
+            if (right.LengthSquared < 1e-10)
+                right = new Vector3D(1, 0, 0);
+            else
+                right.Normalize();
+
+            var up = Vector3D.CrossProduct(right, forward);
+            up.Normalize();
+
+            // Keep both the backdrop and the scene lighting locked to the camera basis so rotating
+            // the Earth orbits the globe under fixed lights without shifting lighting on the background.
+            var back = -forward;
+            var basis = new Matrix3D(
+                right.X, right.Y, right.Z, 0,
+                up.X, up.Y, up.Z, 0,
+                back.X, back.Y, back.Z, 0,
+                0, 0, 0, 1);
+
+            _lightsCameraTransform.Matrix = basis;
+            if (_backdropCameraTransform != null)
+                _backdropCameraTransform.Matrix = basis;
         }
 
         private void RebuildGlobeModel()
@@ -781,6 +875,7 @@ namespace LbpArchiveToolkit
             earthCamera.Position = pos;
             earthCamera.LookDirection = look;
             earthCamera.UpDirection = up;
+            UpdateBackdropCameraTransform(pos, look, up);
             UpdateAtmosphereHalo();
         }
 
@@ -827,7 +922,8 @@ namespace LbpArchiveToolkit
         {
             if (_globeAnimatedMaterials.Count == 0 &&
                 _moonAnimatedMaterials.Count == 0 &&
-                _decorAnimatedMaterials.Count == 0)
+                _decorAnimatedMaterials.Count == 0 &&
+                _backdropAnimatedMaterials.Count == 0)
             {
                 return;
             }
@@ -856,6 +952,7 @@ namespace LbpArchiveToolkit
             Apply(_globeAnimatedMaterials, timeSeconds);
             Apply(_moonAnimatedMaterials, timeSeconds);
             Apply(_decorAnimatedMaterials, timeSeconds);
+            Apply(_backdropAnimatedMaterials, timeSeconds);
         }
 
         private BadgeVisualRefs? HitTestBadge(Point pos)
@@ -1021,6 +1118,7 @@ namespace LbpArchiveToolkit
             _viewModel.DecorationsUpdated -= RebuildDecorations;
             _viewModel.AvatarUpdated -= RebuildPolaroid;
             _viewModel.LightingUpdated -= ApplyPlanetLighting;
+            _viewModel.BackdropModelUpdated -= RebuildBackdropModel;
             _viewModel.SelectionChanged -= OnViewModelSelectionChanged;
             _viewModel.Cleanup();
             base.OnClosed(e);

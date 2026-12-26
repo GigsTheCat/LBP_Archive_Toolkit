@@ -43,6 +43,7 @@ namespace LbpArchiveToolkit.ViewModels
         private LbpCommonMeshes.LoadedLbpMeshAsset? _adventureBadgeAsset;
         private LbpCommonMeshes.LoadedLbpMeshAsset? _realEarthAsset;
         private LbpCommonMeshes.LoadedLbpMeshAsset? _realMoonAsset;
+        private List<LbpCommonMeshes.LoadedLbpMeshAsset> _loadedBackdropAssets = [];
         private BitmapSource? _layeredPlanetBitmap;
         private BitmapSource? _layeredStickeredPlanetBitmap;
         private BitmapSource? _stickerOverlayBitmap;
@@ -53,6 +54,7 @@ namespace LbpArchiveToolkit.ViewModels
         public LbpCommonMeshes.LoadedLbpMeshAsset? AdventureBadgeAsset => _adventureBadgeAsset;
         public LbpCommonMeshes.LoadedLbpMeshAsset? RealEarthAsset => _realEarthAsset;
         public LbpCommonMeshes.LoadedLbpMeshAsset? RealMoonAsset => _realMoonAsset;
+        public IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> LoadedBackdropAssets => _loadedBackdropAssets;
         public BitmapSource? StickerOverlayBitmap => _stickerOverlayBitmap;
         public PlanetLevelData? PlanetLevelData => _planetLevelData;
         public PlanetBackdropData? PlanetBackdrop => _planetLevelData?.Backdrop;
@@ -95,6 +97,18 @@ namespace LbpArchiveToolkit.ViewModels
                 }
             }
         } = true;
+
+        public bool ShowBackground
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    BackdropModelUpdated?.Invoke();
+                }
+            }
+        } = false;
 
         private CreatorEarthData? _earthData;
         private List<EarthSlotItem> _allSlots = [];
@@ -345,6 +359,7 @@ namespace LbpArchiveToolkit.ViewModels
         public event Action? DecorationsUpdated;
         public event Action? AvatarUpdated;
         public event Action? LightingUpdated;
+        public event Action? BackdropModelUpdated;
         public event Action<EarthSlotItem?>? SelectionChanged;
         public event Action? RequestClose;
 
@@ -757,6 +772,11 @@ namespace LbpArchiveToolkit.ViewModels
                     _ = RunSafeAsync(() => LoadDecorationsAsync(parsedDecors, token), "EarthViewerViewModel.LoadDecorationsAsync");
                 }
 
+                if (ShowBackground && GameDataService.IsConfigured && levelData.Backdrop != null)
+                {
+                    _ = RunSafeAsync(() => LoadBackdropPlanAsync(levelData.Backdrop, sharedMatMemo, sharedTexMemo, token), "EarthViewerViewModel.LoadBackdropPlanAsync");
+                }
+
                 // Resolve Planet Material layer textures (0..4) for both real earth2 mesh and procedural fallback.
                 var layerTextures = new Dictionary<int, DecodedStickerImage>();
                 int earthLayersResolved = 0;
@@ -998,6 +1018,86 @@ namespace LbpArchiveToolkit.ViewModels
             var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
             texMemo[texKey] = decoded;
             return decoded;
+        }
+
+        private async Task LoadBackdropPlanAsync(
+            PlanetBackdropData backdrop,
+            ConcurrentDictionary<string, LbpMaterialData?> matMemo,
+            ConcurrentDictionary<string, DecodedStickerImage?> texMemo,
+            CancellationToken token)
+        {
+            if (_isCleanedUp || !GameDataService.IsConfigured) return;
+
+            try
+            {
+                var staticKeys = new List<string>();
+                var dynamicKeys = new List<string>();
+
+                if (backdrop.BackdropMeshRef.HasValue)
+                    staticKeys.Add(backdrop.BackdropMeshRef.Value.DisplayKey);
+
+                if (backdrop.BackdropPlanRef.HasValue)
+                {
+                    byte[]? planBytes = await AssetDownloader.FetchResourceBytesAsync(
+                        backdrop.BackdropPlanRef.Value.DisplayKey,
+                        _viewService.HttpClient,
+                        preferredGame: 3,
+                        maxBytes: 12 * 1024 * 1024,
+                        token).ConfigureAwait(false);
+
+                    if (planBytes != null && !token.IsCancellationRequested && !_isCleanedUp)
+                    {
+                        var info = LbpPlanReader.TryParseBackdrop(planBytes);
+                        if (info != null)
+                        {
+                            foreach (var r in info.StaticMeshRefs)
+                            {
+                                if (!staticKeys.Contains(r.DisplayKey, StringComparer.OrdinalIgnoreCase))
+                                    staticKeys.Add(r.DisplayKey);
+                            }
+                            foreach (var r in info.DynamicMeshRefs)
+                            {
+                                if (!dynamicKeys.Contains(r.DisplayKey, StringComparer.OrdinalIgnoreCase))
+                                    dynamicKeys.Add(r.DisplayKey);
+                            }
+                        }
+                    }
+                }
+
+                var loaded = new List<LbpCommonMeshes.LoadedLbpMeshAsset>();
+                foreach (var key in staticKeys.Take(8))
+                {
+                    if (token.IsCancellationRequested || _isCleanedUp) return;
+                    var asset = await LbpCommonMeshes.LoadStaticMeshAssetAsync(
+                        key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                    if (asset != null) loaded.Add(asset);
+                }
+
+                if (loaded.Count == 0)
+                {
+                    foreach (var key in dynamicKeys.Take(6))
+                    {
+                        if (token.IsCancellationRequested || _isCleanedUp) return;
+                        var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
+                            key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                        if (asset != null) loaded.Add(asset);
+                    }
+                }
+
+                if (loaded.Count == 0 || token.IsCancellationRequested || _isCleanedUp) return;
+
+                await _viewService.InvokeOnUIThreadAsync(() =>
+                {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
+                    _loadedBackdropAssets = loaded;
+                    BackdropModelUpdated?.Invoke();
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerViewModel.LoadBackdropPlanAsync", ex);
+            }
         }
 
         private async Task LoadCommonBadgeMeshesAsync()

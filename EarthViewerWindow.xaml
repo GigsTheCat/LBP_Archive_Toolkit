@@ -67,7 +67,7 @@
                     <CheckBox Content="Decors" IsChecked="{Binding ShowDecorations}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Render 3D decoration meshes parsed from user.planets (GUID assets require local game data)."/>
                     <CheckBox Content="Game badges" IsChecked="{Binding UseAuthenticBadges}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Use authentic LBP badge meshes (CommonMeshes) when local game data is configured."/>
                     <CheckBox Content="Avatar" IsChecked="{Binding ShowAvatar}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Show the creator's polaroid avatar photo above the Earth."/>
-                    <CheckBox Content="Lighting" IsChecked="{Binding UsePlanetLighting}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply lighting and fog tint parsed from the creator's planet PLevelSettings."/>
+                    <CheckBox Content="Lighting" IsChecked="{Binding UsePlanetLighting}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply lighting parsed from the creator's planet PLevelSettings to the planet."/>
                     <CheckBox Content="Auto-rotate" IsChecked="{Binding AutoRotate}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,4,2"/>
                 </WrapPanel>
             </DockPanel>
@@ -180,7 +180,7 @@
                     <!-- Native WPF 3D Viewport (zero external dependencies) -->
                     <Viewport3D x:Name="earthViewport" ClipToBounds="True">
                         <Viewport3D.Camera>
-                            <PerspectiveCamera x:Name="earthCamera" FieldOfView="42" NearPlaneDistance="0.1" FarPlaneDistance="100"/>
+                            <PerspectiveCamera x:Name="earthCamera" FieldOfView="42" NearPlaneDistance="0.1" FarPlaneDistance="200"/>
                         </Viewport3D.Camera>
 
                         <ModelVisual3D x:Name="lightsVisual">
@@ -193,6 +193,7 @@
                             </ModelVisual3D.Content>
                         </ModelVisual3D>
 
+                        <ModelVisual3D x:Name="backdropVisual"/>
                         <ModelVisual3D x:Name="globeVisual"/>
                         <ModelVisual3D x:Name="earthStickersVisual"/>
                         <ModelVisual3D x:Name="moonVisual"/>

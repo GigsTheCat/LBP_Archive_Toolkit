@@ -1887,6 +1887,137 @@ public sealed class EarthViewerTests : IDisposable
         Assert.Contains(mg.Children, m => m is EmissiveMaterial);
     }
 
+    [Fact]
+    public void LbpStaticMeshData_ParsesSmhbContainerAndBuildsTriangleMesh()
+    {
+        static void WriteBE32(List<byte> buf, int value)
+        {
+            buf.Add((byte)((value >> 24) & 0xFF));
+            buf.Add((byte)((value >> 16) & 0xFF));
+            buf.Add((byte)((value >> 8) & 0xFF));
+            buf.Add((byte)(value & 0xFF));
+        }
+        static void WriteBE16(List<byte> buf, ushort value)
+        {
+            buf.Add((byte)((value >> 8) & 0xFF));
+            buf.Add((byte)(value & 0xFF));
+        }
+        static void WriteF32(List<byte> buf, float value) =>
+            WriteBE32(buf, BitConverter.SingleToInt32Bits(value));
+        static void WriteF16(List<byte> buf, float value) =>
+            WriteBE16(buf, BitConverter.HalfToUInt16Bits((Half)value));
+
+        // 3 vertices * 32 bytes = 96 bytes, 3 indices * 2 bytes = 6 bytes
+        var payload = new List<byte>();
+        (float X, float Y, float Z, float U, float V)[] verts =
+        [
+            (-10f, 0f, 0f, 0f, 0f),
+            ( 10f, 0f, 0f, 1f, 0f),
+            (  0f, 10f, 0f, 0.5f, 1f)
+        ];
+        uint packedUpY = 1023u << 11; // y=+1, x=0, z=0
+        foreach (var (vx, vy, vz, u, v) in verts)
+        {
+            WriteF32(payload, vx);
+            WriteF32(payload, vy);
+            WriteF32(payload, vz);
+            WriteBE32(payload, unchecked((int)packedUpY));
+            WriteF16(payload, u);
+            WriteF16(payload, v);
+            WriteBE32(payload, 0); // tangent
+            WriteF16(payload, 0f); WriteF16(payload, 0f); // uv1
+            WriteBE32(payload, unchecked((int)packedUpY)); // smoothNormal
+        }
+        WriteBE16(payload, 0); WriteBE16(payload, 1); WriteBE16(payload, 2);
+
+        // Build uncompressed SMHb container with StaticMeshInfo header
+        var file = new List<byte>();
+        file.AddRange([(byte)'S', (byte)'M', (byte)'H', (byte)'b']);
+        WriteBE32(file, 0x00000272); // head >= 0x189
+        int depOffsetPos = file.Count;
+        WriteBE32(file, 0); // placeholder for depTableOffset
+
+        // StaticMeshInfo: lightmap/risemap/fallmap = null (version > 0x22e: flags+0)
+        for (int i = 0; i < 3; i++) { WriteBE32(file, 0); file.Add(0); }
+        WriteBE32(file, 1); // primitiveCount
+        WriteBE32(file, 1); // nodeCount
+        WriteBE32(file, 6); // indexBufferSize
+        WriteBE32(file, 96); // vertexStreamSize
+
+        // StaticPrimitive
+        for (int i = 0; i < 8; i++) WriteF32(file, 0f); // min/max v4
+        WriteBE32(file, 0); file.Add(2); WriteBE32(file, 77777); // gmat GUID 77777
+        WriteBE32(file, 0); // vertexStart
+        WriteBE32(file, 0); // indexStart
+        WriteBE32(file, 3); // numIndices
+        file.Add(LbpStaticMeshData.PrimitiveTriangles);
+
+        // 1 StaticMeshTreeNode (32 bytes)
+        for (int i = 0; i < 32; i++) file.Add(0);
+        WriteBE32(file, 0x48454C50); // "HELP"
+
+        // Uncompressed payload header is NOT present when isComp=false, wait: SMH defaults isComp=true,
+        // so wrap payload in a single zlib stream matching LbpResourceContainer.ExtractPayload!
+        using (var zlibMs = new MemoryStream())
+        {
+            using (var z = new System.IO.Compression.ZLibStream(zlibMs, System.IO.Compression.CompressionMode.Compress, leaveOpen: true))
+            {
+                byte[] pBytes = [.. payload];
+                z.Write(pBytes, 0, pBytes.Length);
+            }
+            byte[] compressed = zlibMs.ToArray();
+            WriteBE16(file, 1); // unk
+            WriteBE16(file, 1); // streamCount
+            WriteBE16(file, (ushort)compressed.Length);
+            WriteBE16(file, (ushort)payload.Count);
+            file.AddRange(compressed);
+        }
+
+        int depOffset = file.Count;
+        file[depOffsetPos] = (byte)((depOffset >> 24) & 0xFF);
+        file[depOffsetPos + 1] = (byte)((depOffset >> 16) & 0xFF);
+        file[depOffsetPos + 2] = (byte)((depOffset >> 8) & 0xFF);
+        file[depOffsetPos + 3] = (byte)(depOffset & 0xFF);
+        WriteBE32(file, 0); // 0 deps
+
+        var staticMesh = LbpStaticMeshData.TryParse([.. file]);
+        Assert.NotNull(staticMesh);
+        Assert.Equal(3, staticMesh!.NumVerts);
+        Assert.Single(staticMesh.Primitives);
+        Assert.Equal(77777u, staticMesh.Primitives[0].MaterialRef?.Guid);
+        Assert.InRange(staticMesh.Normals[0].Y, 0.99, 1.01);
+
+        var geom = staticMesh.BuildWpfMesh(staticMesh.Primitives[0]);
+        Assert.NotNull(geom);
+        Assert.Equal(3, geom!.Positions.Count);
+        Assert.Equal(3, geom.TriangleIndices.Count);
+        Assert.InRange(geom.Positions[2].Y, 9.99, 10.01);
+        Assert.InRange(geom.TextureCoordinates[2].X, 0.49, 0.51);
+        Assert.InRange(geom.TextureCoordinates[2].Y, 0.99, 1.01);
+    }
+
+    [Fact]
+    public void LbpPlanReader_ExtractsDistinctStaticAndDynamicMeshDependencies()
+    {
+        var container = new LbpResourceContainer
+        {
+            Dependencies =
+            [
+                new LbpResourceRef(100, string.Empty, LbpResourceContainer.ResTypeTexture),
+                new LbpResourceRef(200, string.Empty, LbpResourceContainer.ResTypeStaticMesh),
+                new LbpResourceRef(200, string.Empty, LbpResourceContainer.ResTypeStaticMesh),
+                new LbpResourceRef(300, string.Empty, LbpResourceContainer.ResTypeMesh)
+            ]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.True(info.HasAnyMesh);
+        Assert.Single(info.StaticMeshRefs);
+        Assert.Equal(200u, info.StaticMeshRefs[0].Guid);
+        Assert.Single(info.DynamicMeshRefs);
+        Assert.Equal(300u, info.DynamicMeshRefs[0].Guid);
+    }
+
     private static string? FindSamplePlanetsDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
