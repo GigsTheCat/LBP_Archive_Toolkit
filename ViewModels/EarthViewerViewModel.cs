@@ -807,7 +807,10 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                 }
 
-                // Try loading the authentic multi-region earth2 (GUID 10173) and moon2 (GUID 15982) meshes.
+                // Match cloth_earth.mol's UV unwrap to the planet archive's game version (LBP3 re-unwrapped
+                // cloth_earth.mol's UvDecal chart, shifting LBP2 planets' stickers left relative to decorations).
+                // Keep preferredGame = 3 for materials/textures so updated shaders still load.
+                int earthMeshPreferredGame = InferPreferredGameVersion(levelData.RevisionHead);
                 System.Windows.Rect? stickerAtlasUvBounds = null;
                 if (GameDataService.IsConfigured)
                 {
@@ -821,7 +824,8 @@ namespace LbpArchiveToolkit.ViewModels
                         sharedMatMemo,
                         earthOverrides,
                         applySkinning: true,
-                        boneLocalPoses: earthBody?.BoneLocalPoses).ConfigureAwait(false);
+                        boneLocalPoses: earthBody?.BoneLocalPoses,
+                        meshPreferredGame: earthMeshPreferredGame).ConfigureAwait(false);
                     if (realEarth != null)
                         stickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realEarth);
 
@@ -1150,6 +1154,14 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 LogManager.Log("EarthViewerViewModel.LoadCommonBadgeMeshesAsync", ex);
             }
+        }
+
+        internal static int InferPreferredGameVersion(int revisionHead)
+        {
+            int version = revisionHead & 0xFFFF;
+            if (version > 0 && version <= 0x272) return 1;
+            if (version > 0 && version <= 0x3F8) return 2;
+            return 3;
         }
 
         private async Task LoadDecorationsAsync(List<PlanetDecorationInfo> decorInfos, CancellationToken token)

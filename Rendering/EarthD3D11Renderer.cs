@@ -1538,6 +1538,12 @@ namespace LbpArchiveToolkit.Rendering
             return 0;
         }
 
+        internal static bool ShouldUseAdditiveRayPath(LbpMaterialData? md, bool allowStickerOverlay)
+        {
+            if (md == null || !md.IsAdditiveBlend || md.IsAlphaClip) return false;
+            return !md.IsGlass && !allowStickerOverlay;
+        }
+
         private void AddAssetDraws(
             LbpCommonMeshes.LoadedLbpMeshAsset asset,
             Matrix4x4 localWorld,
@@ -1696,22 +1702,31 @@ namespace LbpArchiveToolkit.Rendering
                 float fresnelMult = md != null && float.IsFinite(md.FresnelMultiplier) ? Math.Clamp(md.FresnelMultiplier, 0.2f, 1.4f) : 0.9f;
                 float fresnelOff = md != null && float.IsFinite(md.FresnelOffset) ? Math.Clamp(md.FresnelOffset, -0.3f, 0.4f) : 0f;
                 bool isAlphaClippedAdditive = md?.IsAdditiveBlend == true && md?.IsAlphaClip == true;
-                bool isAdditive = md?.IsAdditiveBlend == true && !isAlphaClippedAdditive;
-                bool ignoreAlphaForAdditive = isAdditive && md?.IsAdditiveNoAlpha == true;
                 bool isGlass = md?.IsGlass == true;
-                bool isReflectiveGlass = isGlass && refTex != null && opTex == null && md?.HasOpacityPort != true && !isAdditive;
+                bool isAdditive = ShouldUseAdditiveRayPath(md, allowStickerOverlay);
+                bool ignoreAlphaForAdditive = isAdditive && md?.IsAdditiveNoAlpha == true;
+                // Match brdf.cg: PROPERTIES & GLASS without an OPACITY port writes illumination = tintcol.w (1.0).
+                bool isSolidGlass = isGlass && opTex == null && md?.HasOpacityPort != true && !isAdditive;
                 bool isAlphaClip = md?.IsAlphaClip == true && !isAdditive && !isAlphaClippedAdditive;
                 // Keep earth2 globe layers (ocean/continents with no opacity texture) in the depth-writing
                 // opaque pass so lower layers (e.g. sea / land_1 drawn later in the mesh) cannot paint over
                 // raised continents in Pass 2.
                 bool isOpaqueGlobeLayer = allowStickerOverlay && !isAdditive && !isAlphaClippedAdditive && opTex == null;
-                bool isTransparent = !isOpaqueGlobeLayer && (isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isReflectiveGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true))));
+                bool isTransparent = !isOpaqueGlobeLayer && (isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isSolidGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true))));
                 // Match LBP's brdf.cg/GfxAssembler: diffuse.a is only used when PROPERTIES & ALPHA is active
                 // (alpha-clip flag or separate opacity port), or for additive/unparsed materials.
                 // (Note: AlphaMode 1/4 alone does not read diffuse.a without ALPHA_CLIP.)
                 bool useDiffuseAlpha = isAdditive || isAlphaClip || isAlphaClippedAdditive || md == null;
 
-                var baseColor = diffTex != null ? Vector4.One : new Vector4(fallbackColor, 1f);
+                // Keep solid glass/ice decorations crisp so subtle normal maps (e.g. blondehair_normal.tex)
+                // and specular reflections are not blurred into flat gray.
+                float effectiveSoftness = (isGlass && opTex == null)
+                    ? Math.Min(surfaceSoftness, 0.25f)
+                    : surfaceSoftness;
+
+                bool hasExplicitBaseTint = md?.DiffuseColorTint.HasValue == true ||
+                    (md?.UsesThingColor == true && editorColorArgb != -1 && editorColorArgb != 0);
+                var baseColor = (diffTex != null || hasExplicitBaseTint) ? Vector4.One : new Vector4(fallbackColor, 1f);
                 if (!usedBakedDiffuse)
                 {
                     if (md?.DiffuseColorTint is { } ct)
@@ -1798,7 +1813,7 @@ namespace LbpArchiveToolkit.Rendering
                     UseDiffuseAlpha = useDiffuseAlpha,
                     AllowStickerOverlay = allowStickerOverlay,
                     UseSeamlessBlend = useSeamless,
-                    SurfaceSoftness = surfaceSoftness,
+                    SurfaceSoftness = effectiveSoftness,
                     AddressU = addrU,
                     AddressV = addrV,
                     OpacityAddressU = opAddrU,

@@ -200,16 +200,22 @@ namespace LbpArchiveToolkit.Services
         public static Rpcs3GameDetectionResult DetectLbpFoldersInRpcs3(string rpcs3OrGameDir)
         {
             string? devHdd0Game = ResolveDevHdd0GameDir(rpcs3OrGameDir);
-            if (devHdd0Game == null || !Directory.Exists(devHdd0Game))
+            string? rpcs3Root = ResolveRpcs3Root(rpcs3OrGameDir);
+            if (devHdd0Game == null && rpcs3Root == null)
                 return new Rpcs3GameDetectionResult(null, null, null, null);
 
-            string? rpcs3Root = Path.GetFileName(devHdd0Game).Equals("game", StringComparison.OrdinalIgnoreCase)
-                ? Directory.GetParent(Directory.GetParent(devHdd0Game)?.FullName ?? devHdd0Game)?.FullName
-                : null;
+            if (rpcs3Root == null && devHdd0Game != null &&
+                Path.GetFileName(devHdd0Game).Equals("game", StringComparison.OrdinalIgnoreCase))
+            {
+                rpcs3Root = Directory.GetParent(Directory.GetParent(devHdd0Game)?.FullName ?? devHdd0Game)?.FullName;
+            }
 
-            string? lbp1 = FindBestTitleDir(devHdd0Game, Lbp1TitleIds);
-            string? lbp2 = FindBestTitleDir(devHdd0Game, Lbp2TitleIds);
-            string? lbp3 = FindBestTitleDir(devHdd0Game, Lbp3TitleIds);
+            string? lbp1 = (devHdd0Game != null ? FindBestTitleDir(devHdd0Game, Lbp1TitleIds) : null)
+                        ?? (rpcs3Root != null ? FindDiscUsrDirs(rpcs3Root, Lbp1TitleIds, 1, null).FirstOrDefault() : null);
+            string? lbp2 = (devHdd0Game != null ? FindBestTitleDir(devHdd0Game, Lbp2TitleIds) : null)
+                        ?? (rpcs3Root != null ? FindDiscUsrDirs(rpcs3Root, Lbp2TitleIds, 2, null).FirstOrDefault() : null);
+            string? lbp3 = (devHdd0Game != null ? FindBestTitleDir(devHdd0Game, Lbp3TitleIds) : null)
+                        ?? (rpcs3Root != null ? FindDiscUsrDirs(rpcs3Root, Lbp3TitleIds, 3, null).FirstOrDefault() : null);
 
             return new Rpcs3GameDetectionResult(rpcs3Root, lbp1, lbp2, lbp3);
         }
@@ -251,7 +257,13 @@ namespace LbpArchiveToolkit.Services
         private static LoadedIndexes BuildIndexes(string signature)
         {
             var result = new LoadedIndexes { Signature = signature };
-            string? devHdd0Game = ResolveDevHdd0GameDir(ConfigManager.Rpcs3GameDataPath);
+            string? rpcs3Root = ResolveRpcs3Root(
+                ConfigManager.Rpcs3GameDataPath,
+                ConfigManager.Lbp1GamePath,
+                ConfigManager.Lbp2GamePath,
+                ConfigManager.Lbp3GamePath);
+            string? devHdd0Game = ResolveDevHdd0GameDir(ConfigManager.Rpcs3GameDataPath)
+                               ?? (rpcs3Root != null ? ResolveDevHdd0GameDir(rpcs3Root) : null);
 
             var gameSpecs = new (int Version, string ConfiguredPath, string[] TitleIds)[]
             {
@@ -263,15 +275,29 @@ namespace LbpArchiveToolkit.Services
             foreach (var spec in gameSpecs)
             {
                 var usrDirs = new List<string>();
+                string? preferredTitleId = ExtractTitleIdFromPath(spec.ConfiguredPath, spec.TitleIds);
 
-                // 1. Add user-specified base/disc game folder first (lowest override priority).
+                // 1. Auto-detect matching base-disc folder(s) under <RPCS3>/games/ first (lowest override
+                //    priority) so blurayguids.map + data.farc load underneath patch dirs like dev_hdd0/game/<ID>.
+                if (rpcs3Root != null)
+                {
+                    foreach (string discUsrDir in FindDiscUsrDirs(rpcs3Root, spec.TitleIds, spec.Version, preferredTitleId))
+                    {
+                        if (!usrDirs.Contains(discUsrDir, StringComparer.OrdinalIgnoreCase))
+                            usrDirs.Add(discUsrDir);
+                    }
+                }
+
+                // 2. Add the user-configured game folder (deduplicated if already added as a disc folder).
+                //    When this points at dev_hdd0/game/<TITLE_ID>, it layers cleanly on top of the base disc.
                 string? configuredUsrDir = ResolveUsrDir(spec.ConfiguredPath);
-                if (configuredUsrDir != null)
+                if (configuredUsrDir != null &&
+                    !usrDirs.Contains(configuredUsrDir, StringComparer.OrdinalIgnoreCase))
                 {
                     usrDirs.Add(configuredUsrDir);
                 }
 
-                // 2. Also add matching title/patch folder(s) under dev_hdd0/game/ (higher priority
+                // 3. Also add matching title/patch folder(s) under dev_hdd0/game/ (highest priority
                 //    so installed updates override base disc assets, e.g. brg_patch.map over blurayguids.map).
                 if (devHdd0Game != null && Directory.Exists(devHdd0Game))
                 {
@@ -460,22 +486,211 @@ namespace LbpArchiveToolkit.Services
             return null;
         }
 
+        internal static string? ResolveRpcs3Root(params string?[] candidatePaths)
+        {
+            foreach (string? raw in candidatePaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw) || !Directory.Exists(raw))
+                    continue;
+
+                string dir = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(dir); depth++)
+                {
+                    if (Directory.Exists(Path.Combine(dir, "games")) ||
+                        Directory.Exists(Path.Combine(dir, "dev_hdd0", "game")))
+                    {
+                        return dir;
+                    }
+
+                    var parent = Directory.GetParent(dir);
+                    if (parent == null) break;
+                    dir = parent.FullName;
+                }
+            }
+
+            return null;
+        }
+
+        private static string? ExtractTitleIdFromPath(string? path, string[] knownTitleIds)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return null;
+
+            foreach (string titleId in knownTitleIds)
+            {
+                if (path.Contains(titleId, StringComparison.OrdinalIgnoreCase))
+                    return titleId;
+            }
+
+            return null;
+        }
+
+        internal static List<string> FindDiscUsrDirs(
+            string rpcs3Root,
+            string[] titleIds,
+            int gameVersion,
+            string? preferredTitleId)
+        {
+            var matches = new List<(string UsrDir, int Priority)>();
+            string gamesDir = Path.Combine(rpcs3Root, "games");
+            if (!Directory.Exists(gamesDir))
+                return [];
+
+            var titleSet = new HashSet<string>(titleIds, StringComparer.OrdinalIgnoreCase);
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(gamesDir);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log($"GameDataService.FindDiscUsrDirs ({gamesDir})", ex);
+                return [];
+            }
+
+            foreach (string gameDir in subDirs)
+            {
+                string? usrDir = ResolveUsrDir(gameDir);
+                if (usrDir == null || !HasMapOrFarc(usrDir))
+                    continue;
+
+                string paramSfo = Path.Combine(gameDir, "PS3_GAME", "PARAM.SFO");
+                if (!File.Exists(paramSfo))
+                    paramSfo = Path.Combine(gameDir, "PARAM.SFO");
+
+                string? titleId = File.Exists(paramSfo) ? TryReadParamSfoTitleId(paramSfo) : null;
+                if (titleId != null)
+                {
+                    if (!titleSet.Contains(titleId))
+                        continue;
+
+                    int priority = (!string.IsNullOrEmpty(preferredTitleId) &&
+                                    string.Equals(titleId, preferredTitleId, StringComparison.OrdinalIgnoreCase))
+                        ? 2
+                        : 1;
+                    matches.Add((usrDir, priority));
+                    continue;
+                }
+
+                // Fallback when PARAM.SFO is missing/unreadable: match folder name carefully.
+                if (FolderNameMatchesGameVersion(Path.GetFileName(gameDir), gameVersion))
+                {
+                    matches.Add((usrDir, 0));
+                }
+            }
+
+            // Return lowest priority first, preferred title ID last (or only preferred if present)
+            // so a matching-region disc always wins when multiple dumps exist.
+            int maxPriority = matches.Count > 0 ? matches.Max(m => m.Priority) : -1;
+            return matches
+                .Where(m => maxPriority < 2 || m.Priority == 2)
+                .OrderBy(m => m.Priority)
+                .ThenBy(m => m.UsrDir, StringComparer.OrdinalIgnoreCase)
+                .Select(m => m.UsrDir)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static bool FolderNameMatchesGameVersion(string folderName, int gameVersion)
+        {
+            string lower = folderName.ToLowerInvariant();
+            if (lower.Contains("karting") || lower.Contains("vita") || lower.Contains("psp") || lower.Contains("prehistoric"))
+                return false;
+
+            bool isLbp = lower.Contains("littlebigplanet") || lower.Contains("little big planet") || lower.Contains("lbp");
+            if (!isLbp) return false;
+
+            bool is3 = lower.Contains("planet 3") || lower.Contains("planet3") || lower.Contains("lbp3");
+            bool is2 = lower.Contains("planet 2") || lower.Contains("planet2") || lower.Contains("lbp2");
+
+            return gameVersion switch
+            {
+                3 => is3,
+                2 => is2 && !is3,
+                1 => !is2 && !is3,
+                _ => false
+            };
+        }
+
+        internal static string? TryReadParamSfoTitleId(string paramSfoPath)
+        {
+            try
+            {
+                return TryReadParamSfoTitleId(File.ReadAllBytes(paramSfoPath));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static string? TryReadParamSfoTitleId(ReadOnlySpan<byte> sfo)
+        {
+            // PARAM.SFO header: magic "\0PSF" (0x46535000 LE), version, keyTableOffset, dataTableOffset, entryCount.
+            if (sfo.Length < 20)
+                return null;
+            if (sfo[0] != 0x00 || sfo[1] != (byte)'P' || sfo[2] != (byte)'S' || sfo[3] != (byte)'F')
+                return null;
+
+            uint keyTableOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sfo.Slice(8, 4));
+            uint dataTableOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sfo.Slice(12, 4));
+            uint entryCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sfo.Slice(16, 4));
+            if (entryCount == 0 || entryCount > 512)
+                return null;
+
+            for (uint i = 0; i < entryCount; i++)
+            {
+                int entryPos = 20 + (int)i * 16;
+                if (entryPos + 16 > sfo.Length)
+                    break;
+
+                ushort keyOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(sfo.Slice(entryPos, 2));
+                uint dataLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sfo.Slice(entryPos + 4, 4));
+                uint dataOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sfo.Slice(entryPos + 12, 4));
+
+                long keyStart = (long)keyTableOffset + keyOffset;
+                if (keyStart < 0 || keyStart >= sfo.Length)
+                    continue;
+
+                int keyEnd = (int)keyStart;
+                while (keyEnd < sfo.Length && sfo[keyEnd] != 0) keyEnd++;
+                string key = System.Text.Encoding.ASCII.GetString(sfo.Slice((int)keyStart, keyEnd - (int)keyStart));
+                if (!string.Equals(key, "TITLE_ID", StringComparison.Ordinal))
+                    continue;
+
+                long valStart = (long)dataTableOffset + dataOffset;
+                long valLen = Math.Min(dataLen, sfo.Length - valStart);
+                if (valStart < 0 || valLen <= 0 || valLen > 64)
+                    return null;
+
+                return System.Text.Encoding.ASCII.GetString(sfo.Slice((int)valStart, (int)valLen)).TrimEnd('\0', ' ');
+            }
+
+            return null;
+        }
+
+        private static bool HasMapOrFarc(string usrDir)
+        {
+            try
+            {
+                return File.Exists(Path.Combine(usrDir, "data.farc")) ||
+                       (Directory.Exists(Path.Combine(usrDir, "output")) &&
+                        Directory.EnumerateFiles(Path.Combine(usrDir, "output"), "*.map", SearchOption.TopDirectoryOnly).Any()) ||
+                       Directory.EnumerateFiles(usrDir, "*.farc", SearchOption.TopDirectoryOnly).Any();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static string? FindBestTitleDir(string devHdd0Game, string[] titleIds)
         {
             foreach (string titleId in titleIds)
             {
                 string candidate = Path.Combine(devHdd0Game, titleId);
                 string usrDir = Path.Combine(candidate, "USRDIR");
-                if (!Directory.Exists(usrDir))
-                    continue;
-
-                bool hasMapOrFarc =
-                    File.Exists(Path.Combine(usrDir, "data.farc")) ||
-                    (Directory.Exists(Path.Combine(usrDir, "output")) &&
-                     Directory.EnumerateFiles(Path.Combine(usrDir, "output"), "*.map", SearchOption.TopDirectoryOnly).Any()) ||
-                    Directory.EnumerateFiles(usrDir, "*.farc", SearchOption.TopDirectoryOnly).Any();
-
-                if (hasMapOrFarc)
+                if (Directory.Exists(usrDir) && HasMapOrFarc(usrDir))
                     return candidate;
             }
 

@@ -336,22 +336,32 @@ namespace LbpArchiveToolkit.Rendering
                 }
                 else
                 {
-                    float effSheen = max(gMatFlags2.w, isGlass > 0.5 ? 0.28 : 0.0);
+                    float effSheen = max(gMatFlags2.w, isGlass > 0.5 ? 0.34 : 0.0);
                     if (effSheen > 0.001)
                     {
                         float3 R = reflect(-V, N);
-                        float skyRef = R.y * 0.5 + 0.5;
-                        float3 envCol = lerp(float3(0.24, 0.30, 0.48), float3(0.92, 0.94, 1.0), skyRef);
-                        envSheen = envCol * (0.14 + 0.86 * fresnel) * effSheen;
+                        if (isGlass > 0.5 && gMatFlags.x < 0.5)
+                        {
+                            // Match brdf.cg GLASS crystalline reflection: sharp specular-tinted bands
+                            // driven by the reflected normal rather than a flat gray sky wash.
+                            float skyBand = saturate(R.y * 0.5 + 0.5);
+                            float ridge = pow(saturate(abs(dot(R, L))), 6.0);
+                            float rimBand = pow(saturate(1.0 - abs(dot(N, V))), 1.8);
+                            float3 iceEnv = lerp(gRimColor2.rgb * 0.6, gRimColor.rgb * 1.4, skyBand)
+                                          + gSunColor.rgb * ridge * 1.6;
+                            envSheen = iceEnv * specTint * (0.18 + 1.35 * rimBand) * effSheen * 1.8;
+                        }
+                        else
+                        {
+                            float skyRef = R.y * 0.5 + 0.5;
+                            float3 envCol = lerp(float3(0.24, 0.30, 0.48), float3(0.92, 0.94, 1.0), skyRef);
+                            envSheen = envCol * (0.14 + 0.86 * fresnel) * effSheen;
+                        }
                     }
                 }
 
-                // Keep reflective ice/crystal solid (matching LBP2's refracted+reflected glass lobe);
-                // only apply gentle translucency to non-reflective glass without an opacity map.
-                if (isGlass > 0.5 && hasReflect < 0.5 && gMatFlags2.x < 0.5)
-                {
-                    alpha *= lerp(0.75, 0.96, saturate(fresnel * 1.2));
-                }
+                // Match brdf.cg: PROPERTIES & GLASS without an OPACITY port stays opaque (illumination = 1.0)
+                // rather than washing out into a translucent gray silhouette.
 
                 // Emissive / animated color pulse
                 float3 emissive = gEmissiveColor.rgb * gEmissiveColor.a;

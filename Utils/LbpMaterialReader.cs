@@ -1243,6 +1243,23 @@ namespace LbpArchiveToolkit.Utils
                                             : c;
                                         continue;
                                     }
+                                    if (boxTypes[cur] == BoxTypeConstant)
+                                    {
+                                        var np = parsedNodes[cur].Params;
+                                        float s = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 1f;
+                                        if (float.IsFinite(s))
+                                        {
+                                            float cs = Math.Clamp(s, 0f, 1f);
+                                            diffuseColorTint = diffuseColorTint.HasValue
+                                                ? new PlanetColorRgba(
+                                                    diffuseColorTint.Value.R * cs,
+                                                    diffuseColorTint.Value.G * cs,
+                                                    diffuseColorTint.Value.B * cs,
+                                                    diffuseColorTint.Value.A)
+                                                : new PlanetColorRgba(cs, cs, cs, 1f);
+                                        }
+                                        continue;
+                                    }
                                     if (boxTypes[cur] == BoxTypeMultiply)
                                     {
                                         var inc = incomingByBox[cur];

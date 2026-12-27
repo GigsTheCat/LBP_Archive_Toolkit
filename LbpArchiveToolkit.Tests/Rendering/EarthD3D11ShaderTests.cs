@@ -289,6 +289,103 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_DiffuseMultiplyConstant_FoldsIntoDiffuseColorTint()
+    {
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+
+        I32(w, 0x2708); // flags
+        F32(w, 1.0f);   // alphaTestLevel
+        w.Add(0xC0);    // alphaLayer (GLASS)
+        w.Add(3);       // alphaMode (ADDITIVE_NO_ALPHA)
+        w.Add(0);       // shadowCastMode
+        F32(w, 0.0f);   // bumpLevel
+        F32(w, 1.0f);   // cosinePower
+        F32(w, 0.0f);   // reflectionBlur
+        F32(w, 0.01f);  // refractiveIndex
+        for (int i = 0; i < 4; i++) I32(w, 0); // blobOffsets (ver < 0x393 -> 8; let's use 0x340 -> 4)
+        I32(w, 0);      // ps3BinaryCode len
+        for (int i = 0; i < 8; i++) { I32(w, 0); w.Add(0); } // 8 empty texture descriptors
+        I32(w, 0);      // wrapS
+        I32(w, 0);      // wrapT
+
+        // Boxes: [0] OUTPUT, [1] THING_COLOR, [2] CONSTANT(0.1), [3] MULTIPLY
+        I32(w, 4);
+        void WriteBox(int type, int p0 = 0)
+        {
+            I32(w, type);
+            I32(w, 8);
+            I32(w, p0);
+            for (int i = 1; i < 8; i++) I32(w, 0);
+            ZeroBytes(w, 16); // x,y,w,h
+            I32(w, 0); // subType
+            for (int a = 0; a < 2; a++)
+            {
+                ZeroBytes(w, 16); // base value
+                I32(w, 0);        // keys len
+                I32(w, 0);        // name len
+                w.Add(0);         // mask
+            }
+        }
+        WriteBox(0);
+        WriteBox(2);
+        WriteBox(4, BitConverter.SingleToInt32Bits(0.1f));
+        WriteBox(10);
+
+        // Wires: [1]->[3].0, [2]->[3].1, [3]->[0].0 (DIFFUSE)
+        I32(w, 3);
+        void WriteWire(int bf, int bt, byte pt)
+        {
+            I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5);
+        }
+        WriteWire(1, 3, 0);
+        WriteWire(2, 3, 1);
+        WriteWire(3, 0, 0);
+
+        var container = new LbpResourceContainer
+        {
+            RevisionHead = 0x340,
+            CompressionFlags = 0,
+            Data = [.. w]
+        };
+        var mat = LbpMaterialData.TryParse(container);
+        Assert.NotNull(mat);
+        Assert.True(mat!.IsGlass);
+        Assert.True(mat.UsesThingColor);
+        Assert.NotNull(mat.DiffuseColorTint);
+        Assert.Equal(0.1f, mat.DiffuseColorTint!.Value.R, 3);
+        Assert.Equal(0.1f, mat.DiffuseColorTint!.Value.G, 3);
+        Assert.Equal(0.1f, mat.DiffuseColorTint!.Value.B, 3);
+    }
+
+    [Fact]
+    public void ShouldUseAdditiveRayPath_SkipsGlassAndEarthLayersButKeepsSparks()
+    {
+        var lbp2Icicles = new LbpMaterialData { AlphaLayer = 0xC0, AlphaMode = 2 };
+        var dccWindow = new LbpMaterialData { AlphaLayer = 0xC0, AlphaMode = 3 };
+        var dccSpeed = new LbpMaterialData { AlphaLayer = 0x00, AlphaMode = 3 };
+        var sparks = new LbpMaterialData { AlphaLayer = 0x00, AlphaMode = 3 };
+
+        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(lbp2Icicles, allowStickerOverlay: false));
+        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(dccWindow, allowStickerOverlay: true));
+        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(dccSpeed, allowStickerOverlay: true));
+        Assert.True(EarthD3D11Renderer.ShouldUseAdditiveRayPath(sparks, allowStickerOverlay: false));
+    }
+
+    [Fact]
+    public void InferPreferredGameVersion_MapsLbpRevisionsToMatchingMeshGame()
+    {
+        Assert.Equal(1, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x00000239));
+        Assert.Equal(1, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x00000272));
+        Assert.Equal(2, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x000003A0));
+        Assert.Equal(2, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x000003F8));
+        Assert.Equal(3, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x019703F9));
+        Assert.Equal(3, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0));
+    }
+
+    [Fact]
     public void PlanetTextureCompositor_AppliesRgb565TintInLinearSpace()
     {
         // Half-gray sticker (sRGB ~128/255) on dark gray background, tinted to ~50% of neutral 0xAD55.

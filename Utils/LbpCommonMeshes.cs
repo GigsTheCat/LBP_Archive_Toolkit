@@ -197,10 +197,11 @@ namespace LbpArchiveToolkit.Utils
             IReadOnlyDictionary<uint, PlanetRegionOverride>? regionOverrides = null,
             bool applySkinning = false,
             IReadOnlyList<Matrix3D>? boneLocalPoses = null,
-            bool preBakeDiffuse = true)
+            bool preBakeDiffuse = true,
+            int? meshPreferredGame = null)
         {
             byte[]? meshBytes = await AssetDownloader.FetchResourceBytesAsync(
-                meshRefHex, client, preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
+                meshRefHex, client, meshPreferredGame ?? preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
             if (meshBytes == null || token.IsCancellationRequested) return null;
 
             var meshData = LbpMeshData.TryParse(meshBytes);
