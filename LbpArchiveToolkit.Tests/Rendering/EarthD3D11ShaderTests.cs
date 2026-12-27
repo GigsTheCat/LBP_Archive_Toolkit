@@ -333,6 +333,8 @@ public sealed class EarthD3D11ShaderTests
         Assert.Null(def.SpecularColorTint);
         Assert.False(def.HasDualUvDiffuseMultiply);
         Assert.Equal(-1, def.Diffuse2TextureSlot);
+        Assert.False(def.EmissiveUsesThingColor);
+        Assert.Null(def.EmissiveColorTint);
     }
 
     [Fact]

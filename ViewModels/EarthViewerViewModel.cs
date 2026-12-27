@@ -44,6 +44,8 @@ namespace LbpArchiveToolkit.ViewModels
         private LbpCommonMeshes.LoadedLbpMeshAsset? _adventureBadgeAsset;
         private LbpCommonMeshes.LoadedLbpMeshAsset? _realEarthAsset;
         private LbpCommonMeshes.LoadedLbpMeshAsset? _realMoonAsset;
+        private int _realEarthEditorColor = -1;
+        private int _realMoonEditorColor = -1;
         private List<LbpCommonMeshes.LoadedLbpMeshAsset> _loadedBackdropAssets = [];
         private BitmapSource? _layeredPlanetBitmap;
         private BitmapSource? _layeredStickeredPlanetBitmap;
@@ -55,6 +57,8 @@ namespace LbpArchiveToolkit.ViewModels
         public LbpCommonMeshes.LoadedLbpMeshAsset? AdventureBadgeAsset => _adventureBadgeAsset;
         public LbpCommonMeshes.LoadedLbpMeshAsset? RealEarthAsset => _realEarthAsset;
         public LbpCommonMeshes.LoadedLbpMeshAsset? RealMoonAsset => _realMoonAsset;
+        public int RealEarthEditorColor => _realEarthEditorColor;
+        public int RealMoonEditorColor => _realMoonEditorColor;
         public IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> LoadedBackdropAssets => _loadedBackdropAssets;
         public BitmapSource? StickerOverlayBitmap => _stickerOverlayBitmap;
         public PlanetLevelData? PlanetLevelData => _planetLevelData;
@@ -848,6 +852,8 @@ namespace LbpArchiveToolkit.ViewModels
                             if (_isCleanedUp || token.IsCancellationRequested) return;
                             _realEarthAsset = realEarth;
                             _realMoonAsset = realMoon;
+                            _realEarthEditorColor = earthBody?.EditorColor ?? -1;
+                            _realMoonEditorColor = moonBody?.EditorColor ?? -1;
                             GlobeModelUpdated?.Invoke();
                             MoonModelUpdated?.Invoke();
                         }).ConfigureAwait(false);

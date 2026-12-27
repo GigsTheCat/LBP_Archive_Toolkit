@@ -23,7 +23,8 @@ namespace LbpArchiveToolkit.Utils
         List<PlanetDecalInfo> Stickers,
         List<PlanetDecorationInfo> Decorations,
         List<PlanetRegionOverride> MaterialOverrides,
-        IReadOnlyList<Matrix3D>? BoneLocalPoses = null)
+        IReadOnlyList<Matrix3D>? BoneLocalPoses = null,
+        int EditorColor = -1)
     {
         public Dictionary<uint, PlanetRegionOverride> OverridesByRegion { get; } =
             BuildRegionMap(MaterialOverrides);
@@ -121,6 +122,7 @@ namespace LbpArchiveToolkit.Utils
             public Matrix3D? WorldPos;
             public MiniThing?[]? BoneThings;
             public string? ScriptName;
+            public int EditorColor = -1;
         }
 
         private static readonly byte[] Earth2Marker = Encoding.ASCII.GetBytes("earth2");
@@ -259,16 +261,18 @@ namespace LbpArchiveToolkit.Utils
                     meshRef = parsedMesh;
             }
 
-            var boneLocalPoses = TryExtractBoneLocalPoses(container, namePos, bodyName);
+            var boneLocalPoses = TryExtractBoneLocalPoses(container, namePos, bodyName, out int editorColor);
 
-            return new PlanetBodyData(bodyName, meshRef, stickers, decorations, overrides, boneLocalPoses);
+            return new PlanetBodyData(bodyName, meshRef, stickers, decorations, overrides, boneLocalPoses, editorColor);
         }
 
         private static Matrix3D[]? TryExtractBoneLocalPoses(
             LbpResourceContainer container,
             int namePos,
-            string expectedBodyName)
+            string expectedBodyName,
+            out int editorColor)
         {
+            editorColor = -1;
             try
             {
                 int version = container.Version;
@@ -333,7 +337,7 @@ namespace LbpArchiveToolkit.Utils
                         int selfThingRef = firstPartRef - 1;
                         var rootThing = new MiniThing();
                         var visitedThings = new Dictionary<int, MiniThing> { [selfThingRef] = rootThing };
-                        var visitedRenderMeshes = new Dictionary<int, MiniThing?[]?>();
+                        var visitedRenderMeshes = new Dictionary<int, (MiniThing?[]? BoneThings, int EditorColor)>();
                         var visitedPositions = new Dictionary<int, Matrix3D>();
                         var visitedScriptNames = new Dictionary<int, string>();
                         var visitedStickers = new HashSet<int>();
@@ -391,14 +395,14 @@ namespace LbpArchiveToolkit.Utils
                                     {
                                         int pmRef = r.ReadI32();
                                         if (pmRef == 0) break;
-                                        if (!visitedRenderMeshes.TryGetValue(pmRef, out var btArr))
+                                        if (!visitedRenderMeshes.TryGetValue(pmRef, out var rmInfo))
                                         {
                                             _ = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeMesh);
                                             int bc = r.ReadI32();
                                             if (bc < 0 || bc > 64)
                                                 throw new InvalidOperationException("Invalid boneThings count.");
-                                            btArr = new MiniThing?[bc];
-                                            visitedRenderMeshes[pmRef] = btArr;
+                                            var btArr = new MiniThing?[bc];
+                                            visitedRenderMeshes[pmRef] = (btArr, -1);
                                             for (int bi = 0; bi < bc; bi++)
                                                 btArr[bi] = ReadMiniThingRef();
 
@@ -409,8 +413,19 @@ namespace LbpArchiveToolkit.Utils
                                             _ = r.ReadF32();
                                             _ = r.ReadF32();
 
-                                            if (version > 0x31a) _ = r.ReadI32();
-                                            else _ = r.ReadV4();
+                                            int pmColor;
+                                            if (version > 0x31a)
+                                            {
+                                                pmColor = r.ReadI32();
+                                            }
+                                            else
+                                            {
+                                                var c = r.ReadV4();
+                                                int rv = Math.Clamp((int)Math.Round(c.X * 255.0), 0, 255);
+                                                int gv = Math.Clamp((int)Math.Round(c.Y * 255.0), 0, 255);
+                                                int bv = Math.Clamp((int)Math.Round(c.Z * 255.0), 0, 255);
+                                                pmColor = unchecked((int)(0xFF000000u | ((uint)rv << 16) | ((uint)gv << 8) | (uint)bv));
+                                            }
 
                                             _ = r.ReadByte();
                                             _ = r.ReadBool();
@@ -422,8 +437,11 @@ namespace LbpArchiveToolkit.Utils
                                                 _ = r.ReadF32();
                                                 _ = r.ReadF32();
                                             }
+                                            rmInfo = (btArr, pmColor);
+                                            visitedRenderMeshes[pmRef] = rmInfo;
                                         }
-                                        target.BoneThings = btArr;
+                                        target.BoneThings = rmInfo.BoneThings;
+                                        target.EditorColor = rmInfo.EditorColor;
                                         break;
                                     }
                                     case PartPosBit:
@@ -486,6 +504,7 @@ namespace LbpArchiveToolkit.Utils
                                     ? Matrix3D.Multiply(wi, invW0)
                                     : Matrix3D.Identity;
                             }
+                            editorColor = rootThing.EditorColor;
                             return poses;
                         }
                     }

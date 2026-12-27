@@ -41,6 +41,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gSpecularColor;  // rgb = constant specular tint (linear), a = reflectMixWeight (0..1)
                 float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), z = hasDiffuse2 (0..1), w = diffuse2UvChannel (0 or 1)
                 float4 gDiffuse2UvTransform; // xy = scale, zw = offset
+                float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -351,7 +352,7 @@ namespace LbpArchiveToolkit.Rendering
                 if (gMatFlags2.y > 0.5)
                 {
                     float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
-                    emissive += emTex * 0.85;
+                    emissive += emTex * gEmissiveTexTint.rgb * 0.85;
                 }
 
                 float3 color = albedo * diffuseLight

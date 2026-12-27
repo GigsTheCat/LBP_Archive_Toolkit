@@ -170,6 +170,8 @@ namespace LbpArchiveToolkit.Utils
         public float ReflectMixWeight { get; init; } = 1.0f;
         public PlanetColorRgba? DiffuseColorTint { get; init; }
         public bool UsesThingColor { get; init; }
+        public PlanetColorRgba? EmissiveColorTint { get; init; }
+        public bool EmissiveUsesThingColor { get; init; }
         public MaterialGraphNode[] GraphNodes { get; init; } = [];
         public MaterialGraphWire[] GraphWires { get; init; } = [];
         public int DiffuseOutputBox { get; init; } = -1;
@@ -1032,6 +1034,8 @@ namespace LbpArchiveToolkit.Utils
                 float reflectMixWeight = 1.0f;
                 PlanetColorRgba? diffuseColorTint = null;
                 bool usesThingColor = false;
+                PlanetColorRgba? emissiveColorTint = null;
+                bool emissiveUsesThingColor = false;
                 MaterialGraphNode[] graphNodes = [];
                 MaterialGraphWire[] graphWires = [];
                 int diffuseOutputBox = -1;
@@ -1392,6 +1396,45 @@ namespace LbpArchiveToolkit.Utils
                                 };
                             }
 
+                            void InspectEmissiveTint(int startBox)
+                            {
+                                var stack = new Stack<int>();
+                                var visited = new HashSet<int>();
+                                stack.Push(startBox);
+                                visited.Add(startBox);
+                                while (stack.Count > 0)
+                                {
+                                    int cur = stack.Pop();
+                                    if (boxTypes[cur] == BoxTypeThingColor)
+                                    {
+                                        emissiveUsesThingColor = true;
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] == BoxTypeColor && boxColors[cur].HasValue)
+                                    {
+                                        var c = boxColors[cur]!.Value;
+                                        emissiveColorTint = emissiveColorTint.HasValue
+                                            ? new PlanetColorRgba(
+                                                emissiveColorTint.Value.R * c.R,
+                                                emissiveColorTint.Value.G * c.G,
+                                                emissiveColorTint.Value.B * c.B,
+                                                emissiveColorTint.Value.A * c.A)
+                                            : c;
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] == BoxTypeMultiply)
+                                    {
+                                        var inc = incomingByBox[cur];
+                                        if (inc == null) continue;
+                                        foreach (var (prev, _) in inc)
+                                        {
+                                            if (visited.Add(prev))
+                                                stack.Push(prev);
+                                        }
+                                    }
+                                }
+                            }
+
                             foreach (var (boxFrom, portTo, swizzle) in outputWires)
                             {
                                 switch (portTo)
@@ -1430,6 +1473,7 @@ namespace LbpArchiveToolkit.Utils
                                             selfIlluminationTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
                                             isEmissiveColorAnimated = true;
+                                        InspectEmissiveTint(boxFrom);
                                         break;
                                     case BrdfPortRimLight:
                                         hasRimLightPort = true;
@@ -1569,6 +1613,8 @@ namespace LbpArchiveToolkit.Utils
                     ReflectMixWeight = reflectMixWeight,
                     DiffuseColorTint = diffuseColorTint,
                     UsesThingColor = usesThingColor,
+                    EmissiveColorTint = emissiveColorTint,
+                    EmissiveUsesThingColor = emissiveUsesThingColor,
                     GraphNodes = graphNodes,
                     GraphWires = graphWires,
                     DiffuseOutputBox = diffuseOutputBox,

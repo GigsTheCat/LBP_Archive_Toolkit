@@ -74,6 +74,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 SpecularColor;
             public Vector4 ExtraParams3;
             public Vector4 Diffuse2UvTransform;
+            public Vector4 EmissiveTexTint;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -117,6 +118,7 @@ namespace LbpArchiveToolkit.Rendering
             public Matrix4x4 LocalWorld { get; init; } = Matrix4x4.Identity;
             public Vector4 BaseColor { get; set; } = Vector4.One;
             public Vector4 EmissiveColor { get; set; } = Vector4.Zero;
+            public Vector3 EmissiveTexTint { get; init; } = Vector3.One;
             public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
             public float BumpLevel { get; init; }
@@ -644,7 +646,7 @@ namespace LbpArchiveToolkit.Rendering
             _ownedGlobeTextures.Add(newTex);
         }
 
-        public void SetGlobeAsset(LbpCommonMeshes.LoadedLbpMeshAsset asset, double targetRadius)
+        public void SetGlobeAsset(LbpCommonMeshes.LoadedLbpMeshAsset asset, double targetRadius, int editorColorArgb = -1)
         {
             ClearList(_globeDraws, _ownedGlobeTextures);
             _globeRadius = (float)targetRadius;
@@ -654,7 +656,7 @@ namespace LbpArchiveToolkit.Rendering
             var world = Matrix4x4.CreateTranslation(-(float)asset.BoundsCenter.X, -(float)asset.BoundsCenter.Y, -(float)asset.BoundsCenter.Z)
                       * Matrix4x4.CreateScale((float)scale);
 
-            AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f);
+            AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f, editorColorArgb: editorColorArgb);
         }
 
         public void SetStickerOverlay(BitmapSource? stickerAtlas)
@@ -663,7 +665,7 @@ namespace LbpArchiveToolkit.Rendering
             _stickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
         }
 
-        public void SetMoonAsset(LbpCommonMeshes.LoadedLbpMeshAsset? asset, double targetRadius = 0.50)
+        public void SetMoonAsset(LbpCommonMeshes.LoadedLbpMeshAsset? asset, double targetRadius = 0.50, int editorColorArgb = -1)
         {
             ClearList(_moonDraws, _ownedMoonTextures);
             _hasMoon = asset != null;
@@ -675,7 +677,7 @@ namespace LbpArchiveToolkit.Rendering
                       * Matrix4x4.CreateScale((float)scale)
                       * Matrix4x4.CreateTranslation(_moonCenter);
 
-            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f);
+            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb);
         }
 
         public void SetDecorations(
@@ -1397,7 +1399,8 @@ namespace LbpArchiveToolkit.Rendering
                         item.HasConstSpecular ? 1f : 0f,
                         item.Diffuse2Tex != null ? 1f : 0f,
                         (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
-                    Diffuse2UvTransform = item.Diffuse2UvTransform
+                    Diffuse2UvTransform = item.Diffuse2UvTransform,
+                    EmissiveTexTint = new Vector4(item.EmissiveTexTint, 1f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -1706,18 +1709,31 @@ namespace LbpArchiveToolkit.Rendering
                             baseColor.Z * LinearToSrgb(ct.B),
                             baseColor.W * Math.Clamp(ct.A <= 0.001f ? 1f : ct.A, 0.05f, 1f));
                     }
-                    if (md?.UsesThingColor == true && editorColorArgb != -1)
+                    if (md?.UsesThingColor == true && editorColorArgb != -1 && editorColorArgb != 0)
                     {
                         uint argb = unchecked((uint)editorColorArgb);
                         float er = ((argb >> 16) & 0xFF) / 255f;
                         float eg = ((argb >> 8) & 0xFF) / 255f;
                         float eb = (argb & 0xFF) / 255f;
-                        // Only apply when non-zero (some old/unset PRenderMesh records leave 0).
-                        if (er > 0.001f || eg > 0.001f || eb > 0.001f)
-                        {
-                            baseColor = new Vector4(baseColor.X * er, baseColor.Y * eg, baseColor.Z * eb, baseColor.W);
-                        }
+                        baseColor = new Vector4(baseColor.X * er, baseColor.Y * eg, baseColor.Z * eb, baseColor.W);
                     }
+                }
+
+                var emissiveTexTint = Vector3.One;
+                if (md?.EmissiveColorTint is { } ect)
+                {
+                    emissiveTexTint = new Vector3(
+                        emissiveTexTint.X * Math.Max(0f, ect.R),
+                        emissiveTexTint.Y * Math.Max(0f, ect.G),
+                        emissiveTexTint.Z * Math.Max(0f, ect.B));
+                }
+                if (md?.EmissiveUsesThingColor == true && editorColorArgb != -1 && editorColorArgb != 0)
+                {
+                    uint argb = unchecked((uint)editorColorArgb);
+                    float er = MathF.Pow(((argb >> 16) & 0xFF) / 255f, 2.2f);
+                    float eg = MathF.Pow(((argb >> 8) & 0xFF) / 255f, 2.2f);
+                    float eb = MathF.Pow((argb & 0xFF) / 255f, 2.2f);
+                    emissiveTexTint = new Vector3(emissiveTexTint.X * er, emissiveTexTint.Y * eg, emissiveTexTint.Z * eb);
                 }
 
                 targetDraws.Add(new DrawItem
@@ -1732,6 +1748,7 @@ namespace LbpArchiveToolkit.Rendering
                     EmissiveTex = emTex,
                     ReflectTex = refTex,
                     BaseColor = baseColor,
+                    EmissiveTexTint = emissiveTexTint,
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     BumpLevel = bump,

@@ -641,6 +641,8 @@ namespace LbpArchiveToolkit.Utils
                         ReflectMixWeight = mat.ReflectMixWeight,
                         DiffuseColorTint = mat.DiffuseColorTint,
                         UsesThingColor = mat.UsesThingColor,
+                        EmissiveColorTint = mat.EmissiveColorTint,
+                        EmissiveUsesThingColor = mat.EmissiveUsesThingColor,
                         GraphNodes = mat.GraphNodes,
                         GraphWires = mat.GraphWires,
                         DiffuseOutputBox = mat.DiffuseOutputBox,

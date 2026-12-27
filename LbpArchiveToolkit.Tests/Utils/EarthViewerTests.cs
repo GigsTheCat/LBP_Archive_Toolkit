@@ -1472,6 +1472,29 @@ public sealed class EarthViewerTests : IDisposable
     }
 
     [Fact]
+    public void PlanetLevelParser_ExtractsEarthEditorColor_FromSamplePlanets()
+    {
+        string? workspaceDir = FindSamplePlanetsDirectory();
+        if (workspaceDir == null) return;
+
+        string imaPath = Path.Combine(workspaceDir, "ima_taka_planet_20ebf65d.bin");
+        if (File.Exists(imaPath))
+        {
+            var ima = PlanetLevelParser.Parse(File.ReadAllBytes(imaPath));
+            Assert.NotNull(ima?.Earth);
+            Assert.Equal(unchecked((int)0xFF272B40u), ima!.Earth!.EditorColor);
+        }
+
+        string chPath = Path.Combine(workspaceDir, "CH7MY_planet_784ffee0.bin");
+        if (File.Exists(chPath))
+        {
+            var ch = PlanetLevelParser.Parse(File.ReadAllBytes(chPath));
+            Assert.NotNull(ch?.Earth);
+            Assert.Equal(unchecked((int)0xFF000000u), ch!.Earth!.EditorColor);
+        }
+    }
+
+    [Fact]
     public void PlanetLevelParser_ExtractsBoneLocalPosesAndUniformDecorationScales_FromSamplePlanets()
     {
         string? workspaceDir = FindSamplePlanetsDirectory();

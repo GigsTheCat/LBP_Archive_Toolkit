@@ -558,7 +558,7 @@ namespace LbpArchiveToolkit
             {
                 if (_viewModel.ShowLayers && _viewModel.RealEarthAsset != null)
                 {
-                    _d3dRenderer.SetGlobeAsset(_viewModel.RealEarthAsset, GlobeRadius);
+                    _d3dRenderer.SetGlobeAsset(_viewModel.RealEarthAsset, GlobeRadius, _viewModel.RealEarthEditorColor);
                 }
                 else if (_lastProceduralPlanetBitmap != null)
                 {
@@ -628,7 +628,7 @@ namespace LbpArchiveToolkit
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50);
+                _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50, editorColorArgb: _viewModel.RealMoonEditorColor);
                 return;
             }
 
