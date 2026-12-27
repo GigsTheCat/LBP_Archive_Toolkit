@@ -38,6 +38,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gExtraParams;    // x = seamlessBlend (0..1), y = surfaceSoftness (0..1), z = isGlass (0..1), w = additiveMode (0=normal, 1=add, 2=addNoAlpha)
                 float4 gOpacityUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated opacity masks)
                 float4 gExtraParams2;   // x = hasReflect (0..1), y = useDiffuseAlpha (0..1), z = alphaMode (0..4), w = diffuseUvChannel (0 or 1)
+                float4 gSpecularColor;  // rgb = constant specular tint (linear), a = reflectMixWeight (0..1)
+                float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), zw = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -156,10 +158,11 @@ namespace LbpArchiveToolkit.Rendering
                 if (gMatFlags2.x > 0.5)
                 {
                     float4 opSample = SampleTex(gOpacityTex, gSamplerOpacity, input.UvOp, seamless);
-                    // Match brdf.cg: BLEND_MODE_PREMULTIPLIED_ALPHA (4) reads opacity from red (.r).
-                    opacityMask = abs(alphaMode - 4.0) < 0.5
-                        ? opSample.r
-                        : (opSample.a < 0.99 ? opSample.a : opSample.r);
+                    int opCh = (int)round(gExtraParams3.x);
+                    if (opCh == 0) opacityMask = opSample.r;
+                    else if (opCh == 1) opacityMask = opSample.g;
+                    else if (opCh == 2) opacityMask = opSample.b;
+                    else opacityMask = opSample.a;
                 }
 
                 // Match LBP2: ignore diffuse.a unless explicitly enabled (alpha clip / alpha blend / additive / unlit / fallback).
@@ -275,6 +278,7 @@ namespace LbpArchiveToolkit.Rendering
                     float4 sp = SampleTex(gSpecularTex, gSamplerWrap, input.Uv0, seamless);
                     specMask = max(sp.r, max(sp.g, sp.b));
                 }
+                float3 specTint = gExtraParams3.y > 0.5 ? gSpecularColor.rgb : float3(1.0, 1.0, 1.0);
                 float specAmt = 0.0;
                 if (gMatParams.z > 0.001)
                 {
@@ -306,9 +310,11 @@ namespace LbpArchiveToolkit.Rendering
                     float2 refUv = float2(dot(R, viewRight), -dot(R, viewUp)) * 0.5 + 0.5;
                     float3 refRaw = SrgbToLinear(gReflectTex.Sample(gSamplerClamp, refUv).rgb);
                     float3 refCol = pow(max(refRaw, 0.0), 1.35) * 1.35;
-                    float lum = dot(diffuseLight, float3(0.299, 0.587, 0.114));
-                    float refStrength = lerp(0.55, 1.15, saturate(lum * 0.85)) * (isGlass > 0.5 ? 1.10 : 0.95);
-                    envSheen = refCol * specMask * refStrength;
+                    // Match brdf.cg: weight reflection by MIX factor, diffuse luminance, and specular tint.
+                    float reflectWeight = saturate(gSpecularColor.a);
+                    float lum = dot(diffuseLight, float3(0.299072, 0.586914, 0.114014));
+                    float refStrength = lerp(0.55, 1.15, saturate(lum * 0.85)) * (isGlass > 0.5 ? 1.10 : 0.95) * reflectWeight;
+                    envSheen = refCol * specMask * specTint * refStrength;
                 }
                 else
                 {
@@ -338,7 +344,7 @@ namespace LbpArchiveToolkit.Rendering
                 }
 
                 float3 color = albedo * diffuseLight
-                             + sunCol * specAmt
+                             + sunCol * specAmt * specTint
                              + rimLight
                              + envSheen
                              + emissive;

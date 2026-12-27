@@ -307,6 +307,32 @@ public sealed class EarthD3D11ShaderTests
         Assert.InRange(res[2], 110, 138);
     }
 
+    [Fact]
+    public void ResolveOpacityChannel_PrefersAlphaForRgbaCutoutsAndRedForOpaqueMasks()
+    {
+        var rgbaCutout = new DecodedStickerImage([40, 82, 4, 255, 0, 0, 0, 0], 2, 1);
+        var opaqueMask = new DecodedStickerImage([200, 200, 200, 255, 0, 0, 0, 255], 2, 1);
+
+        var unswizzled = new LbpMaterialData { AlphaMode = 0, OpacityChannel = -1 };
+        Assert.Equal(3, EarthD3D11Renderer.ResolveOpacityChannel(unswizzled, rgbaCutout));
+        Assert.Equal(0, EarthD3D11Renderer.ResolveOpacityChannel(unswizzled, opaqueMask));
+
+        var explicitGreen = new LbpMaterialData { AlphaMode = 0, OpacityChannel = 1 };
+        Assert.Equal(1, EarthD3D11Renderer.ResolveOpacityChannel(explicitGreen, rgbaCutout));
+
+        var premul = new LbpMaterialData { AlphaMode = 4, OpacityChannel = -1 };
+        Assert.Equal(0, EarthD3D11Renderer.ResolveOpacityChannel(premul, rgbaCutout));
+    }
+
+    [Fact]
+    public void LbpMaterialData_Defaults_LeaveOpacityReflectAndSpecularNeutral()
+    {
+        var def = new LbpMaterialData();
+        Assert.Equal(-1, def.OpacityChannel);
+        Assert.Equal(1.0f, def.ReflectMixWeight);
+        Assert.Null(def.SpecularColorTint);
+    }
+
     [Theory]
     [InlineData(EarthShaders.MainHlsl, "VS_Main", "vs_5_0")]
     [InlineData(EarthShaders.MainHlsl, "PS_Main", "ps_5_0")]

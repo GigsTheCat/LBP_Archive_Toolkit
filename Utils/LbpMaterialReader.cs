@@ -158,6 +158,12 @@ namespace LbpArchiveToolkit.Utils
         public int NormalTextureSlot { get; init; } = -1;
         public int SelfIlluminationTextureSlot { get; init; } = -1;
         public int ReflectTextureSlot { get; init; } = -1;
+        /// <summary>Explicit channel swizzle on the OPACITY wire (0=R, 1=G, 2=B, 3=A), or -1 when unswizzled.</summary>
+        public int OpacityChannel { get; init; } = -1;
+        /// <summary>Constant linear RGB tint wired into the SPECULAR port (e.g. colored metallic bells).</summary>
+        public PlanetColorRgba? SpecularColorTint { get; init; }
+        /// <summary>Static MIX/MULTIPLY attenuation factor applied to the REFLECT texture (1.0 when unwired/direct).</summary>
+        public float ReflectMixWeight { get; init; } = 1.0f;
         public PlanetColorRgba? DiffuseColorTint { get; init; }
         public bool UsesThingColor { get; init; }
         public MaterialGraphNode[] GraphNodes { get; init; } = [];
@@ -1014,6 +1020,9 @@ namespace LbpArchiveToolkit.Utils
                 int normalTextureSlot = -1;
                 int selfIlluminationTextureSlot = -1;
                 int reflectTextureSlot = -1;
+                int opacityChannel = -1;
+                PlanetColorRgba? specularColorTint = null;
+                float reflectMixWeight = 1.0f;
                 PlanetColorRgba? diffuseColorTint = null;
                 bool usesThingColor = false;
                 MaterialGraphNode[] graphNodes = [];
@@ -1137,7 +1146,7 @@ namespace LbpArchiveToolkit.Utils
                         if (wireCount >= 0 && wireCount <= 2048)
                         {
                             var incomingByBox = new List<(int BoxFrom, byte PortTo)>[boxCount];
-                            var outputWires = new List<(int BoxFrom, byte PortTo)>();
+                            var outputWires = new List<(int BoxFrom, byte PortTo, string Swizzle)>();
                             var parsedWires = new List<MaterialGraphWire>(wireCount);
 
                             for (int i = 0; i < wireCount; i++)
@@ -1157,7 +1166,7 @@ namespace LbpArchiveToolkit.Utils
                                     parsedWires.Add(new MaterialGraphWire(boxFrom, boxTo, portFrom, portTo, swizzle));
                                     (incomingByBox[boxTo] ??= []).Add((boxFrom, portTo));
                                     if (boxTypes[boxTo] == BoxTypeOutput)
-                                        outputWires.Add((boxFrom, portTo));
+                                        outputWires.Add((boxFrom, portTo, swizzle));
                                 }
                             }
 
@@ -1254,7 +1263,126 @@ namespace LbpArchiveToolkit.Utils
                                 return false;
                             }
 
-                            foreach (var (boxFrom, portTo) in outputWires)
+                            PlanetColorRgba? InspectConstantColorChain(int startBox)
+                            {
+                                PlanetColorRgba? tint = null;
+                                var stack = new Stack<int>();
+                                var visited = new HashSet<int>();
+                                stack.Push(startBox);
+                                visited.Add(startBox);
+                                while (stack.Count > 0)
+                                {
+                                    int cur = stack.Pop();
+                                    if (boxTypes[cur] == BoxTypeColor && boxColors[cur].HasValue)
+                                    {
+                                        var c = boxColors[cur]!.Value;
+                                        tint = tint.HasValue
+                                            ? new PlanetColorRgba(
+                                                tint.Value.R * c.R,
+                                                tint.Value.G * c.G,
+                                                tint.Value.B * c.B,
+                                                tint.Value.A * c.A)
+                                            : c;
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] == BoxTypeMultiply)
+                                    {
+                                        var inc = incomingByBox[cur];
+                                        if (inc == null) continue;
+                                        foreach (var (prev, _) in inc)
+                                        {
+                                            if (visited.Add(prev))
+                                                stack.Push(prev);
+                                        }
+                                    }
+                                }
+                                return tint;
+                            }
+
+                            bool HasAnyUpstreamTexture(int startBox, int depth)
+                            {
+                                if (depth > 8 || startBox < 0 || startBox >= boxCount) return false;
+                                if (boxTexUnits[startBox] >= 0 && boxTexUnits[startBox] < 8 && textures[boxTexUnits[startBox]].HasValue)
+                                    return true;
+                                var inc = incomingByBox[startBox];
+                                if (inc == null) return false;
+                                foreach (var (prev, prevPortTo) in inc)
+                                {
+                                    if (boxTypes[startBox] == BoxTypeMix && prevPortTo == 2) continue;
+                                    if (HasAnyUpstreamTexture(prev, depth + 1)) return true;
+                                }
+                                return false;
+                            }
+
+                            float ComputeReflectMixWeight(int startBox, int depth)
+                            {
+                                if (depth > 8 || startBox < 0 || startBox >= boxCount) return 1.0f;
+                                int bt = boxTypes[startBox];
+                                var inc = incomingByBox[startBox];
+                                if (bt == BoxTypeMix && inc != null)
+                                {
+                                    int in0 = -1, in1 = -1, in2 = -1;
+                                    foreach (var (prev, prevPortTo) in inc)
+                                    {
+                                        if (prevPortTo == 0) in0 = prev;
+                                        else if (prevPortTo == 1) in1 = prev;
+                                        else if (prevPortTo == 2) in2 = prev;
+                                    }
+                                    // Only evaluate static MIX factor when port 2 is not dynamically wired.
+                                    if (in2 < 0)
+                                    {
+                                        var nodeParams = parsedNodes[startBox].Params;
+                                        float w = nodeParams.Length > 0 ? BitConverter.Int32BitsToSingle(nodeParams[0]) : 0.5f;
+                                        w = float.IsFinite(w) ? Math.Clamp(w, 0f, 1f) : 0.5f;
+                                        bool tex0 = in0 >= 0 && HasAnyUpstreamTexture(in0, depth + 1);
+                                        bool tex1 = in1 >= 0 && HasAnyUpstreamTexture(in1, depth + 1);
+                                        if (!tex0 && tex1)
+                                            return w * ComputeReflectMixWeight(in1, depth + 1);
+                                        if (tex0 && !tex1)
+                                            return (1f - w) * ComputeReflectMixWeight(in0, depth + 1);
+                                    }
+                                    return 1.0f;
+                                }
+                                if (bt == BoxTypeMultiply && inc != null)
+                                {
+                                    float weight = 1.0f;
+                                    foreach (var (prev, _) in inc)
+                                    {
+                                        if (boxTypes[prev] == BoxTypeConstant)
+                                        {
+                                            var np = parsedNodes[prev].Params;
+                                            float s = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 1f;
+                                            if (float.IsFinite(s)) weight *= Math.Clamp(s, 0f, 1f);
+                                        }
+                                        else if (boxTypes[prev] == BoxTypeColor && boxColors[prev].HasValue)
+                                        {
+                                            var c = boxColors[prev]!.Value;
+                                            weight *= Math.Clamp(Math.Max(c.R, Math.Max(c.G, c.B)), 0f, 1f);
+                                        }
+                                        else
+                                        {
+                                            weight *= ComputeReflectMixWeight(prev, depth + 1);
+                                        }
+                                    }
+                                    return weight;
+                                }
+                                return 1.0f;
+                            }
+
+                            static int ParseSwizzleChannel(string sw)
+                            {
+                                if (string.IsNullOrEmpty(sw)) return -1;
+                                return sw[0] switch
+                                {
+                                    'x' or 'r' or 'X' or 'R' => 0,
+                                    'y' or 'g' or 'Y' or 'G' => 1,
+                                    'z' or 'b' or 'Z' or 'B' => 2,
+                                    'w' or 'a' or 'W' or 'A' => 3,
+                                    _ => -1
+                                };
+                            }
+
+                            foreach (var (boxFrom, portTo, swizzle) in outputWires)
                             {
                                 switch (portTo)
                                 {
@@ -1271,11 +1399,15 @@ namespace LbpArchiveToolkit.Utils
                                         hasOpacityPort = true;
                                         if (opacityTextureSlot < 0)
                                             opacityTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (opacityChannel < 0)
+                                            opacityChannel = ParseSwizzleChannel(swizzle);
                                         break;
                                     case BrdfPortSpecular:
                                         hasSpecularPort = true;
                                         if (specularTextureSlot < 0)
                                             specularTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (!specularColorTint.HasValue)
+                                            specularColorTint = InspectConstantColorChain(boxFrom);
                                         break;
                                     case BrdfPortBump:
                                         hasBumpPort = true;
@@ -1296,6 +1428,7 @@ namespace LbpArchiveToolkit.Utils
                                         hasReflectPort = true;
                                         if (reflectTextureSlot < 0)
                                             reflectTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        reflectMixWeight = Math.Clamp(ComputeReflectMixWeight(boxFrom, 0), 0f, 1f);
                                         break;
                                 }
                             }
@@ -1385,6 +1518,9 @@ namespace LbpArchiveToolkit.Utils
                     NormalTextureSlot = normalTextureSlot,
                     SelfIlluminationTextureSlot = selfIlluminationTextureSlot,
                     ReflectTextureSlot = reflectTextureSlot,
+                    OpacityChannel = opacityChannel,
+                    SpecularColorTint = specularColorTint,
+                    ReflectMixWeight = reflectMixWeight,
                     DiffuseColorTint = diffuseColorTint,
                     UsesThingColor = usesThingColor,
                     GraphNodes = graphNodes,

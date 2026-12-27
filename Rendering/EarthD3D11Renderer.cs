@@ -70,6 +70,8 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 ExtraParams;
             public Vector4 OpacityUvTransform;
             public Vector4 ExtraParams2;
+            public Vector4 SpecularColor;
+            public Vector4 ExtraParams3;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -132,6 +134,10 @@ namespace LbpArchiveToolkit.Rendering
             public bool IsGlass { get; init; }
             public byte AlphaMode { get; init; }
             public int DiffuseUvChannel { get; init; }
+            public int OpacityChannel { get; init; } = 3;
+            public bool HasConstSpecular { get; init; }
+            public Vector3 SpecularColor { get; init; } = Vector3.One;
+            public float ReflectMixWeight { get; init; } = 1.0f;
             public bool UseDiffuseAlpha { get; init; } = true;
             public bool AllowStickerOverlay { get; init; }
             public bool UseSeamlessBlend { get; init; }
@@ -1377,7 +1383,9 @@ namespace LbpArchiveToolkit.Rendering
                         item.ReflectTex != null ? 1f : 0f,
                         item.UseDiffuseAlpha ? 1f : 0f,
                         item.AlphaMode,
-                        (!item.AllowStickerOverlay && item.DiffuseUvChannel == 1) ? 1f : 0f)
+                        (!item.AllowStickerOverlay && item.DiffuseUvChannel == 1) ? 1f : 0f),
+                    SpecularColor = new Vector4(item.SpecularColor, item.ReflectMixWeight),
+                    ExtraParams3 = new Vector4(item.OpacityChannel, item.HasConstSpecular ? 1f : 0f, 0f, 0f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -1490,6 +1498,27 @@ namespace LbpArchiveToolkit.Rendering
             }
 
             return vSeam || hSeam;
+        }
+
+        internal static bool HasMeaningfulAlpha(DecodedStickerImage img)
+        {
+            var px = img.BgraPixels;
+            int total = Math.Min(px.Length / 4, img.Width * img.Height);
+            for (int i = 0; i < total; i++)
+            {
+                if (px[i * 4 + 3] < 250)
+                    return true;
+            }
+            return false;
+        }
+
+        internal static int ResolveOpacityChannel(LbpMaterialData? md, DecodedStickerImage? opacityImg)
+        {
+            // Match brdf.cg: BLEND_MODE_PREMULTIPLIED_ALPHA (4) reads opacity from red (.r).
+            if (md?.AlphaMode == 4) return 0;
+            if (md?.OpacityChannel is >= 0 and <= 3) return md.OpacityChannel;
+            if (opacityImg.HasValue && HasMeaningfulAlpha(opacityImg.Value)) return 3;
+            return 0;
         }
 
         private void AddAssetDraws(
@@ -1678,6 +1707,12 @@ namespace LbpArchiveToolkit.Rendering
                     IsGlass = isGlass,
                     AlphaMode = md?.AlphaMode ?? 0,
                     DiffuseUvChannel = md?.PrimaryTextureBox?.Channel ?? 0,
+                    OpacityChannel = ResolveOpacityChannel(md, prim.OpacityTexture),
+                    HasConstSpecular = md?.SpecularColorTint.HasValue == true,
+                    SpecularColor = md?.SpecularColorTint is { } sc
+                        ? new Vector3(Math.Max(0f, sc.R), Math.Max(0f, sc.G), Math.Max(0f, sc.B))
+                        : Vector3.One,
+                    ReflectMixWeight = md != null ? Math.Clamp(md.ReflectMixWeight, 0f, 1f) : 1.0f,
                     UseDiffuseAlpha = useDiffuseAlpha,
                     AllowStickerOverlay = allowStickerOverlay,
                     UseSeamlessBlend = useSeamless,
