@@ -1,0 +1,1944 @@
+using LbpArchiveToolkit.Models;
+using LbpArchiveToolkit.Utils;
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
+using Vortice.D3DCompiler;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+using D3D11 = Vortice.Direct3D11;
+using D3D9 = Vortice.Direct3D9;
+using Format = Vortice.DXGI.Format;
+
+namespace LbpArchiveToolkit.Rendering
+{
+    /// <summary>
+    /// Hardware-accelerated Direct3D 11 renderer for the Earth Viewer, composited cleanly into WPF
+    /// via a shared DXGI/D3D9Ex D3DImage surface (zero airspace issues, full premultiplied alpha).
+    /// Supports 4x MSAA, tangent-space normal mapping, single-pass sticker blending on earth2,
+    /// dual-tone Fresnel rim lighting, 3D atmospheric glow shells, GPU UV/color animations,
+    /// distance fog, and ACES filmic tone mapping.
+    /// </summary>
+    internal sealed class EarthD3D11Renderer : IDisposable
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDesktopWindow();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Vertex
+        {
+            public Vector3 Position;
+            public Vector3 Normal;
+            public Vector4 Tangent;
+            public Vector2 Uv0;
+            public Vector2 UvDecal;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FrameConstants
+        {
+            public Matrix4x4 ViewProj;
+            public Vector4 CameraPos;
+            public Vector4 SunDir;
+            public Vector4 SunColor;
+            public Vector4 AmbientColor;
+            public Vector4 RimColor;
+            public Vector4 RimColor2;
+            public Vector4 FogColor;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectConstants
+        {
+            public Matrix4x4 World;
+            public Matrix4x4 NormalMatrix;
+            public Vector4 BaseColor;
+            public Vector4 EmissiveColor;
+            public Vector4 UvTransform;
+            public Vector4 MatParams;
+            public Vector4 MatFlags;
+            public Vector4 MatFlags2;
+            public Vector4 FresnelParams;
+            public Vector4 ExtraParams;
+            public Vector4 OpacityUvTransform;
+            public Vector4 ExtraParams2;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AtmoConstants
+        {
+            public Matrix4x4 World;
+            public Vector4 AtmoColor;
+            public Vector4 AtmoParams;
+        }
+
+        internal sealed class GpuTexture : IDisposable
+        {
+            public required ID3D11Texture2D Texture { get; init; }
+            public required ID3D11ShaderResourceView Srv { get; init; }
+
+            public void Dispose()
+            {
+                Srv.Dispose();
+                Texture.Dispose();
+            }
+        }
+
+        internal sealed class GpuMesh : IDisposable
+        {
+            public required ID3D11Buffer VertexBuffer { get; init; }
+            public required ID3D11Buffer IndexBuffer { get; init; }
+            public required int IndexCount { get; init; }
+            public required Vector3[] CpuPositions { get; init; }
+            public required int[] CpuIndices { get; init; }
+
+            public void Dispose()
+            {
+                VertexBuffer.Dispose();
+                IndexBuffer.Dispose();
+            }
+        }
+
+        internal sealed class DrawItem : IDisposable
+        {
+            public required GpuMesh Mesh { get; init; }
+            public Matrix4x4 LocalWorld { get; init; } = Matrix4x4.Identity;
+            public Vector4 BaseColor { get; set; } = Vector4.One;
+            public Vector4 EmissiveColor { get; set; } = Vector4.Zero;
+            public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
+            public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
+            public float BumpLevel { get; init; }
+            public float SpecPower { get; init; } = 18f;
+            public float SpecIntensity { get; init; }
+            public float AlphaTestLevel { get; init; } = 0.5f;
+            public float ReflectiveSheen { get; init; }
+            public float FresnelPower { get; init; } = 3.0f;
+            public float FresnelMult { get; init; } = 1.0f;
+            public float FresnelOffset { get; init; }
+            public bool IsAlphaClip { get; init; }
+            public bool IsTwoSided { get; init; }
+            public bool IsUnlit { get; init; }
+            public bool IsTransparent { get; init; }
+            public bool IsAdditive { get; init; }
+            public bool IgnoreAlphaForAdditive { get; init; }
+            public bool IsGlass { get; init; }
+            public byte AlphaMode { get; init; }
+            public int DiffuseUvChannel { get; init; }
+            public bool UseDiffuseAlpha { get; init; } = true;
+            public bool AllowStickerOverlay { get; init; }
+            public bool UseSeamlessBlend { get; init; }
+            public float SurfaceSoftness { get; init; }
+            public TextureAddressMode AddressU { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode AddressV { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode OpacityAddressU { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode OpacityAddressV { get; init; } = TextureAddressMode.Wrap;
+            public GpuTexture? DiffuseTex { get; set; }
+            public GpuTexture? NormalTex { get; init; }
+            public GpuTexture? SpecularTex { get; init; }
+            public GpuTexture? OpacityTex { get; init; }
+            public GpuTexture? EmissiveTex { get; init; }
+            public GpuTexture? ReflectTex { get; init; }
+            public LbpMaterialData? MaterialData { get; init; }
+            public float OverrideUvScaleX { get; init; } = 1f;
+            public float OverrideUvScaleY { get; init; } = 1f;
+
+            public void Dispose()
+            {
+                Mesh.Dispose();
+            }
+        }
+
+        public sealed class BadgeHitHandle
+        {
+            public required EarthSlotItem Slot { get; init; }
+            public required Vector3D UnitNormal { get; init; }
+            public required System.Windows.Media.Color BaseFrameColor { get; init; }
+            internal required DrawItem FrameDraw { get; init; }
+            internal required DrawItem IconDraw { get; init; }
+            internal GpuTexture? IconTexture { get; set; }
+        }
+
+        private readonly ID3D11Device _device;
+        private readonly ID3D11DeviceContext _context;
+        private readonly D3D9.IDirect3D9Ex _d3d9;
+        private readonly D3D9.IDirect3DDevice9Ex _d3d9Device;
+        private readonly D3DImage _d3dImage;
+
+        private readonly ID3D11VertexShader _mainVs;
+        private readonly ID3D11PixelShader _mainPs;
+        private readonly ID3D11InputLayout _mainLayout;
+
+        private readonly ID3D11VertexShader _atmoVs;
+        private readonly ID3D11PixelShader _atmoPs;
+        private readonly ID3D11InputLayout _atmoLayout;
+
+        private readonly ID3D11Buffer _frameCb;
+        private readonly ID3D11Buffer _objectCb;
+        private readonly ID3D11Buffer _atmoCb;
+
+        private readonly ID3D11SamplerState _samplerWrap;
+        private readonly ID3D11SamplerState _samplerClamp;
+        private readonly ID3D11SamplerState _samplerSticker;
+        private readonly Dictionary<(TextureAddressMode U, TextureAddressMode V, bool Soft), ID3D11SamplerState> _samplerCache = new();
+
+        private readonly ID3D11RasterizerState _rsBackCull;
+        private readonly ID3D11RasterizerState _rsFrontCull;
+        private readonly ID3D11RasterizerState _rsNoCull;
+
+        private readonly ID3D11DepthStencilState _dsOpaque;
+        private readonly ID3D11DepthStencilState _dsReadOnly;
+
+        private readonly ID3D11BlendState _blendAlpha;
+        private readonly ID3D11BlendState _blendAdditive;
+
+        private readonly int _msaaSamples;
+        private readonly int _msaaQuality;
+
+        private int _width;
+        private int _height;
+        private ID3D11Texture2D? _msaaColorTex;
+        private ID3D11RenderTargetView? _rtv;
+        private ID3D11Texture2D? _depthTex;
+        private ID3D11DepthStencilView? _dsv;
+        private ID3D11Texture2D? _sharedResolveTex;
+        private D3D9.IDirect3DTexture9? _d3d9SharedTex;
+        private D3D9.IDirect3DSurface9? _d3d9SharedSurface;
+
+        private readonly List<DrawItem> _globeDraws = [];
+        private readonly List<DrawItem> _moonDraws = [];
+        private readonly List<DrawItem> _decorDraws = [];
+        private readonly List<DrawItem> _backdropDraws = [];
+        private readonly List<DrawItem> _polaroidDraws = [];
+        private readonly List<DrawItem> _badgeDraws = [];
+        private readonly List<BadgeHitHandle> _badgeHandles = [];
+
+        private readonly List<GpuTexture> _ownedGlobeTextures = [];
+        private readonly List<GpuTexture> _ownedMoonTextures = [];
+        private readonly List<GpuTexture> _ownedDecorTextures = [];
+        private readonly List<GpuTexture> _ownedBackdropTextures = [];
+        private readonly List<GpuTexture> _ownedPolaroidTextures = [];
+        private readonly List<GpuTexture> _ownedBadgeTextures = [];
+
+        private GpuTexture? _stickerAtlasTex;
+        private readonly GpuMesh _atmoSphereMesh;
+        private Vector3 _moonCenter = new(1.52f, 0.56f, -1.95f);
+        private float _moonRadius = 0.50f;
+        private float _globeRadius = 1.65f;
+        private bool _hasMoon;
+        private bool _useRealEarthStickers;
+
+        private Matrix4x4 _cameraLockedBasis = Matrix4x4.Identity;
+        private Vector3 _sunDirWorld = Vector3.Normalize(new Vector3(0.6f, 0.35f, 0.72f));
+        private Vector4 _sunColor = new(1.0f, 0.96f, 0.87f, 1.35f);
+        private Vector4 _ambientColor = new(0.28f, 0.33f, 0.44f, 1.0f);
+        private Vector4 _rimColor = new(0.36f, 0.76f, 1.0f, 20.0f);
+        private Vector4 _rimColor2 = new(0.22f, 0.34f, 0.58f, 120.0f);
+        private Vector4 _fogColor = new(0.16f, 0.25f, 0.42f, 0.0f);
+        private Vector3 _atmoColor = new(0.36f, 0.74f, 1.0f);
+        private bool _disposed;
+
+        public D3DImage SurfaceImage => _d3dImage;
+
+        public EarthD3D11Renderer()
+        {
+            _d3dImage = new D3DImage();
+
+            var levels = new[]
+            {
+                FeatureLevel.Level_11_1,
+                FeatureLevel.Level_11_0,
+                FeatureLevel.Level_10_1,
+                FeatureLevel.Level_10_0
+            };
+
+            // BgraSupport is required for shared DXGI <-> D3D9Ex surfaces.
+            D3D11.D3D11.D3D11CreateDevice(
+                adapter: null,
+                DriverType.Hardware,
+                DeviceCreationFlags.BgraSupport,
+                levels,
+                out _device!,
+                out _,
+                out _context!).CheckError();
+
+            // Check 4x MSAA support on B8G8R8A8_UNorm.
+            int samples = 1;
+            int quality = 0;
+            uint q4 = _device.CheckMultisampleQualityLevels(Format.B8G8R8A8_UNorm, 4);
+            if (q4 > 0)
+            {
+                samples = 4;
+                quality = (int)q4 - 1;
+            }
+            _msaaSamples = samples;
+            _msaaQuality = quality;
+
+            // Create D3D9Ex device solely to open the DXGI shared texture handle for WPF D3DImage.
+            _d3d9 = D3D9.D3D9.Direct3DCreate9Ex();
+            var pp = new D3D9.PresentParameters
+            {
+                Windowed = true,
+                SwapEffect = D3D9.SwapEffect.Discard,
+                BackBufferFormat = D3D9.Format.Unknown,
+                BackBufferWidth = 1,
+                BackBufferHeight = 1,
+                PresentationInterval = D3D9.PresentInterval.Immediate,
+                DeviceWindowHandle = GetDesktopWindow()
+            };
+            _d3d9Device = _d3d9.CreateDeviceEx(
+                adapter: 0,
+                D3D9.DeviceType.Hardware,
+                pp.DeviceWindowHandle,
+                D3D9.CreateFlags.HardwareVertexProcessing | D3D9.CreateFlags.Multithreaded | D3D9.CreateFlags.FpuPreserve,
+                pp);
+
+            // Compile main shaders
+            var mainVsBytecode = Compiler.Compile(EarthShaders.MainHlsl, "VS_Main", "EarthMain.hlsl", "vs_5_0");
+            var mainPsBytecode = Compiler.Compile(EarthShaders.MainHlsl, "PS_Main", "EarthMain.hlsl", "ps_5_0");
+            _mainVs = _device.CreateVertexShader(mainVsBytecode.Span);
+            _mainPs = _device.CreatePixelShader(mainPsBytecode.Span);
+
+            var mainElements = new[]
+            {
+                new InputElementDescription("POSITION", 0, Format.R32G32B32_Float,    0,  0),
+                new InputElementDescription("NORMAL",   0, Format.R32G32B32_Float,    12, 0),
+                new InputElementDescription("TANGENT",  0, Format.R32G32B32A32_Float, 24, 0),
+                new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float,       40, 0),
+                new InputElementDescription("TEXCOORD", 1, Format.R32G32_Float,       48, 0),
+            };
+            _mainLayout = _device.CreateInputLayout(mainElements, mainVsBytecode.Span);
+
+            // Compile atmosphere shaders
+            var atmoVsBytecode = Compiler.Compile(EarthShaders.AtmosphereHlsl, "VS_Atmo", "EarthAtmo.hlsl", "vs_5_0");
+            var atmoPsBytecode = Compiler.Compile(EarthShaders.AtmosphereHlsl, "PS_Atmo", "EarthAtmo.hlsl", "ps_5_0");
+            _atmoVs = _device.CreateVertexShader(atmoVsBytecode.Span);
+            _atmoPs = _device.CreatePixelShader(atmoPsBytecode.Span);
+
+            var atmoElements = new[]
+            {
+                new InputElementDescription("POSITION", 0, Format.R32G32B32_Float, 0,  0),
+                new InputElementDescription("NORMAL",   0, Format.R32G32B32_Float, 12, 0),
+            };
+            _atmoLayout = _device.CreateInputLayout(atmoElements, atmoVsBytecode.Span);
+
+            // Constant buffers
+            _frameCb = _device.CreateBuffer((uint)Marshal.SizeOf<FrameConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+            _objectCb = _device.CreateBuffer((uint)Marshal.SizeOf<ObjectConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+            _atmoCb = _device.CreateBuffer((uint)Marshal.SizeOf<AtmoConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+
+            // Samplers (anisotropic filtering for crisp angled textures!)
+            _samplerWrap = _device.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Filter.Anisotropic,
+                MaxAnisotropy = 8,
+                AddressU = TextureAddressMode.Wrap,
+                AddressV = TextureAddressMode.Wrap,
+                AddressW = TextureAddressMode.Wrap,
+                MaxLOD = float.MaxValue
+            });
+
+            _samplerClamp = _device.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Filter.Anisotropic,
+                MaxAnisotropy = 8,
+                AddressU = TextureAddressMode.Clamp,
+                AddressV = TextureAddressMode.Clamp,
+                AddressW = TextureAddressMode.Clamp,
+                MaxLOD = float.MaxValue
+            });
+
+            _samplerSticker = _device.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Filter.Anisotropic,
+                MaxAnisotropy = 8,
+                AddressU = TextureAddressMode.Border,
+                AddressV = TextureAddressMode.Border,
+                AddressW = TextureAddressMode.Border,
+                BorderColor = new Color4(0f, 0f, 0f, 0f),
+                MaxLOD = float.MaxValue
+            });
+
+            // Rasterizer states (right-handed CCW front face matches WPF Viewport3D)
+            _rsBackCull = _device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = D3D11.FillMode.Solid,
+                CullMode = D3D11.CullMode.Back,
+                FrontCounterClockwise = true,
+                DepthClipEnable = true
+            });
+            _rsFrontCull = _device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = D3D11.FillMode.Solid,
+                CullMode = D3D11.CullMode.Front,
+                FrontCounterClockwise = true,
+                DepthClipEnable = true
+            });
+            _rsNoCull = _device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = D3D11.FillMode.Solid,
+                CullMode = D3D11.CullMode.None,
+                FrontCounterClockwise = true,
+                DepthClipEnable = true
+            });
+
+            // Depth-stencil states
+            _dsOpaque = _device.CreateDepthStencilState(DepthStencilDescription.Default);
+            _dsReadOnly = _device.CreateDepthStencilState(new DepthStencilDescription
+            {
+                DepthEnable = true,
+                DepthWriteMask = DepthWriteMask.Zero,
+                DepthFunc = ComparisonFunction.LessEqual
+            });
+
+            // Premultiplied alpha blend state (matches WPF D3DImage A8R8G8B8)
+            var alphaDesc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
+            alphaDesc.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = true,
+                SourceBlend = Blend.One,
+                DestinationBlend = Blend.InverseSourceAlpha,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.One,
+                DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                BlendOperationAlpha = BlendOperation.Add,
+                RenderTargetWriteMask = ColorWriteEnable.All
+            };
+            _blendAlpha = _device.CreateBlendState(alphaDesc);
+
+            // Premultiplied additive blend state for atmosphere glow shells
+            var addDesc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
+            addDesc.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = true,
+                SourceBlend = Blend.One,
+                DestinationBlend = Blend.One,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.One,
+                DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                BlendOperationAlpha = BlendOperation.Add,
+                RenderTargetWriteMask = ColorWriteEnable.All
+            };
+            _blendAdditive = _device.CreateBlendState(addDesc);
+
+            // Shared unit sphere mesh for 3D atmospheric glow shells
+            var sphereData = EarthGeometryHelper.BuildSphereMeshData(1.0, lonSegments: 64, latSegments: 32);
+            var verts = new Vertex[sphereData.Positions.Length];
+            for (int i = 0; i < verts.Length; i++)
+            {
+                verts[i] = new Vertex
+                {
+                    Position = ToVec3(sphereData.Positions[i]),
+                    Normal = ToVec3(sphereData.Normals[i]),
+                    Tangent = new Vector4(1, 0, 0, 1),
+                    Uv0 = new Vector2((float)sphereData.TextureCoordinates[i].X, (float)sphereData.TextureCoordinates[i].Y),
+                    UvDecal = new Vector2((float)sphereData.TextureCoordinates[i].X, (float)sphereData.TextureCoordinates[i].Y)
+                };
+            }
+            _atmoSphereMesh = CreateGpuMesh(verts, sphereData.TriangleIndices);
+        }
+
+        public void EnsureSize(int width, int height)
+        {
+            width = Math.Max(64, width);
+            height = Math.Max(64, height);
+            if (_width == width && _height == height && _sharedResolveTex != null)
+                return;
+
+            ReleaseRenderTargets();
+            _width = width;
+            _height = height;
+
+            _msaaColorTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription((uint)_msaaSamples, (uint)_msaaQuality),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.RenderTarget
+            });
+            _rtv = _device.CreateRenderTargetView(_msaaColorTex);
+
+            _depthTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.D32_Float,
+                SampleDescription = new SampleDescription((uint)_msaaSamples, (uint)_msaaQuality),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.DepthStencil
+            });
+            _dsv = _device.CreateDepthStencilView(_depthTex);
+
+            _sharedResolveTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                MiscFlags = ResourceOptionFlags.Shared
+            });
+
+            using var dxgiRes = _sharedResolveTex.QueryInterface<IDXGIResource>();
+            IntPtr sharedHandle = dxgiRes.SharedHandle;
+
+            _d3d9SharedTex = _d3d9Device.CreateTexture(
+                (uint)width,
+                (uint)height,
+                1,
+                D3D9.Usage.RenderTarget,
+                D3D9.Format.A8R8G8B8,
+                D3D9.Pool.Default,
+                ref sharedHandle);
+
+            _d3d9SharedSurface = _d3d9SharedTex.GetSurfaceLevel(0);
+
+            _d3dImage.Lock();
+            try
+            {
+                _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _d3d9SharedSurface.NativePointer);
+            }
+            finally
+            {
+                _d3dImage.Unlock();
+            }
+        }
+
+        private void ReleaseRenderTargets()
+        {
+            if (_d3dImage.IsFrontBufferAvailable)
+            {
+                _d3dImage.Lock();
+                try { _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero); }
+                finally { _d3dImage.Unlock(); }
+            }
+
+            _d3d9SharedSurface?.Dispose(); _d3d9SharedSurface = null;
+            _d3d9SharedTex?.Dispose(); _d3d9SharedTex = null;
+            _sharedResolveTex?.Dispose(); _sharedResolveTex = null;
+            _dsv?.Dispose(); _dsv = null;
+            _depthTex?.Dispose(); _depthTex = null;
+            _rtv?.Dispose(); _rtv = null;
+            _msaaColorTex?.Dispose(); _msaaColorTex = null;
+        }
+
+        public void SetLighting(PlanetLevelSettingsData? settings)
+        {
+            if (settings == null)
+            {
+                _sunDirWorld = Vector3.Normalize(new Vector3(0.6f, 0.35f, 0.72f));
+                _sunColor = new Vector4(1.0f, 0.94f, 0.84f, 1.38f);
+                _ambientColor = new Vector4(0.24f, 0.29f, 0.40f, 1.02f);
+                _rimColor = new Vector4(0.38f, 0.78f, 1.0f, 20.0f);
+                _rimColor2 = new Vector4(0.20f, 0.34f, 0.62f, 120.0f);
+                _fogColor = new Vector4(0.10f, 0.16f, 0.30f, 0.0f);
+                _atmoColor = new Vector3(0.36f, 0.74f, 1.0f);
+                return;
+            }
+
+            static Vector3 ToLinClamp(PlanetColorRgba c, float gain, float minF, float maxF) => new(
+                Math.Clamp(Math.Max(c.R, 0f) * gain, minF, maxF),
+                Math.Clamp(Math.Max(c.G, 0f) * gain, minF, maxF),
+                Math.Clamp(Math.Max(c.B, 0f) * gain, minF, maxF));
+
+            float exposure = (float)Math.Clamp(settings.Exposure, 0.55, 1.45);
+            float sunGain = (float)Math.Clamp(settings.SunMultiplier * exposure, 0.65, 1.85);
+            float ambGain = (float)Math.Clamp(exposure * 0.58, 0.22, 0.75);
+
+            var sunPos = new Vector3((float)settings.SunPosition.X, (float)settings.SunPosition.Y, (float)settings.SunPosition.Z);
+            _sunDirWorld = sunPos.LengthSquared() > 1e-6f
+                ? Vector3.Normalize(sunPos)
+                : Vector3.Normalize(new Vector3(0.6f, 0.35f, 0.72f));
+
+            var sunRgb = ToLinClamp(settings.SunColor, 1.0f, 0.08f, 1.6f);
+            _sunColor = new Vector4(sunRgb, sunGain);
+
+            var ambRgb = ToLinClamp(settings.AmbientColor, ambGain, 0.10f, 0.65f);
+            _ambientColor = new Vector4(ambRgb, exposure);
+
+            float fogNear = float.IsFinite(settings.FogNear) && settings.FogNear > 0f ? Math.Clamp(settings.FogNear * 0.008f, 8f, 60f) : 24f;
+            float fogFar = float.IsFinite(settings.FogFar) && settings.FogFar > fogNear ? Math.Clamp(settings.FogFar * 0.008f, fogNear + 12f, 180f) : 110f;
+
+            var rim1 = ToLinClamp(settings.RimColor, 1.0f, 0.05f, 1.35f);
+            var rim2 = ToLinClamp(settings.RimColor2, 1.0f, 0.04f, 1.05f);
+            _rimColor = new Vector4(rim1, fogNear);
+            _rimColor2 = new Vector4(rim2, fogFar);
+
+            var fogRgb = ToLinClamp(settings.FogColor, 1.0f, 0.0f, 1.0f);
+            _fogColor = new Vector4(fogRgb, 0.32f);
+
+            var defaultAtmo = new Vector3(0.36f, 0.74f, 1.0f);
+            _atmoColor = Vector3.Lerp(defaultAtmo, fogRgb, 0.55f);
+        }
+
+        public void SetGlobeProcedural(BitmapSource texture, double radius)
+        {
+            ClearList(_globeDraws, _ownedGlobeTextures);
+            _globeRadius = (float)radius;
+            _useRealEarthStickers = false;
+
+            var sphere = EarthGeometryHelper.BuildSphereMeshData(radius, lonSegments: 96, latSegments: 48);
+            var verts = new Vertex[sphere.Positions.Length];
+            for (int i = 0; i < verts.Length; i++)
+            {
+                verts[i] = new Vertex
+                {
+                    Position = ToVec3(sphere.Positions[i]),
+                    Normal = ToVec3(sphere.Normals[i]),
+                    Uv0 = new Vector2((float)sphere.TextureCoordinates[i].X, (float)sphere.TextureCoordinates[i].Y),
+                    UvDecal = new Vector2((float)sphere.TextureCoordinates[i].X, (float)sphere.TextureCoordinates[i].Y)
+                };
+            }
+            ComputeTangents(verts, sphere.TriangleIndices);
+            var gpuMesh = CreateGpuMesh(verts, sphere.TriangleIndices);
+            var tex = CreateTextureFromBitmap(texture);
+            _ownedGlobeTextures.Add(tex);
+
+            _globeDraws.Add(new DrawItem
+            {
+                Mesh = gpuMesh,
+                DiffuseTex = tex,
+                SpecPower = 26f,
+                SpecIntensity = 0.24f,
+                ReflectiveSheen = 0.08f,
+                FresnelPower = 3.2f,
+                FresnelMult = 0.85f
+            });
+        }
+
+        public void UpdateProceduralGlobeTexture(BitmapSource texture)
+        {
+            if (_useRealEarthStickers || _globeDraws.Count == 0) return;
+            var newTex = CreateTextureFromBitmap(texture);
+            _globeDraws[0].DiffuseTex = newTex;
+            foreach (var old in _ownedGlobeTextures) old.Dispose();
+            _ownedGlobeTextures.Clear();
+            _ownedGlobeTextures.Add(newTex);
+        }
+
+        public void SetGlobeAsset(LbpCommonMeshes.LoadedLbpMeshAsset asset, double targetRadius)
+        {
+            ClearList(_globeDraws, _ownedGlobeTextures);
+            _globeRadius = (float)targetRadius;
+            _useRealEarthStickers = true;
+
+            double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
+            var world = Matrix4x4.CreateTranslation(-(float)asset.BoundsCenter.X, -(float)asset.BoundsCenter.Y, -(float)asset.BoundsCenter.Z)
+                      * Matrix4x4.CreateScale((float)scale);
+
+            AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f);
+        }
+
+        public void SetStickerOverlay(BitmapSource? stickerAtlas)
+        {
+            _stickerAtlasTex?.Dispose();
+            _stickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
+        }
+
+        public void SetMoonAsset(LbpCommonMeshes.LoadedLbpMeshAsset? asset, double targetRadius = 0.50)
+        {
+            ClearList(_moonDraws, _ownedMoonTextures);
+            _hasMoon = asset != null;
+            _moonRadius = (float)targetRadius;
+            if (asset == null) return;
+
+            double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
+            var world = Matrix4x4.CreateTranslation(-(float)asset.BoundsCenter.X, -(float)asset.BoundsCenter.Y, -(float)asset.BoundsCenter.Z)
+                      * Matrix4x4.CreateScale((float)scale)
+                      * Matrix4x4.CreateTranslation(_moonCenter);
+
+            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f);
+        }
+
+        public void SetDecorations(
+            IReadOnlyList<ViewModels.EarthViewerViewModel.LoadedEarthDecoration> decors,
+            LbpCommonMeshes.LoadedLbpMeshAsset? earthAsset,
+            bool showLayers,
+            double globeRadius)
+        {
+            ClearList(_decorDraws, _ownedDecorTextures);
+            if (decors.Count == 0) return;
+
+            if (earthAsset != null && showLayers)
+            {
+                double earthScale = globeRadius / Math.Max(1e-5, earthAsset.BoundsRadius);
+                var earthXform = Matrix4x4.CreateTranslation(-(float)earthAsset.BoundsCenter.X, -(float)earthAsset.BoundsCenter.Y, -(float)earthAsset.BoundsCenter.Z)
+                               * Matrix4x4.CreateScale((float)earthScale);
+
+                foreach (var d in decors)
+                {
+                    var parentBonePose = LbpCommonMeshes.GetBoneLocalPose(earthAsset, d.Info.ParentBone);
+                    var decorMatrix = ToMat4(LbpCommonMeshes.BuildDecorationMatrix(d.Asset, d.Info.Offset, parentBonePose));
+                    AddAssetDraws(d.Asset, decorMatrix * earthXform, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < decors.Count; i++)
+                {
+                    var d = decors[i];
+                    var m = d.Info.Offset;
+                    var dir = new Vector3D(m.OffsetX, m.OffsetY, m.OffsetZ);
+                    if (dir.LengthSquared < 1e-6)
+                        dir = EarthGeometryHelper.GetCraterNormal(d.Info.ParentTriVert >= 0 ? d.Info.ParentTriVert : i, 1);
+                    else
+                        dir.Normalize();
+
+                    EarthGeometryHelper.ComputeTangentBasis(dir, out var right, out var up);
+                    var surfacePt = new Point3D(dir.X * globeRadius, dir.Y * globeRadius, dir.Z * globeRadius);
+                    double targetRadius = Math.Clamp(0.14 * d.Info.DecorationScale, 0.06, 0.42);
+                    double scale = targetRadius / Math.Max(1e-5, d.Asset.BoundsRadius);
+
+                    var placement = LbpCommonMeshes.BuildSurfacePlacementTransform(
+                        surfacePt, dir, right, up, d.Info.DecorationAngle, uniformScale: 1.0, reversed: d.Info.Reversed, localNegYOutward: true);
+                    var localWorld = Matrix4x4.CreateScale((float)scale) * ToMat4(placement.Value);
+                    AddAssetDraws(d.Asset, localWorld, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides);
+                }
+            }
+        }
+
+        public void SetBackdropAssets(IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> assets)
+        {
+            ClearList(_backdropDraws, _ownedBackdropTextures);
+            if (assets.Count == 0) return;
+
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+            foreach (var asset in assets)
+            {
+                var c = asset.BoundsCenter;
+                double r = Math.Max(1e-5, asset.BoundsRadius);
+                if (c.X - r < minX) minX = c.X - r;
+                if (c.Y - r < minY) minY = c.Y - r;
+                if (c.Z - r < minZ) minZ = c.Z - r;
+                if (c.X + r > maxX) maxX = c.X + r;
+                if (c.Y + r > maxY) maxY = c.Y + r;
+                if (c.Z + r > maxZ) maxZ = c.Z + r;
+            }
+
+            var center = new Vector3((float)((minX + maxX) * 0.5), (float)((minY + maxY) * 0.5), (float)((minZ + maxZ) * 0.5));
+            double maxExtent = Math.Max(1e-5, new Vector3D(maxX - minX, maxY - minY, maxZ - minZ).Length * 0.5);
+            float scale = (float)(56.0 / maxExtent);
+
+            var rot = new Matrix4x4(
+                 0,  0, -1, 0,
+                -1,  0,  0, 0,
+                 0,  1,  0, 0,
+                 0,  0,  0, 1);
+            var norm = Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateScale(scale) * rot;
+
+            foreach (var asset in assets)
+                AddAssetDraws(asset, norm, new Vector3(0.16f, 0.19f, 0.28f), _backdropDraws, _ownedBackdropTextures, allowStickerOverlay: false);
+        }
+
+        public void SetPolaroid(
+            ImageSource? avatarImage,
+            Point3D cardCenter,
+            Vector3D frontNormal,
+            Vector3D right,
+            Vector3D up,
+            double frameHalfW,
+            double frameHalfH,
+            double frameHalfThick,
+            double photoHalf,
+            double photoOffsetY)
+        {
+            ClearList(_polaroidDraws, _ownedPolaroidTextures);
+            if (avatarImage == null) return;
+
+            var frameMesh = EarthGeometryHelper.BuildOrientedSlab(cardCenter, frontNormal, right, up, frameHalfW, frameHalfH, frameHalfThick);
+            _polaroidDraws.Add(new DrawItem
+            {
+                Mesh = CreateGpuMeshFromWpf(frameMesh),
+                BaseColor = new Vector4(0xC2 / 255f, 0xBD / 255f, 0xC8 / 255f, 1f),
+                SpecPower = 14f,
+                SpecIntensity = 0.06f,
+                FresnelMult = 0.35f
+            });
+
+            var photoCenter = cardCenter + up * photoOffsetY + frontNormal * (frameHalfThick + 0.004);
+            var photoMesh = EarthGeometryHelper.BuildOrientedQuad(photoCenter, frontNormal, right, up, photoHalf, photoHalf);
+            var photoTex = CreateTextureFromImageSource(avatarImage);
+            _ownedPolaroidTextures.Add(photoTex);
+
+            _polaroidDraws.Add(new DrawItem
+            {
+                Mesh = CreateGpuMeshFromWpf(photoMesh),
+                DiffuseTex = photoTex,
+                AddressU = TextureAddressMode.Clamp,
+                AddressV = TextureAddressMode.Clamp,
+                IsUnlit = true,
+                IsTwoSided = false
+            });
+        }
+
+        public List<BadgeHitHandle> SetBadges(
+            IReadOnlyList<ResolvedEarthBadge> resolved,
+            bool showPins,
+            bool useAuthenticBadges,
+            LbpCommonMeshes.LoadedLbpMeshAsset? levelBadgeAsset,
+            LbpCommonMeshes.LoadedLbpMeshAsset? adventureBadgeAsset,
+            Func<EarthSlotItem, System.Windows.Media.Color> getFrameColor,
+            EarthSlotItem? selectedSlot)
+        {
+            ClearList(_badgeDraws, _ownedBadgeTextures);
+            _badgeHandles.Clear();
+
+            var texCache = new Dictionary<(ImageSource? Src, bool IsLocked, uint FallbackRgb), GpuTexture>();
+            GpuTexture? GetIconTex(object? src, bool isLocked, System.Windows.Media.Color fallbackColor)
+            {
+                var img = src as ImageSource;
+                if (img == null && !isLocked) return null;
+                uint fallbackRgb = isLocked ? (((uint)fallbackColor.R << 16) | ((uint)fallbackColor.G << 8) | fallbackColor.B) : 0u;
+                var key = (img, isLocked, fallbackRgb);
+                if (texCache.TryGetValue(key, out var cached)) return cached;
+                var bmp = CreateBadgeIconBitmap(img, isLocked, fallbackColor);
+                var created = CreateTextureFromBitmap(bmp);
+                texCache[key] = created;
+                _ownedBadgeTextures.Add(created);
+                return created;
+            }
+
+            foreach (var badge in resolved)
+            {
+                var slot = badge.Slot;
+
+                if (showPins)
+                {
+                    var stalkTop = badge.BadgeCenter - badge.UnitNormal * 0.012;
+                    var stalkMesh = EarthGeometryHelper.BuildPinStalk(badge.SurfacePoint, stalkTop, badge.Right, badge.Up);
+                    _badgeDraws.Add(new DrawItem
+                    {
+                        Mesh = CreateGpuMeshFromWpf(stalkMesh),
+                        BaseColor = new Vector4(0.84f, 0.89f, 0.98f, 1.0f),
+                        SpecPower = 24f,
+                        SpecIntensity = 0.25f,
+                        IsTwoSided = true
+                    });
+                }
+
+                double borderPad = badge.HalfWidth * 0.14;
+                var frameCenter = badge.BadgeCenter - badge.UnitNormal * 0.006;
+                var frameColor = getFrameColor(slot);
+
+                if (slot.Level.IsMmPick)
+                {
+                    var rosetteCenter = badge.BadgeCenter - badge.UnitNormal * 0.012;
+                    var rosetteMesh = EarthGeometryHelper.BuildOrientedScallopedDisc(
+                        rosetteCenter, badge.UnitNormal, badge.Right, badge.Up,
+                        badge.HalfWidth + borderPad * 1.15, badge.HalfWidth * 0.11, lobes: 12);
+                    _badgeDraws.Add(new DrawItem
+                    {
+                        Mesh = CreateGpuMeshFromWpf(rosetteMesh),
+                        BaseColor = new Vector4(1.0f, 0.24f, 0.56f, 1.0f),
+                        EmissiveColor = new Vector4(0.55f, 0.08f, 0.28f, 0.35f),
+                        SpecPower = 28f,
+                        SpecIntensity = 0.35f,
+                        IsTwoSided = true
+                    });
+                }
+
+                if (useAuthenticBadges)
+                {
+                    var badgeAsset = slot.IsAdventurePlanet
+                        ? (adventureBadgeAsset ?? levelBadgeAsset)
+                        : levelBadgeAsset;
+                    if (badgeAsset != null)
+                    {
+                        double targetRad = badge.HalfWidth * 1.28;
+                        double scale = targetRad / Math.Max(1e-5, badgeAsset.BoundsRadius);
+                        var backingCenter = badge.BadgeCenter - badge.UnitNormal * 0.025;
+                        var placement = LbpCommonMeshes.BuildSurfacePlacementTransform(
+                            backingCenter, badge.UnitNormal, badge.Right, badge.Up, localNegYOutward: true);
+                        var backingWorld = Matrix4x4.CreateTranslation(-(float)badgeAsset.BoundsCenter.X, -(float)badgeAsset.BoundsCenter.Y, -(float)badgeAsset.BoundsCenter.Z)
+                                         * Matrix4x4.CreateScale((float)scale)
+                                         * ToMat4(placement.Value);
+                        AddAssetDraws(badgeAsset, backingWorld, ToVec3(frameColor), _badgeDraws, _ownedBadgeTextures, allowStickerOverlay: false);
+                    }
+                }
+
+                var frameMesh = EarthGeometryHelper.BuildOrientedDisc(
+                    frameCenter, badge.UnitNormal, badge.Right, badge.Up, badge.HalfWidth + borderPad, segments: 32);
+                var frameDraw = new DrawItem
+                {
+                    Mesh = CreateGpuMeshFromWpf(frameMesh),
+                    BaseColor = new Vector4(ToVec3(frameColor), 1.0f),
+                    EmissiveColor = new Vector4(ToVec3(frameColor) * 0.14f, 1.0f),
+                    SpecPower = 32f,
+                    SpecIntensity = 0.32f,
+                    IsTwoSided = true
+                };
+                _badgeDraws.Add(frameDraw);
+
+                var iconMesh = EarthGeometryHelper.BuildOrientedDisc(
+                    badge.BadgeCenter, badge.UnitNormal, badge.Right, badge.Up, badge.HalfWidth, segments: 32);
+                var iconTex = GetIconTex(slot.IconSource, slot.Level.IsLocked, frameColor);
+                var iconDraw = new DrawItem
+                {
+                    Mesh = CreateGpuMeshFromWpf(iconMesh),
+                    DiffuseTex = iconTex,
+                    BaseColor = iconTex != null ? Vector4.One : new Vector4(ToVec3(frameColor) * 0.55f, 1.0f),
+                    AddressU = TextureAddressMode.Clamp,
+                    AddressV = TextureAddressMode.Clamp,
+                    IsUnlit = true,
+                    IsTwoSided = false
+                };
+                _badgeDraws.Add(iconDraw);
+
+                var handle = new BadgeHitHandle
+                {
+                    Slot = slot,
+                    UnitNormal = badge.UnitNormal,
+                    BaseFrameColor = frameColor,
+                    FrameDraw = frameDraw,
+                    IconDraw = iconDraw,
+                    IconTexture = iconTex
+                };
+                _badgeHandles.Add(handle);
+
+                if (selectedSlot == slot)
+                    ApplyBadgeHighlight(handle, isSelected: true, isHovered: false);
+            }
+
+            return _badgeHandles;
+        }
+
+        public void UpdateBadgeIcon(BadgeHitHandle handle)
+        {
+            if (handle.Slot.IconSource is not ImageSource img && !handle.Slot.Level.IsLocked) return;
+            var bmp = CreateBadgeIconBitmap(handle.Slot.IconSource as ImageSource, handle.Slot.Level.IsLocked, handle.BaseFrameColor);
+            var newTex = CreateTextureFromBitmap(bmp);
+            _ownedBadgeTextures.Add(newTex);
+            handle.IconTexture = newTex;
+            handle.IconDraw.DiffuseTex = newTex;
+            handle.IconDraw.BaseColor = Vector4.One;
+        }
+
+        private static readonly Geometry s_lockIconGeometry = CreateFrozenLockGeometry();
+
+        private static Geometry CreateFrozenLockGeometry()
+        {
+            var g = Geometry.Parse("M9 11V7c0-2.76 2.24-5 5-5s5 2.24 5 5v4h1a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2H8a2 2 0 0 1 -2 -2V13a2 2 0 0 1 2 -2h1zm2 0h6V7a3 3 0 0 0 -6 0v4z");
+            g.Freeze();
+            return g;
+        }
+
+        /// <summary>
+        /// Center-crops rectangular level icons to a square (matching WPF UniformToFill in LevelIconBadge)
+        /// and, for locked levels, converts them to grayscale with the centered lock glyph and drop shadow.
+        /// </summary>
+        internal static BitmapSource CreateBadgeIconBitmap(ImageSource? source, bool isLocked, System.Windows.Media.Color fallbackColor)
+        {
+            BitmapSource? square = null;
+            if (source is BitmapSource bmp && bmp.PixelWidth > 0 && bmp.PixelHeight > 0)
+            {
+                var (cx, cy, size) = EarthGeometryHelper.ComputeCenteredSquareCrop(bmp.PixelWidth, bmp.PixelHeight);
+                if (size > 0 && (cx != 0 || cy != 0 || size != bmp.PixelWidth || size != bmp.PixelHeight))
+                {
+                    var cropped = new CroppedBitmap(bmp, new Int32Rect(cx, cy, size, size));
+                    cropped.Freeze();
+                    square = cropped;
+                }
+                else
+                {
+                    square = bmp;
+                }
+            }
+
+            if (!isLocked)
+            {
+                if (square != null) return square;
+                if (source != null)
+                {
+                    var dvRaw = new DrawingVisual();
+                    using (var dc = dvRaw.RenderOpen())
+                        dc.DrawImage(source, new System.Windows.Rect(0, 0, 256, 256));
+                    var rtbRaw = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
+                    rtbRaw.Render(dvRaw);
+                    rtbRaw.Freeze();
+                    return rtbRaw;
+                }
+                var empty = new RenderTargetBitmap(1, 1, 96, 96, PixelFormats.Pbgra32);
+                empty.Freeze();
+                return empty;
+            }
+
+            const int dim = 256;
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                if (square != null)
+                {
+                    var gray = new FormatConvertedBitmap(square, PixelFormats.Gray8, null, 0);
+                    gray.Freeze();
+                    dc.DrawImage(gray, new System.Windows.Rect(0, 0, dim, dim));
+                }
+                else if (source != null)
+                {
+                    var tmpDv = new DrawingVisual();
+                    using (var tmpDc = tmpDv.RenderOpen())
+                        tmpDc.DrawImage(source, new System.Windows.Rect(0, 0, dim, dim));
+                    var tmpRtb = new RenderTargetBitmap(dim, dim, 96, 96, PixelFormats.Pbgra32);
+                    tmpRtb.Render(tmpDv);
+                    tmpRtb.Freeze();
+                    var gray = new FormatConvertedBitmap(tmpRtb, PixelFormats.Gray8, null, 0);
+                    gray.Freeze();
+                    dc.DrawImage(gray, new System.Windows.Rect(0, 0, dim, dim));
+                }
+                else
+                {
+                    var bg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(
+                        (byte)Math.Clamp((int)(fallbackColor.R * 0.55), 0, 255),
+                        (byte)Math.Clamp((int)(fallbackColor.G * 0.55), 0, 255),
+                        (byte)Math.Clamp((int)(fallbackColor.B * 0.55), 0, 255)));
+                    bg.Freeze();
+                    dc.DrawRectangle(bg, null, new System.Windows.Rect(0, 0, dim, dim));
+                }
+
+                // Match LevelIconBadge.xaml lock proportions (64x80 inside 180x180).
+                var bounds = s_lockIconGeometry.Bounds;
+                double targetW = dim * (64.0 / 180.0);
+                double targetH = dim * (80.0 / 180.0);
+                double lockScale = Math.Min(targetW / bounds.Width, targetH / bounds.Height);
+                double drawW = bounds.Width * lockScale;
+                double drawH = bounds.Height * lockScale;
+                double tx = (dim - drawW) * 0.5 - bounds.X * lockScale;
+                double ty = (dim - drawH) * 0.5 - bounds.Y * lockScale;
+
+                double shadowOffsetY = dim * (2.0 / 180.0);
+                for (int s = 3; s >= 1; s--)
+                {
+                    double padPx = dim * (s * 1.6 / 180.0);
+                    var shadowBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb((byte)(s == 1 ? 110 : s == 2 ? 75 : 40), 0, 0, 0));
+                    shadowBrush.Freeze();
+                    var sp = new System.Windows.Media.Pen(shadowBrush, padPx / lockScale);
+                    sp.Freeze();
+                    dc.PushTransform(new TranslateTransform(tx, ty + shadowOffsetY));
+                    dc.PushTransform(new ScaleTransform(lockScale, lockScale));
+                    dc.DrawGeometry(shadowBrush, sp, s_lockIconGeometry);
+                    dc.Pop();
+                    dc.Pop();
+                }
+
+                dc.PushTransform(new TranslateTransform(tx, ty));
+                dc.PushTransform(new ScaleTransform(lockScale, lockScale));
+                dc.DrawGeometry(System.Windows.Media.Brushes.White, null, s_lockIconGeometry);
+                dc.Pop();
+                dc.Pop();
+            }
+
+            var rtb = new RenderTargetBitmap(dim, dim, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            rtb.Freeze();
+            return rtb;
+        }
+
+        public void ApplyBadgeHighlight(BadgeHitHandle handle, bool isSelected, bool isHovered)
+        {
+            var c = ToVec3(handle.BaseFrameColor);
+            if (isSelected)
+            {
+                handle.FrameDraw.BaseColor = Vector4.One;
+                handle.FrameDraw.EmissiveColor = new Vector4(1.0f, 0.88f, 0.40f, 0.85f);
+            }
+            else if (isHovered)
+            {
+                handle.FrameDraw.BaseColor = new Vector4(0.86f, 0.96f, 1.0f, 1.0f);
+                handle.FrameDraw.EmissiveColor = new Vector4(c * 0.65f, 0.70f);
+            }
+            else
+            {
+                handle.FrameDraw.BaseColor = new Vector4(c, 1.0f);
+                handle.FrameDraw.EmissiveColor = new Vector4(c * 0.14f, 1.0f);
+            }
+        }
+
+        public BadgeHitHandle? HitTestBadge(System.Windows.Point screenPos, double viewWidth, double viewHeight,
+            Point3D camPos, Vector3D lookDir, Vector3D upHint, double hFovDeg)
+        {
+            if (_badgeHandles.Count == 0 || viewWidth <= 1 || viewHeight <= 1)
+                return null;
+
+            double aspect = viewWidth / viewHeight;
+            double halfTanX = Math.Tan(hFovDeg * 0.5 * (Math.PI / 180.0));
+            double halfTanY = halfTanX / aspect;
+
+            double ndcX = (screenPos.X / viewWidth) * 2.0 - 1.0;
+            double ndcY = 1.0 - (screenPos.Y / viewHeight) * 2.0;
+
+            var forward = Vector3.Normalize(ToVec3(lookDir));
+            var right = Vector3.Cross(forward, ToVec3(upHint));
+            right = right.LengthSquared() > 1e-8f ? Vector3.Normalize(right) : Vector3.UnitX;
+            var up = Vector3.Normalize(Vector3.Cross(right, forward));
+
+            var rayOrigin = ToVec3(camPos);
+            var rayDir = Vector3.Normalize(forward + right * (float)(ndcX * halfTanX) + up * (float)(ndcY * halfTanY));
+
+            float bestT = float.PositiveInfinity;
+            BadgeHitHandle? bestHandle = null;
+
+            // Check globe occlusion first so back-side badges can't be clicked through the planet.
+            float globeT = RaycastList(_globeDraws, rayOrigin, rayDir, Matrix4x4.Identity);
+            if (globeT < bestT) bestT = globeT;
+
+            foreach (var handle in _badgeHandles)
+            {
+                float tf = RaycastMesh(handle.FrameDraw.Mesh, handle.FrameDraw.LocalWorld, rayOrigin, rayDir);
+                if (tf < bestT)
+                {
+                    bestT = tf;
+                    bestHandle = handle;
+                }
+
+                float ti = RaycastMesh(handle.IconDraw.Mesh, handle.IconDraw.LocalWorld, rayOrigin, rayDir);
+                if (ti < bestT)
+                {
+                    bestT = ti;
+                    bestHandle = handle;
+                }
+            }
+
+            return bestHandle;
+        }
+
+        private static float RaycastList(List<DrawItem> list, Vector3 origin, Vector3 dir, Matrix4x4 parentWorld)
+        {
+            float best = float.PositiveInfinity;
+            foreach (var item in list)
+            {
+                float t = RaycastMesh(item.Mesh, item.LocalWorld * parentWorld, origin, dir);
+                if (t < best) best = t;
+            }
+            return best;
+        }
+
+        private static float RaycastMesh(GpuMesh mesh, Matrix4x4 world, Vector3 rayOrigin, Vector3 rayDir)
+        {
+            var pos = mesh.CpuPositions;
+            var idx = mesh.CpuIndices;
+            float bestT = float.PositiveInfinity;
+            const float eps = 1e-6f;
+            bool isIdentity = world == Matrix4x4.Identity;
+
+            for (int i = 0; i + 2 < idx.Length; i += 3)
+            {
+                var p0 = isIdentity ? pos[idx[i]] : Vector3.Transform(pos[idx[i]], world);
+                var p1 = isIdentity ? pos[idx[i + 1]] : Vector3.Transform(pos[idx[i + 1]], world);
+                var p2 = isIdentity ? pos[idx[i + 2]] : Vector3.Transform(pos[idx[i + 2]], world);
+
+                var e1 = p1 - p0;
+                var e2 = p2 - p0;
+                var h = Vector3.Cross(rayDir, e2);
+                float a = Vector3.Dot(e1, h);
+                if (MathF.Abs(a) < eps) continue;
+
+                float f = 1f / a;
+                var s = rayOrigin - p0;
+                float u = f * Vector3.Dot(s, h);
+                if (u < 0f || u > 1f) continue;
+
+                var q = Vector3.Cross(s, e1);
+                float v = f * Vector3.Dot(rayDir, q);
+                if (v < 0f || u + v > 1f) continue;
+
+                float t = f * Vector3.Dot(e2, q);
+                if (t > eps && t < bestT)
+                    bestT = t;
+            }
+
+            return bestT;
+        }
+
+        public void Render(Point3D camPos, Vector3D lookDir, Vector3D upHint, double hFovDeg, double nearPlane, double farPlane, double timeSeconds)
+        {
+            if (_disposed || _rtv == null || _dsv == null || _msaaColorTex == null || _sharedResolveTex == null)
+                return;
+
+            var posV = ToVec3(camPos);
+            var forward = Vector3.Normalize(ToVec3(lookDir));
+            var right = Vector3.Cross(forward, ToVec3(upHint));
+            right = right.LengthSquared() > 1e-8f ? Vector3.Normalize(right) : Vector3.UnitX;
+            var up = Vector3.Normalize(Vector3.Cross(right, forward));
+            var back = -forward;
+
+            _cameraLockedBasis = new Matrix4x4(
+                right.X, right.Y, right.Z, 0,
+                up.X,    up.Y,    up.Z,    0,
+                back.X,  back.Y,  back.Z,  0,
+                0,       0,       0,       1);
+
+            float aspect = (float)_width / Math.Max(1f, _height);
+            float fovX = (float)(hFovDeg * (Math.PI / 180.0));
+            float fovY = 2f * MathF.Atan(MathF.Tan(fovX * 0.5f) / aspect);
+
+            var view = Matrix4x4.CreateLookAt(posV, posV + forward, up);
+            var proj = Matrix4x4.CreatePerspectiveFieldOfView(fovY, aspect, (float)nearPlane, (float)farPlane);
+            var viewProj = view * proj;
+
+            // Keep lighting anchored to the camera basis so orbiting rotates the globe under fixed lights.
+            var sunWorld = Vector3.Normalize(Vector3.TransformNormal(_sunDirWorld, _cameraLockedBasis));
+
+            var frameData = new FrameConstants
+            {
+                ViewProj = Matrix4x4.Transpose(viewProj),
+                CameraPos = new Vector4(posV, 1f),
+                SunDir = new Vector4(sunWorld, 0f),
+                SunColor = _sunColor,
+                AmbientColor = _ambientColor,
+                RimColor = _rimColor,
+                RimColor2 = _rimColor2,
+                FogColor = _fogColor
+            };
+            WriteConstantBuffer(_frameCb, ref frameData);
+
+            _context.OMSetRenderTargets(_rtv, _dsv);
+            _context.RSSetViewport(0, 0, _width, _height);
+            // Clear to fully transparent so WPF gradient + starfield shine behind the 3D scene.
+            _context.ClearRenderTargetView(_rtv, new Color4(0f, 0f, 0f, 0f));
+            _context.ClearDepthStencilView(_dsv, DepthStencilClearFlags.Depth, 1.0f, 0);
+
+            _context.IASetInputLayout(_mainLayout);
+            _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            _context.VSSetShader(_mainVs);
+            _context.PSSetShader(_mainPs);
+            _context.VSSetConstantBuffer(0, _frameCb);
+            _context.PSSetConstantBuffer(0, _frameCb);
+            _context.VSSetConstantBuffer(1, _objectCb);
+            _context.PSSetConstantBuffer(1, _objectCb);
+            _context.PSSetSampler(0, _samplerWrap);
+            _context.PSSetSampler(1, _samplerClamp);
+            _context.PSSetSampler(2, _samplerSticker);
+
+            // Pass 1: Opaque geometry
+            _context.OMSetDepthStencilState(_dsOpaque);
+            _context.OMSetBlendState(_blendAlpha);
+
+            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, transparentPass: false);
+            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, transparentPass: false);
+            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
+            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
+            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
+            DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
+
+            // Pass 2: Transparent geometry (depth read-only)
+            _context.OMSetDepthStencilState(_dsReadOnly);
+            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, transparentPass: true);
+            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, transparentPass: true);
+            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: true);
+            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, transparentPass: true);
+            _context.OMSetBlendState(_blendAlpha);
+
+            // Pass 3: 3D Fresnel atmospheric scattering glow shells (additive, back-face rendered)
+            _context.IASetInputLayout(_atmoLayout);
+            _context.VSSetShader(_atmoVs);
+            _context.PSSetShader(_atmoPs);
+            _context.VSSetConstantBuffer(1, _atmoCb);
+            _context.PSSetConstantBuffer(1, _atmoCb);
+            _context.RSSetState(_rsFrontCull);
+            _context.OMSetBlendState(_blendAdditive);
+            _context.OMSetDepthStencilState(_dsReadOnly);
+
+            DrawAtmosphereShell(Vector3.Zero, _globeRadius * 1.15f, _atmoColor, intensity: 0.62f, falloff: 3.4f, sunBias: 0.48f, innerFade: 0.16f);
+            if (_hasMoon)
+            {
+                var moonWorldCenter = Vector3.Transform(_moonCenter, _cameraLockedBasis);
+                DrawAtmosphereShell(moonWorldCenter, _moonRadius * 1.11f, new Vector3(0.68f, 0.78f, 0.96f), intensity: 0.24f, falloff: 4.0f, sunBias: 0.55f, innerFade: 0.18f);
+            }
+
+            // Unbind SRVs before resolving
+            _context.PSSetShaderResource(0, null!);
+            _context.PSSetShaderResource(1, null!);
+            _context.PSSetShaderResource(2, null!);
+            _context.PSSetShaderResource(3, null!);
+            _context.PSSetShaderResource(4, null!);
+            _context.PSSetShaderResource(5, null!);
+            _context.PSSetShaderResource(6, null!);
+
+            if (_msaaSamples > 1)
+                _context.ResolveSubresource(_sharedResolveTex, 0, _msaaColorTex, 0, Format.B8G8R8A8_UNorm);
+            else
+                _context.CopyResource(_sharedResolveTex, _msaaColorTex);
+
+            _context.Flush();
+
+            _d3dImage.Lock();
+            try
+            {
+                _d3dImage.AddDirtyRect(new Int32Rect(0, 0, _width, _height));
+            }
+            finally
+            {
+                _d3dImage.Unlock();
+            }
+        }
+
+        private void DrawAtmosphereShell(Vector3 center, float radius, Vector3 color, float intensity, float falloff, float sunBias, float innerFade)
+        {
+            var world = Matrix4x4.CreateScale(radius) * Matrix4x4.CreateTranslation(center);
+            var cb = new AtmoConstants
+            {
+                World = Matrix4x4.Transpose(world),
+                AtmoColor = new Vector4(color, intensity),
+                AtmoParams = new Vector4(falloff, sunBias, innerFade, 0f)
+            };
+            WriteConstantBuffer(_atmoCb, ref cb);
+
+            uint stride = (uint)Marshal.SizeOf<Vertex>();
+            _context.IASetVertexBuffer(0, _atmoSphereMesh.VertexBuffer, stride);
+            _context.IASetIndexBuffer(_atmoSphereMesh.IndexBuffer, Format.R32_UInt, 0);
+            _context.DrawIndexed((uint)_atmoSphereMesh.IndexCount, 0, 0);
+        }
+
+        private void DrawList(List<DrawItem> items, Matrix4x4 parentWorld, double timeSeconds, bool transparentPass)
+        {
+            uint stride = (uint)Marshal.SizeOf<Vertex>();
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.IsTransparent != transparentPass) continue;
+
+                var world = item.LocalWorld * parentWorld;
+                Matrix4x4.Invert(world, out var invWorld);
+                var normalMatrix = Matrix4x4.Transpose(invWorld);
+
+                var baseCol = item.BaseColor;
+                var uvXform = item.UvTransform;
+                var opUvXform = item.OpacityUvTransform;
+                var emissive = item.EmissiveColor;
+
+                if (item.MaterialData != null && item.MaterialData.HasAnimation)
+                {
+                    var sample = item.MaterialData.SampleUvTransform(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                    if (sample.HasUv)
+                    {
+                        uvXform = new Vector4(sample.ScaleX, sample.ScaleY, sample.OffsetX, sample.OffsetY);
+                    }
+                    var opSample = item.MaterialData.SampleOpacityUvTransform(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                    if (opSample.HasUv)
+                    {
+                        opUvXform = new Vector4(opSample.ScaleX, opSample.ScaleY, opSample.OffsetX, opSample.OffsetY);
+                    }
+                    if (sample.HasColor)
+                    {
+                        var animRgb = new Vector3(sample.ColorR / 255f, sample.ColorG / 255f, sample.ColorB / 255f);
+                        if (item.MaterialData.IsDiffuseColorAnimated && !item.MaterialData.IsEmissiveColorAnimated)
+                        {
+                            baseCol = new Vector4(baseCol.X * animRgb.X, baseCol.Y * animRgb.Y, baseCol.Z * animRgb.Z, baseCol.W);
+                        }
+                        else
+                        {
+                            emissive = new Vector4(animRgb, 0.85f);
+                        }
+                    }
+                }
+
+                bool bindSticker = item.AllowStickerOverlay && _stickerAtlasTex != null;
+                float additiveFlag = item.IsAdditive ? (item.IgnoreAlphaForAdditive ? 2f : 1f) : 0f;
+
+                var cb = new ObjectConstants
+                {
+                    World = Matrix4x4.Transpose(world),
+                    NormalMatrix = Matrix4x4.Transpose(normalMatrix),
+                    BaseColor = baseCol,
+                    EmissiveColor = emissive,
+                    UvTransform = uvXform,
+                    MatParams = new Vector4(item.BumpLevel, item.SpecPower, item.SpecIntensity, item.AlphaTestLevel),
+                    MatFlags = new Vector4(
+                        item.DiffuseTex != null ? 1f : 0f,
+                        item.NormalTex != null ? 1f : 0f,
+                        item.SpecularTex != null ? 1f : 0f,
+                        bindSticker ? 1f : 0f),
+                    MatFlags2 = new Vector4(
+                        item.OpacityTex != null ? 1f : 0f,
+                        item.EmissiveTex != null ? 1f : 0f,
+                        item.IsUnlit ? 1f : 0f,
+                        item.ReflectiveSheen),
+                    FresnelParams = new Vector4(item.FresnelPower, item.FresnelMult, item.FresnelOffset, item.IsAlphaClip ? 1f : 0f),
+                    ExtraParams = new Vector4(item.UseSeamlessBlend ? 1f : 0f, item.SurfaceSoftness, item.IsGlass ? 1f : 0f, additiveFlag),
+                    OpacityUvTransform = opUvXform,
+                    ExtraParams2 = new Vector4(
+                        item.ReflectTex != null ? 1f : 0f,
+                        item.UseDiffuseAlpha ? 1f : 0f,
+                        item.AlphaMode,
+                        (!item.AllowStickerOverlay && item.DiffuseUvChannel == 1) ? 1f : 0f)
+                };
+                WriteConstantBuffer(_objectCb, ref cb);
+
+                if (transparentPass)
+                    _context.OMSetBlendState(item.IsAdditive ? _blendAdditive : _blendAlpha);
+
+                _context.PSSetSampler(0, GetOrCreateSampler(item.AddressU, item.AddressV, item.SurfaceSoftness > 0.3f));
+                _context.PSSetSampler(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, item.SurfaceSoftness > 0.3f));
+                _context.RSSetState(item.IsTwoSided ? _rsNoCull : _rsBackCull);
+                _context.PSSetShaderResource(0, item.DiffuseTex?.Srv!);
+                _context.PSSetShaderResource(1, item.NormalTex?.Srv!);
+                _context.PSSetShaderResource(2, item.SpecularTex?.Srv!);
+                _context.PSSetShaderResource(3, bindSticker ? _stickerAtlasTex!.Srv : null!);
+                _context.PSSetShaderResource(4, item.OpacityTex?.Srv!);
+                _context.PSSetShaderResource(5, item.EmissiveTex?.Srv!);
+                _context.PSSetShaderResource(6, item.ReflectTex?.Srv!);
+
+                _context.IASetVertexBuffer(0, item.Mesh.VertexBuffer, stride);
+                _context.IASetIndexBuffer(item.Mesh.IndexBuffer, Format.R32_UInt, 0);
+                _context.DrawIndexed((uint)item.Mesh.IndexCount, 0, 0);
+            }
+        }
+
+        private ID3D11SamplerState GetOrCreateSampler(TextureAddressMode u, TextureAddressMode v, bool softFilter)
+        {
+            var key = (u, v, softFilter);
+            if (_samplerCache.TryGetValue(key, out var cached))
+                return cached;
+
+            var sampler = _device.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Filter.Anisotropic,
+                MaxAnisotropy = softFilter ? 2u : 8u,
+                MipLODBias = softFilter ? 0.55f : 0f,
+                AddressU = u,
+                AddressV = v,
+                AddressW = TextureAddressMode.Wrap,
+                MaxLOD = float.MaxValue
+            });
+            _samplerCache[key] = sampler;
+            return sampler;
+        }
+
+        private static TextureAddressMode MapWrapMode(LbpTextureWrap wrap) => wrap switch
+        {
+            LbpTextureWrap.Mirror => TextureAddressMode.Mirror,
+            LbpTextureWrap.ClampToEdge or LbpTextureWrap.Clamp => TextureAddressMode.Clamp,
+            LbpTextureWrap.Border => TextureAddressMode.Border,
+            LbpTextureWrap.MirrorOnceClampToEdge or LbpTextureWrap.MirrorOnceBorder or LbpTextureWrap.MirrorOnceClamp => TextureAddressMode.MirrorOnce,
+            _ => TextureAddressMode.Wrap
+        };
+
+        /// <summary>
+        /// Fast edge-discontinuity check for BGRA32 textures. Returns true when opposite borders
+        /// jump significantly more than adjacent interior pixels (indicating a non-seamless tile).
+        /// </summary>
+        private static bool HasHardTileSeam(byte[] bgra, int width, int height, bool checkU, bool checkV)
+        {
+            if ((!checkU && !checkV) || width < 8 || height < 8 || bgra.Length < width * height * 4)
+                return false;
+
+            int stride = width * 4;
+            bool vSeam = false;
+            if (checkU)
+            {
+                double vEdgeDiff = 0, vIntDiff = 0;
+                int vCount = 0;
+                int yStep = Math.Max(1, height / 64);
+                for (int y = 0; y < height; y += yStep)
+                {
+                    int row = y * stride;
+                    int l = row;
+                    int r = row + (width - 1) * 4;
+                    int m0 = row + (width / 2) * 4;
+                    int m1 = m0 + 4;
+                    vEdgeDiff += Math.Abs(bgra[l] - bgra[r]) + Math.Abs(bgra[l + 1] - bgra[r + 1]) + Math.Abs(bgra[l + 2] - bgra[r + 2]);
+                    vIntDiff += Math.Abs(bgra[m0] - bgra[m1]) + Math.Abs(bgra[m0 + 1] - bgra[m1 + 1]) + Math.Abs(bgra[m0 + 2] - bgra[m1 + 2]);
+                    vCount++;
+                }
+
+                double vEdge = vEdgeDiff / (Math.Max(1, vCount) * 3.0);
+                double vInt = vIntDiff / (Math.Max(1, vCount) * 3.0);
+                vSeam = vEdge > 16.0 && vEdge > vInt * 1.9;
+            }
+
+            bool hSeam = false;
+            if (checkV)
+            {
+                double hEdgeDiff = 0, hIntDiff = 0;
+                int hCount = 0;
+                int xStep = Math.Max(1, width / 64);
+                int botRow = (height - 1) * stride;
+                int midRow = (height / 2) * stride;
+                int midRow1 = midRow + stride;
+                for (int x = 0; x < width; x += xStep)
+                {
+                    int ox = x * 4;
+                    int t = ox;
+                    int b = botRow + ox;
+                    int m0 = midRow + ox;
+                    int m1 = midRow1 + ox;
+                    hEdgeDiff += Math.Abs(bgra[t] - bgra[b]) + Math.Abs(bgra[t + 1] - bgra[b + 1]) + Math.Abs(bgra[t + 2] - bgra[b + 2]);
+                    hIntDiff += Math.Abs(bgra[m0] - bgra[m1]) + Math.Abs(bgra[m0 + 1] - bgra[m1 + 1]) + Math.Abs(bgra[m0 + 2] - bgra[m1 + 2]);
+                    hCount++;
+                }
+
+                double hEdge = hEdgeDiff / (Math.Max(1, hCount) * 3.0);
+                double hInt = hIntDiff / (Math.Max(1, hCount) * 3.0);
+                hSeam = hEdge > 16.0 && hEdge > hInt * 1.9;
+            }
+
+            return vSeam || hSeam;
+        }
+
+        private void AddAssetDraws(
+            LbpCommonMeshes.LoadedLbpMeshAsset asset,
+            Matrix4x4 localWorld,
+            Vector3 fallbackColor,
+            List<DrawItem> targetDraws,
+            List<GpuTexture> ownedTextures,
+            bool allowStickerOverlay,
+            bool checkSeamlessTiling = false,
+            float surfaceSoftness = 0f,
+            int editorColorArgb = -1,
+            IReadOnlyList<DecodedStickerImage?>? preBakedDiffuses = null)
+        {
+            for (int primIdx = 0; primIdx < asset.Primitives.Count; primIdx++)
+            {
+                var prim = asset.Primitives[primIdx];
+                System.Windows.Rect? decalBounds = allowStickerOverlay ? LbpCommonMeshes.GetEffectiveDecalUvBounds(asset) : null;
+                var gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds);
+                var md = prim.MaterialData;
+
+                var addrU = md != null ? MapWrapMode(md.PrimaryWrapS) : TextureAddressMode.Wrap;
+                var addrV = md != null ? MapWrapMode(md.PrimaryWrapT) : TextureAddressMode.Wrap;
+                var opAddrU = md != null ? MapWrapMode(md.OpacityWrapS) : addrU;
+                var opAddrV = md != null ? MapWrapMode(md.OpacityWrapT) : addrV;
+                bool useSeamless = false;
+
+                GpuTexture? diffTex = null;
+                bool usedBakedDiffuse = false;
+                DecodedStickerImage? effectiveDiffuse = prim.DiffuseTexture;
+                if (preBakedDiffuses != null && primIdx < preBakedDiffuses.Count && preBakedDiffuses[primIdx].HasValue)
+                {
+                    effectiveDiffuse = preBakedDiffuses[primIdx];
+                    usedBakedDiffuse = true;
+                }
+                else if (prim.PreBakedDiffuse.HasValue)
+                {
+                    effectiveDiffuse = prim.PreBakedDiffuse;
+                    usedBakedDiffuse = true;
+                }
+                if (effectiveDiffuse.HasValue && effectiveDiffuse.Value.Width > 0 && effectiveDiffuse.Value.Height > 0)
+                {
+                    var dt = effectiveDiffuse.Value;
+                    if (checkSeamlessTiling && (addrU == TextureAddressMode.Wrap || addrV == TextureAddressMode.Wrap))
+                    {
+                        useSeamless = HasHardTileSeam(dt.BgraPixels, dt.Width, dt.Height, addrU == TextureAddressMode.Wrap, addrV == TextureAddressMode.Wrap);
+                    }
+                    diffTex = CreateTextureFromBgra(dt.BgraPixels, dt.Width, dt.Height);
+                    ownedTextures.Add(diffTex);
+                }
+
+                GpuTexture? normTex = null;
+                if (prim.NormalTexture.HasValue && prim.NormalTexture.Value.Width > 0 && prim.NormalTexture.Value.Height > 0)
+                {
+                    normTex = CreateTextureFromBgra(prim.NormalTexture.Value.BgraPixels, prim.NormalTexture.Value.Width, prim.NormalTexture.Value.Height);
+                    ownedTextures.Add(normTex);
+                }
+
+                GpuTexture? specTex = null;
+                if (prim.SpecularTexture.HasValue && prim.SpecularTexture.Value.Width > 0 && prim.SpecularTexture.Value.Height > 0)
+                {
+                    specTex = CreateTextureFromBgra(prim.SpecularTexture.Value.BgraPixels, prim.SpecularTexture.Value.Width, prim.SpecularTexture.Value.Height);
+                    ownedTextures.Add(specTex);
+                }
+
+                GpuTexture? opTex = null;
+                if (prim.OpacityTexture.HasValue && prim.OpacityTexture.Value.Width > 0 && prim.OpacityTexture.Value.Height > 0)
+                {
+                    opTex = CreateTextureFromBgra(prim.OpacityTexture.Value.BgraPixels, prim.OpacityTexture.Value.Width, prim.OpacityTexture.Value.Height);
+                    ownedTextures.Add(opTex);
+                }
+
+                GpuTexture? emTex = null;
+                if (prim.EmissiveTexture.HasValue && prim.EmissiveTexture.Value.Width > 0 && prim.EmissiveTexture.Value.Height > 0)
+                {
+                    emTex = CreateTextureFromBgra(prim.EmissiveTexture.Value.BgraPixels, prim.EmissiveTexture.Value.Width, prim.EmissiveTexture.Value.Height);
+                    ownedTextures.Add(emTex);
+                }
+
+                GpuTexture? refTex = null;
+                if (prim.ReflectTexture.HasValue && prim.ReflectTexture.Value.Width > 0 && prim.ReflectTexture.Value.Height > 0)
+                {
+                    refTex = CreateTextureFromBgra(prim.ReflectTexture.Value.BgraPixels, prim.ReflectTexture.Value.Width, prim.ReflectTexture.Value.Height);
+                    ownedTextures.Add(refTex);
+                }
+
+                float uvSx = float.IsFinite(prim.UvScaleX) && Math.Abs(prim.UvScaleX) > 0.01f ? prim.UvScaleX : 1f;
+                float uvSy = float.IsFinite(prim.UvScaleY) && Math.Abs(prim.UvScaleY) > 0.01f ? prim.UvScaleY : 1f;
+                float staticSx = uvSx;
+                float staticSy = uvSy;
+                float staticOx = 0f;
+                float staticOy = 0f;
+                float opSx = uvSx, opSy = uvSy, opOx = 0f, opOy = 0f;
+                if (md != null && !usedBakedDiffuse)
+                {
+                    var uvSample = md.SampleUvTransform(0.0, uvSx, uvSy);
+                    if (uvSample.HasUv)
+                    {
+                        staticSx = uvSample.ScaleX;
+                        staticSy = uvSample.ScaleY;
+                        staticOx = uvSample.OffsetX;
+                        staticOy = uvSample.OffsetY;
+                    }
+                    var opSample = md.SampleOpacityUvTransform(0.0, uvSx, uvSy);
+                    if (opSample.HasUv)
+                    {
+                        opSx = opSample.ScaleX;
+                        opSy = opSample.ScaleY;
+                        opOx = opSample.OffsetX;
+                        opOy = opSample.OffsetY;
+                    }
+                }
+
+                bool isGlossy = md?.IsSpecular == true;
+                bool isReflective = md?.IsReflectiveOrGlassy == true;
+                float specPower = md != null && isGlossy ? (float)md.ComputeSpecularPower() : 20f;
+                float specIntensity = md != null && isGlossy ? (float)md.ComputeSpecularIntensity() : 0.04f;
+                float sheen = md != null && isReflective ? (float)md.ComputeReflectiveSheen() : 0f;
+                float bump = md != null && normTex != null ? (float)Math.Clamp(md.BumpLevel > 0 ? md.BumpLevel : 0.55f, 0.1f, 1.5f) : 0f;
+                float fresnelPower = md != null && float.IsFinite(md.FresnelFalloffPower) ? Math.Clamp(md.FresnelFalloffPower * 2.2f, 1.8f, 5.2f) : 3.2f;
+                float fresnelMult = md != null && float.IsFinite(md.FresnelMultiplier) ? Math.Clamp(md.FresnelMultiplier, 0.2f, 1.4f) : 0.9f;
+                float fresnelOff = md != null && float.IsFinite(md.FresnelOffset) ? Math.Clamp(md.FresnelOffset, -0.3f, 0.4f) : 0f;
+                bool isAlphaClippedAdditive = md?.IsAdditiveBlend == true && md?.IsAlphaClip == true;
+                bool isAdditive = md?.IsAdditiveBlend == true && !isAlphaClippedAdditive;
+                bool ignoreAlphaForAdditive = isAdditive && md?.IsAdditiveNoAlpha == true;
+                bool isGlass = md?.IsGlass == true;
+                bool isReflectiveGlass = isGlass && refTex != null && opTex == null && md?.HasOpacityPort != true && !isAdditive;
+                bool isAlphaClip = md?.IsAlphaClip == true && !isAdditive && !isAlphaClippedAdditive;
+                bool isTransparent = isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isReflectiveGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true)));
+                // Match LBP's brdf.cg/GfxAssembler: diffuse.a is only used when PROPERTIES & ALPHA is active
+                // (alpha-clip flag or separate opacity port), or for additive/unparsed materials.
+                // (Note: AlphaMode 1/4 alone does not read diffuse.a without ALPHA_CLIP.)
+                bool useDiffuseAlpha = isAdditive || isAlphaClip || isAlphaClippedAdditive || md == null;
+
+                var baseColor = diffTex != null ? Vector4.One : new Vector4(fallbackColor, 1f);
+                if (!usedBakedDiffuse)
+                {
+                    if (md?.DiffuseColorTint is { } ct)
+                    {
+                        baseColor = new Vector4(
+                            baseColor.X * ct.R,
+                            baseColor.Y * ct.G,
+                            baseColor.Z * ct.B,
+                            baseColor.W * Math.Clamp(ct.A <= 0.001f ? 1f : ct.A, 0.05f, 1f));
+                    }
+                    if (md?.UsesThingColor == true && editorColorArgb != -1)
+                    {
+                        uint argb = unchecked((uint)editorColorArgb);
+                        float er = ((argb >> 16) & 0xFF) / 255f;
+                        float eg = ((argb >> 8) & 0xFF) / 255f;
+                        float eb = (argb & 0xFF) / 255f;
+                        // Only apply when non-zero (some old/unset PRenderMesh records leave 0).
+                        if (er > 0.001f || eg > 0.001f || eb > 0.001f)
+                        {
+                            baseColor = new Vector4(baseColor.X * er, baseColor.Y * eg, baseColor.Z * eb, baseColor.W);
+                        }
+                    }
+                }
+
+                targetDraws.Add(new DrawItem
+                {
+                    Mesh = gpuMesh,
+                    LocalWorld = localWorld,
+                    DiffuseTex = diffTex,
+                    NormalTex = normTex,
+                    SpecularTex = specTex,
+                    OpacityTex = opTex,
+                    EmissiveTex = emTex,
+                    ReflectTex = refTex,
+                    BaseColor = baseColor,
+                    UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
+                    OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
+                    BumpLevel = bump,
+                    SpecPower = specPower,
+                    SpecIntensity = specIntensity,
+                    AlphaTestLevel = md != null ? Math.Clamp(md.AlphaTestLevel, 0.05f, 0.95f) : 0.5f,
+                    ReflectiveSheen = sheen,
+                    FresnelPower = fresnelPower,
+                    FresnelMult = fresnelMult,
+                    FresnelOffset = fresnelOff,
+                    IsAlphaClip = isAlphaClip,
+                    IsTwoSided = md?.IsTwoSided != false,
+                    IsTransparent = isTransparent,
+                    IsAdditive = isAdditive,
+                    IgnoreAlphaForAdditive = ignoreAlphaForAdditive,
+                    IsGlass = isGlass,
+                    AlphaMode = md?.AlphaMode ?? 0,
+                    DiffuseUvChannel = md?.PrimaryTextureBox?.Channel ?? 0,
+                    UseDiffuseAlpha = useDiffuseAlpha,
+                    AllowStickerOverlay = allowStickerOverlay,
+                    UseSeamlessBlend = useSeamless,
+                    SurfaceSoftness = surfaceSoftness,
+                    AddressU = addrU,
+                    AddressV = addrV,
+                    OpacityAddressU = opAddrU,
+                    OpacityAddressV = opAddrV,
+                    MaterialData = md,
+                    OverrideUvScaleX = uvSx,
+                    OverrideUvScaleY = uvSy
+                });
+            }
+        }
+
+        private GpuMesh CreateGpuMeshFromWpf(MeshGeometry3D geom, MeshGeometry3D? decalGeom = null, System.Windows.Rect? decalUvBounds = null)
+        {
+            int vCount = geom.Positions.Count;
+            bool hasDecalUvs = decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
+            bool remapDecal = decalUvBounds is { IsEmpty: false } db && db.Width > 1e-4 && db.Height > 1e-4;
+            double dbLeft = remapDecal ? decalUvBounds!.Value.Left : 0.0;
+            double dbTop = remapDecal ? decalUvBounds!.Value.Top : 0.0;
+            double dbInvW = remapDecal ? 1.0 / decalUvBounds!.Value.Width : 1.0;
+            double dbInvH = remapDecal ? 1.0 / decalUvBounds!.Value.Height : 1.0;
+            var verts = new Vertex[vCount];
+            var indices = new int[geom.TriangleIndices.Count];
+            for (int i = 0; i < indices.Length; i++)
+                indices[i] = geom.TriangleIndices[i];
+
+            for (int i = 0; i < vCount; i++)
+            {
+                var p = geom.Positions[i];
+                var n = i < geom.Normals.Count ? geom.Normals[i] : new Vector3D(0, 1, 0);
+                var uv = i < geom.TextureCoordinates.Count ? geom.TextureCoordinates[i] : new System.Windows.Point(0, 0);
+                var duv = hasDecalUvs ? decalGeom!.TextureCoordinates[i] : uv;
+                if (remapDecal)
+                {
+                    duv = new System.Windows.Point((duv.X - dbLeft) * dbInvW, (duv.Y - dbTop) * dbInvH);
+                }
+
+                verts[i] = new Vertex
+                {
+                    Position = ToVec3(p),
+                    Normal = n.LengthSquared > 1e-10 ? Vector3.Normalize(ToVec3(n)) : Vector3.UnitY,
+                    Tangent = new Vector4(1, 0, 0, 1),
+                    Uv0 = new Vector2((float)uv.X, (float)uv.Y),
+                    UvDecal = new Vector2((float)duv.X, (float)duv.Y)
+                };
+            }
+
+            if (geom.Normals.Count != vCount)
+                ComputeFallbackNormals(verts, indices);
+
+            ComputeTangents(verts, indices);
+            return CreateGpuMesh(verts, indices);
+        }
+
+        private static void ComputeFallbackNormals(Vertex[] verts, int[] indices)
+        {
+            var accum = new Vector3[verts.Length];
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+                var fn = Vector3.Cross(verts[i1].Position - verts[i0].Position, verts[i2].Position - verts[i0].Position);
+                accum[i0] += fn;
+                accum[i1] += fn;
+                accum[i2] += fn;
+            }
+            for (int i = 0; i < verts.Length; i++)
+                verts[i].Normal = accum[i].LengthSquared() > 1e-10f ? Vector3.Normalize(accum[i]) : Vector3.UnitY;
+        }
+
+        private static void ComputeTangents(Vertex[] verts, int[] indices)
+        {
+            var tan1 = new Vector3[verts.Length];
+            var tan2 = new Vector3[verts.Length];
+
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+                var v0 = verts[i0].Position; var v1 = verts[i1].Position; var v2 = verts[i2].Position;
+                var w0 = verts[i0].Uv0; var w1 = verts[i1].Uv0; var w2 = verts[i2].Uv0;
+
+                float x1 = v1.X - v0.X, x2 = v2.X - v0.X;
+                float y1 = v1.Y - v0.Y, y2 = v2.Y - v0.Y;
+                float z1 = v1.Z - v0.Z, z2 = v2.Z - v0.Z;
+                float s1 = w1.X - w0.X, s2 = w2.X - w0.X;
+                float t1 = w1.Y - w0.Y, t2 = w2.Y - w0.Y;
+
+                float denom = s1 * t2 - s2 * t1;
+                if (MathF.Abs(denom) < 1e-8f) continue;
+                float r = 1.0f / denom;
+
+                var sdir = new Vector3((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r);
+                var tdir = new Vector3((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r);
+                tan1[i0] += sdir; tan1[i1] += sdir; tan1[i2] += sdir;
+                tan2[i0] += tdir; tan2[i1] += tdir; tan2[i2] += tdir;
+            }
+
+            for (int i = 0; i < verts.Length; i++)
+            {
+                var n = verts[i].Normal;
+                var t = tan1[i];
+                var ortho = t - n * Vector3.Dot(n, t);
+                if (ortho.LengthSquared() < 1e-10f)
+                {
+                    var fallback = MathF.Abs(n.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+                    ortho = Vector3.Cross(fallback, n);
+                }
+                ortho = Vector3.Normalize(ortho);
+                float handedness = Vector3.Dot(Vector3.Cross(n, t), tan2[i]) < 0f ? -1f : 1f;
+                verts[i].Tangent = new Vector4(ortho, handedness);
+            }
+        }
+
+        private GpuMesh CreateGpuMesh(Vertex[] verts, int[] indices)
+        {
+            var vb = _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer);
+            var ib = _device.CreateBuffer(indices.AsSpan(), BindFlags.IndexBuffer);
+            var cpuPos = new Vector3[verts.Length];
+            for (int i = 0; i < verts.Length; i++) cpuPos[i] = verts[i].Position;
+            return new GpuMesh
+            {
+                VertexBuffer = vb,
+                IndexBuffer = ib,
+                IndexCount = indices.Length,
+                CpuPositions = cpuPos,
+                CpuIndices = indices
+            };
+        }
+
+        private GpuTexture CreateTextureFromImageSource(ImageSource source)
+        {
+            if (source is BitmapSource bmp)
+                return CreateTextureFromBitmap(bmp);
+
+            // Rasterize unexpected DrawingImage/etc. cleanly
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+                dc.DrawImage(source, new System.Windows.Rect(0, 0, 256, 256));
+            var rtb = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            rtb.Freeze();
+            return CreateTextureFromBitmap(rtb);
+        }
+
+        private GpuTexture CreateTextureFromBitmap(BitmapSource source)
+        {
+            BitmapSource bgra = source.Format == PixelFormats.Bgra32 || source.Format == PixelFormats.Pbgra32
+                ? source
+                : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            int w = Math.Max(1, bgra.PixelWidth);
+            int h = Math.Max(1, bgra.PixelHeight);
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            bgra.CopyPixels(pixels, stride, 0);
+            return CreateTextureFromBgra(pixels, w, h);
+        }
+
+        private unsafe GpuTexture CreateTextureFromBgra(byte[] pixels, int width, int height)
+        {
+            var desc = new Texture2DDescription
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 0, // full mip chain for crisp angled/distant textures!
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                MiscFlags = ResourceOptionFlags.GenerateMips
+            };
+
+            var tex = _device.CreateTexture2D(desc);
+            fixed (byte* p = pixels)
+            {
+                _context.UpdateSubresource(tex, 0, null, (IntPtr)p, (uint)(width * 4), 0);
+            }
+            var srv = _device.CreateShaderResourceView(tex);
+            _context.GenerateMips(srv);
+            return new GpuTexture { Texture = tex, Srv = srv };
+        }
+
+        private unsafe void WriteConstantBuffer<T>(ID3D11Buffer buffer, ref T data) where T : unmanaged
+        {
+            var mapped = _context.Map(buffer, MapMode.WriteDiscard);
+            try
+            {
+                *(T*)mapped.DataPointer = data;
+            }
+            finally
+            {
+                _context.Unmap(buffer);
+            }
+        }
+
+        private static void ClearList(List<DrawItem> draws, List<GpuTexture> textures)
+        {
+            foreach (var d in draws) d.Dispose();
+            draws.Clear();
+            foreach (var t in textures) t.Dispose();
+            textures.Clear();
+        }
+
+        private static Vector3 ToVec3(Point3D p) => new((float)p.X, (float)p.Y, (float)p.Z);
+        private static Vector3 ToVec3(Vector3D v) => new((float)v.X, (float)v.Y, (float)v.Z);
+        private static Vector3 ToVec3(System.Windows.Media.Color c) => new(c.R / 255f, c.G / 255f, c.B / 255f);
+
+        private static Matrix4x4 ToMat4(Matrix3D m) => new(
+            (float)m.M11, (float)m.M12, (float)m.M13, (float)m.M14,
+            (float)m.M21, (float)m.M22, (float)m.M23, (float)m.M24,
+            (float)m.M31, (float)m.M32, (float)m.M33, (float)m.M34,
+            (float)m.OffsetX, (float)m.OffsetY, (float)m.OffsetZ, (float)m.M44);
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            ClearList(_globeDraws, _ownedGlobeTextures);
+            ClearList(_moonDraws, _ownedMoonTextures);
+            ClearList(_decorDraws, _ownedDecorTextures);
+            ClearList(_backdropDraws, _ownedBackdropTextures);
+            ClearList(_polaroidDraws, _ownedPolaroidTextures);
+            ClearList(_badgeDraws, _ownedBadgeTextures);
+            _badgeHandles.Clear();
+
+            _stickerAtlasTex?.Dispose(); _stickerAtlasTex = null;
+            _atmoSphereMesh.Dispose();
+
+            ReleaseRenderTargets();
+
+            _blendAdditive.Dispose();
+            _blendAlpha.Dispose();
+            _dsReadOnly.Dispose();
+            _dsOpaque.Dispose();
+            _rsNoCull.Dispose();
+            _rsFrontCull.Dispose();
+            _rsBackCull.Dispose();
+            foreach (var s in _samplerCache.Values) s.Dispose();
+            _samplerCache.Clear();
+            _samplerSticker.Dispose();
+            _samplerClamp.Dispose();
+            _samplerWrap.Dispose();
+
+            _atmoCb.Dispose();
+            _objectCb.Dispose();
+            _frameCb.Dispose();
+
+            _atmoLayout.Dispose();
+            _atmoPs.Dispose();
+            _atmoVs.Dispose();
+            _mainLayout.Dispose();
+            _mainPs.Dispose();
+            _mainVs.Dispose();
+
+            _d3d9Device.Dispose();
+            _d3d9.Dispose();
+            _context.Dispose();
+            _device.Dispose();
+        }
+    }
+}

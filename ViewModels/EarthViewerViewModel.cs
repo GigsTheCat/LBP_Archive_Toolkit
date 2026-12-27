@@ -31,7 +31,8 @@ namespace LbpArchiveToolkit.ViewModels
 
         public sealed record LoadedEarthDecoration(
             PlanetDecorationInfo Info,
-            LbpCommonMeshes.LoadedLbpMeshAsset Asset);
+            LbpCommonMeshes.LoadedLbpMeshAsset Asset,
+            IReadOnlyList<DecodedStickerImage?>? BakedDiffuseOverrides = null);
 
         private byte[]? _basePlanetBgra;
         private BitmapSource? _basePlanetBitmap;
@@ -803,6 +804,7 @@ namespace LbpArchiveToolkit.ViewModels
                 }
 
                 // Try loading the authentic multi-region earth2 (GUID 10173) and moon2 (GUID 15982) meshes.
+                System.Windows.Rect? stickerAtlasUvBounds = null;
                 if (GameDataService.IsConfigured)
                 {
                     string earthMeshKey = earthBody?.MeshRef?.DisplayKey ?? $"{LbpCommonMeshes.EarthMeshGuid:x8}";
@@ -816,6 +818,8 @@ namespace LbpArchiveToolkit.ViewModels
                         earthOverrides,
                         applySkinning: true,
                         boneLocalPoses: earthBody?.BoneLocalPoses).ConfigureAwait(false);
+                    if (realEarth != null)
+                        stickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realEarth);
 
                     LbpCommonMeshes.LoadedLbpMeshAsset? realMoon = null;
                     if (moonBody != null)
@@ -937,12 +941,16 @@ namespace LbpArchiveToolkit.ViewModels
                         parsedDecals,
                         stickerCache,
                         out int count);
+                    int stickerAtlasSize = stickerAtlasUvBounds is { IsEmpty: false } sb && (sb.Width > 1.5 || sb.Height > 1.5)
+                        ? 2048
+                        : 1024;
                     var bmpOverlay = PlanetTextureCompositor.CompositeStickersTransparentToBitmap(
-                        1024,
-                        1024,
+                        stickerAtlasSize,
+                        stickerAtlasSize,
                         parsedDecals,
                         stickerCache,
-                        out _);
+                        out _,
+                        stickerAtlasUvBounds);
                     BitmapSource? bmpLayered = layeredBgra != null
                         ? PlanetTextureCompositor.CompositeToBitmap(
                             layeredBgra,
@@ -1159,7 +1167,7 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     if (token.IsCancellationRequested || _isCleanedUp) return;
                     var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
-                        key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                        key, _viewService.HttpClient, 3, token, texMemo, matMemo, preBakeDiffuse: false).ConfigureAwait(false);
                     assetCache[key] = asset;
                 }
                 catch (OperationCanceledException) { }
@@ -1176,14 +1184,39 @@ namespace LbpArchiveToolkit.ViewModels
             await Task.WhenAll(tasks).ConfigureAwait(false);
             if (token.IsCancellationRequested || _isCleanedUp) return;
 
+            var bakedCache = new ConcurrentDictionary<(LbpMaterialData Mat, int EditorColor), DecodedStickerImage?>();
             var loaded = new List<LoadedEarthDecoration>(decorInfos.Count);
-            foreach (var info in decorInfos)
+            await Task.Run(() =>
             {
-                if (assetCache.TryGetValue(info.MeshRef.DisplayKey, out var asset) && asset != null)
+                foreach (var info in decorInfos)
                 {
-                    loaded.Add(new LoadedEarthDecoration(info, asset));
+                    if (token.IsCancellationRequested || _isCleanedUp) return;
+                    if (!assetCache.TryGetValue(info.MeshRef.DisplayKey, out var asset) || asset == null)
+                        continue;
+
+                    DecodedStickerImage?[]? bakedOverrides = null;
+                    for (int pi = 0; pi < asset.Primitives.Count; pi++)
+                    {
+                        var prim = asset.Primitives[pi];
+                        var md = prim.MaterialData;
+                        if (md?.HasComplexDiffuseGraph == true && !md.HasUvAnimation &&
+                            prim.DiffuseGraphTextures != null && prim.DiffuseGraphTextures.Count > 0)
+                        {
+                            var baked = bakedCache.GetOrAdd(
+                                (md, info.EditorColor),
+                                key => key.Mat.TryBakeDiffuse(prim.DiffuseGraphTextures, key.EditorColor, maxBakeDim: 256));
+                            if (baked.HasValue)
+                            {
+                                bakedOverrides ??= new DecodedStickerImage?[asset.Primitives.Count];
+                                bakedOverrides[pi] = baked;
+                            }
+                        }
+                    }
+
+                    loaded.Add(new LoadedEarthDecoration(info, asset, bakedOverrides));
                 }
-            }
+            }, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested || _isCleanedUp) return;
 
             await _viewService.InvokeOnUIThreadAsync(() =>
             {

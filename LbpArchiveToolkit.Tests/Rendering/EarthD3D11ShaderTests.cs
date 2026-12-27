@@ -1,0 +1,363 @@
+using LbpArchiveToolkit.Rendering;
+using LbpArchiveToolkit.Utils;
+using System;
+using System.Collections.Generic;
+using Vortice.D3DCompiler;
+using Xunit;
+
+namespace LbpArchiveToolkit.Tests.Rendering;
+
+public sealed class EarthD3D11ShaderTests
+{
+    [Fact]
+    public void SampleOpacityUvTransform_PreservesOffsetWhenClampedAndWrapsWhenRepeating()
+    {
+        var anim = new MaterialParamAnim(
+            "opScroll",
+            4, // offset X
+            new MaterialAnimKey(0, 0, -0.75f, 0),
+            [
+                new MaterialAnimKey(0, 0, -0.75f, 0),
+                new MaterialAnimKey(0, 0, -0.75f, 0)
+            ]);
+
+        var tex0 = new LbpResourceRef(1, string.Empty, 1);
+        var tex1 = new LbpResourceRef(2, string.Empty, 1);
+
+        var clampedMat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            OpacityTextureSlot = 1,
+            Textures = [tex0, tex1],
+            WrapS = [1, 3], // slot 1 = ClampToEdge
+            WrapT = [1, 3],
+            TextureBoxes = [new MaterialTextureBoxInfo(1, 0, 1f, 1f, 0f, 0f, anim, null)]
+        };
+        var clamped = clampedMat.SampleOpacityUvTransform(0.0);
+        Assert.True(clamped.HasUv);
+        Assert.InRange(clamped.OffsetX, 0.74f, 0.76f);
+
+        var animPos = new MaterialParamAnim(
+            "opScroll",
+            4,
+            new MaterialAnimKey(0, 0, 0.75f, 0),
+            [
+                new MaterialAnimKey(0, 0, 0.75f, 0),
+                new MaterialAnimKey(0, 0, 0.75f, 0)
+            ]);
+        var clampedNegMat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            OpacityTextureSlot = 1,
+            Textures = [tex0, tex1],
+            WrapS = [1, 3], // ClampToEdge -> keep raw -0.75
+            WrapT = [1, 3],
+            TextureBoxes = [new MaterialTextureBoxInfo(1, 0, 1f, 1f, 0f, 0f, animPos, null)]
+        };
+        var clampedNeg = clampedNegMat.SampleOpacityUvTransform(0.0);
+        Assert.InRange(clampedNeg.OffsetX, -0.76f, -0.74f);
+
+        var wrapMat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            OpacityTextureSlot = 1,
+            Textures = [tex0, tex1],
+            WrapS = [1, 1], // Wrap -> wraps -0.75 to 0.25
+            WrapT = [1, 1],
+            TextureBoxes = [new MaterialTextureBoxInfo(1, 0, 1f, 1f, 0f, 0f, animPos, null)]
+        };
+        var wrapped = wrapMat.SampleOpacityUvTransform(0.0);
+        Assert.InRange(wrapped.OffsetX, 0.24f, 0.26f);
+    }
+
+    [Fact]
+    public void LbpMaterialData_ClassifiesGlassAndAdditiveBlendModes()
+    {
+        var glass = new LbpMaterialData { AlphaLayer = 0xC0, AlphaMode = 0 };
+        Assert.True(glass.IsGlass);
+        Assert.True(glass.IsAlphaBlended);
+        Assert.False(glass.IsAdditiveBlend);
+
+        var additive = new LbpMaterialData { AlphaMode = 2 };
+        Assert.True(additive.IsAdditiveBlend);
+        Assert.False(additive.IsAdditiveNoAlpha);
+        Assert.True(additive.IsAlphaBlended);
+
+        var additiveNoAlpha = new LbpMaterialData { AlphaMode = 3 };
+        Assert.True(additiveNoAlpha.IsAdditiveBlend);
+        Assert.True(additiveNoAlpha.IsAdditiveNoAlpha);
+
+        var opaque = new LbpMaterialData { AlphaLayer = 0, AlphaMode = 0 };
+        Assert.False(opaque.IsGlass);
+        Assert.False(opaque.IsAdditiveBlend);
+        Assert.False(opaque.IsAlphaBlended);
+    }
+
+    [Fact]
+    public void CreateBadgeIconBitmap_CenterCropsRectangularIconToSquare()
+    {
+        // 320x180: blue on left/right edges (outside center 180x180), red in the middle.
+        const int w = 320, h = 180;
+        var pixels = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                bool inCenter = x >= 70 && x < 250;
+                pixels[i] = inCenter ? (byte)0 : (byte)255;     // B
+                pixels[i + 1] = 0;                               // G
+                pixels[i + 2] = inCenter ? (byte)255 : (byte)0; // R
+                pixels[i + 3] = 255;                             // A
+            }
+        }
+        var src = System.Windows.Media.Imaging.BitmapSource.Create(
+            w, h, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, w * 4);
+        src.Freeze();
+
+        var cropped = EarthD3D11Renderer.CreateBadgeIconBitmap(src, isLocked: false, System.Windows.Media.Colors.Orange);
+        Assert.Equal(180, cropped.PixelWidth);
+        Assert.Equal(180, cropped.PixelHeight);
+
+        var outPx = new byte[4];
+        cropped.CopyPixels(new System.Windows.Int32Rect(0, 90, 1, 1), outPx, 4, 0);
+        Assert.Equal(255, outPx[2]); // R
+        Assert.Equal(0, outPx[0]);   // B
+    }
+
+    [Fact]
+    public void CreateBadgeIconBitmap_LockedIcon_IsGrayscaleWithWhiteCenterLock()
+    {
+        Exception? err = null;
+        var thread = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                var pixels = new byte[64 * 64 * 4];
+                for (int i = 0; i < pixels.Length; i += 4)
+                {
+                    pixels[i] = 20;      // B
+                    pixels[i + 1] = 80;  // G
+                    pixels[i + 2] = 220; // R (saturated red-orange)
+                    pixels[i + 3] = 255;
+                }
+                var src = System.Windows.Media.Imaging.BitmapSource.Create(
+                    64, 64, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, 64 * 4);
+                src.Freeze();
+
+                var locked = EarthD3D11Renderer.CreateBadgeIconBitmap(src, isLocked: true, System.Windows.Media.Colors.Orange);
+                Assert.Equal(256, locked.PixelWidth);
+                Assert.Equal(256, locked.PixelHeight);
+
+                var corner = new byte[4];
+                locked.CopyPixels(new System.Windows.Int32Rect(8, 8, 1, 1), corner, 4, 0);
+                Assert.InRange(Math.Abs(corner[2] - corner[1]), 0, 2);
+                Assert.InRange(Math.Abs(corner[1] - corner[0]), 0, 2);
+
+                var center = new byte[4];
+                locked.CopyPixels(new System.Windows.Int32Rect(128, 145, 1, 1), center, 4, 0);
+                Assert.True(center[2] > 235 && center[1] > 235 && center[0] > 235,
+                    $"Expected white lock glyph at center, got RGB=({center[2]},{center[1]},{center[0]})");
+            }
+            catch (Exception ex)
+            {
+                err = ex;
+            }
+        });
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        Assert.Null(err);
+    }
+
+    [Fact]
+    public void ResolveSlotPositions_AppliesLargerBadgeSizeAndSubLevelScale()
+    {
+        var slots = new List<LbpArchiveToolkit.Models.EarthSlotItem>
+        {
+            new() { Level = new LbpArchiveToolkit.Models.LevelItem { Id = 1, LevelName = "Main" }, LocationX = 1000, LocationY = 16000, HasLocation = true },
+            new() { Level = new LbpArchiveToolkit.Models.LevelItem { Id = 2, LevelName = "Sub", IsSubLevel = true }, LocationX = 20000, LocationY = 16000, HasLocation = true },
+            new() { Level = new LbpArchiveToolkit.Models.LevelItem { Id = 3, LevelName = "Adv" }, LocationX = 40000, LocationY = 16000, HasLocation = true, IsAdventurePlanet = true }
+        };
+
+        var resolved = EarthGeometryHelper.ResolveSlotPositions(slots, EarthProjectionMode.SphericalUInt16, globeRadius: 1.65);
+        Assert.Equal(0.195, resolved[0].HalfWidth, 4);
+        Assert.Equal(0.195 * 0.85, resolved[1].HalfWidth, 4);
+        Assert.Equal(0.195 * 1.28, resolved[2].HalfWidth, 4);
+        Assert.True(resolved[1].HalfWidth < resolved[0].HalfWidth);
+        Assert.True(resolved[2].HalfWidth > resolved[0].HalfWidth);
+    }
+
+    [Fact]
+    public void TryBakeDiffuse_EvaluatesMixAndThingColorNodes()
+    {
+        static int F(float v) => BitConverter.SingleToInt32Bits(v);
+
+        var whiteTex = new DecodedStickerImage([255, 255, 255, 255], 1, 1); // BGRA white
+        var maskTex = new DecodedStickerImage([255, 255, 255, 255, 0, 0, 0, 255], 2, 1); // left=1, right=0
+
+        var mat = new LbpMaterialData
+        {
+            HasComplexDiffuseGraph = true,
+            DiffuseOutputBox = 3,
+            DiffuseTextureSlots = [0, 1],
+            WrapS = [1, 1],
+            WrapT = [1, 1],
+            GraphNodes =
+            [
+                new MaterialGraphNode(1, 0, [F(1f), F(1f), F(0f), F(0f), 0, 0, 0, 0], false), // tex0
+                new MaterialGraphNode(2, 0, [], false),                                       // THING_COLOR
+                new MaterialGraphNode(1, 0, [F(1f), F(1f), F(0f), F(0f), 0, 1, 0, 0], false), // tex1 (mask)
+                new MaterialGraphNode(12, 0, [F(0.5f), 0, 0, 0, 0, 0, 0, 0], false)           // MIX(tex0, THING_COLOR, mask.r)
+            ],
+            GraphWires =
+            [
+                new MaterialGraphWire(0, 3, 0, 0, ""),
+                new MaterialGraphWire(1, 3, 0, 1, ""),
+                new MaterialGraphWire(2, 3, 0, 2, "r")
+            ]
+        };
+
+        // Pure blue THING_COLOR (0xFF0000FF)
+        var baked = mat.TryBakeDiffuse(new Dictionary<int, DecodedStickerImage> { [0] = whiteTex, [1] = maskTex }, unchecked((int)0xFF0000FF));
+        Assert.NotNull(baked);
+        Assert.Equal(2, baked!.Value.Width);
+        Assert.Equal(1, baked.Value.Height);
+
+        // Left pixel (mask = 1 -> blue: B=255, G=0, R=0)
+        Assert.Equal(255, baked.Value.BgraPixels[0]);
+        Assert.Equal(0, baked.Value.BgraPixels[1]);
+        Assert.Equal(0, baked.Value.BgraPixels[2]);
+
+        // Right pixel (mask = 0 -> white: B=255, G=255, R=255)
+        Assert.Equal(255, baked.Value.BgraPixels[4]);
+        Assert.Equal(255, baked.Value.BgraPixels[5]);
+        Assert.Equal(255, baked.Value.BgraPixels[6]);
+    }
+    [Fact]
+    public void LbpMaterialData_ComputeSpecularPower_MatchesCwlib22xScale()
+    {
+        var mat = new LbpMaterialData { CosinePower = 2.0f, ReflectionBlur = 1.0f };
+        Assert.Equal(44.0, mat.ComputeSpecularPower(), 3);
+
+        var veryGlossy = new LbpMaterialData { CosinePower = 15.0f, ReflectionBlur = 0.1f };
+        Assert.Equal(256.0, veryGlossy.ComputeSpecularPower(), 3);
+    }
+
+    [Fact]
+    public void LbpCommonMeshes_BuildDecorationMatrix_DoesNotDoubleApplyRootLocatorTransform()
+    {
+        var rootPose = new System.Windows.Media.Media3D.Matrix3D(
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            10, 0, 0, 1);
+        var bonePose = new System.Windows.Media.Media3D.Matrix3D(
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 5, 0, 1);
+        var offset = new System.Windows.Media.Media3D.Matrix3D(
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 3, 1);
+
+        var asset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+            [],
+            new System.Windows.Media.Media3D.Point3D(),
+            1.0,
+            [new LbpMeshBone("root", -1, rootPose, System.Windows.Media.Media3D.Matrix3D.Identity)]);
+
+        // Decorations are rendered unskinned (no InvSkinPoseMatrix), so rootPose must NOT be applied.
+        var m = LbpCommonMeshes.BuildDecorationMatrix(asset, offset, bonePose);
+        Assert.Equal(0.0, m.OffsetX, 4);
+        Assert.Equal(5.0, m.OffsetY, 4);
+        Assert.Equal(3.0, m.OffsetZ, 4);
+    }
+
+    [Fact]
+    public void LbpMaterialData_ApplyKnownLbp1GlassFixup_SetsAlphaLayerAndMode()
+    {
+        var raw = new LbpMaterialData { AlphaLayer = 0, AlphaMode = 0 };
+        var fixedMat = LbpCommonMeshes.ApplyKnownLbp1GlassFixup(raw, 0x5407u);
+        Assert.Equal((byte)0xC0, fixedMat.AlphaLayer);
+        Assert.Equal((byte)4, fixedMat.AlphaMode);
+
+        var unrelated = LbpCommonMeshes.ApplyKnownLbp1GlassFixup(raw, 0x1234u);
+        Assert.Same(raw, unrelated);
+    }
+
+    [Fact]
+    public void PlanetTextureCompositor_AppliesRgb565TintInLinearSpace()
+    {
+        // Half-gray sticker (sRGB ~128/255) on dark gray background, tinted to ~50% of neutral 0xAD55.
+        byte[] bg = [0, 0, 0, 255];
+        byte[] sticker = [255, 255, 255, 255];
+        var texRef = new LbpResourceRef(1, string.Empty, 1);
+        // R=10/31 (~0.323), G=21/63 (~0.333), B=10/31 (~0.323) -> ~0.48x of neutral 0.6774
+        ushort halfNeutral = (10 << 11) | (21 << 5) | 10;
+        var decal = new PlanetDecalInfo(texRef, 0.5f, 0.5f, 1f, 0f, 0f, 1f, halfNeutral, 0, false);
+        var cache = new Dictionary<string, DecodedStickerImage> { [texRef.DisplayKey] = new(sticker, 1, 1) };
+
+        byte[] res = PlanetTextureCompositor.CompositeBgra(bg, 1, 1, [decal], cache, out int applied);
+        Assert.Equal(1, applied);
+        // Because tint is converted sRGB->linear before multiplying linear pixel, then back linear->sRGB,
+        // white * tint should land around ~0.48 * 255 ≈ 122 (not sqrt(0.48) * 255 ≈ 177!).
+        Assert.InRange(res[2], 110, 138);
+    }
+
+    [Theory]
+    [InlineData(EarthShaders.MainHlsl, "VS_Main", "vs_5_0")]
+    [InlineData(EarthShaders.MainHlsl, "PS_Main", "ps_5_0")]
+    [InlineData(EarthShaders.AtmosphereHlsl, "VS_Atmo", "vs_5_0")]
+    [InlineData(EarthShaders.AtmosphereHlsl, "PS_Atmo", "ps_5_0")]
+    public void HlslShaders_CompileCleanly(string source, string entryPoint, string profile)
+    {
+        var bytecode = Compiler.Compile(source, entryPoint, $"{entryPoint}.hlsl", profile);
+        Assert.True(bytecode.Length > 0, $"Shader {entryPoint} ({profile}) produced empty bytecode.");
+    }
+
+    [Fact]
+    public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
+    {
+        Exception? threadError = null;
+        string? skipReason = null;
+
+        var thread = new System.Threading.Thread(() =>
+        {
+            EarthD3D11Renderer? renderer = null;
+            try
+            {
+                renderer = new EarthD3D11Renderer();
+                renderer.EnsureSize(320, 240);
+                var tex = LbpArchiveToolkit.Utils.EarthTextureGenerator.GeneratePlanetTexture("test_creator", 256, 128);
+                renderer.SetGlobeProcedural(tex, 1.65);
+                renderer.SetLighting(null);
+                var (pos, look, up) = LbpArchiveToolkit.Utils.EarthGeometryHelper.BuildOrbitCamera(Math.PI, 0.2, 5.4);
+                renderer.Render(pos, look, up, 42.0, 0.1, 200.0, 0.5);
+                Assert.NotNull(renderer.SurfaceImage);
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (
+                ex.ResultCode == unchecked((int)0x887A0004) || // DXGI_ERROR_UNSUPPORTED
+                ex.ResultCode == unchecked((int)0x8876086A))   // D3DERR_NOTAVAILABLE
+            {
+                skipReason = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                renderer?.Dispose();
+            }
+        });
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.True(threadError == null, $"EarthD3D11Renderer failed: {threadError}");
+        _ = skipReason;
+    }
+}

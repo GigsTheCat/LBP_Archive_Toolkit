@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DefaultItemExcludes>$(DefaultItemExcludes);LbpArchiveToolkit.Tests\**</DefaultItemExcludes>
     
     <PublishSingleFile>true</PublishSingleFile>
@@ -22,7 +23,7 @@
     <Product>LBP Archive Toolkit</Product>
     <Description>A tool for searching for archived LBP levels.</Description>
     
-    <Version>2.1.0</Version>
+    <Version>2.5.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -30,6 +31,9 @@
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
     <PackageReference Include="System.Threading.RateLimiting" Version="11.0.1" />
     <EmbeddedResource Include="Assets/MissingIcon.png" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.9.0" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+    <PackageReference Include="Vortice.Direct3D9" Version="3.9.0" />
   </ItemGroup>
 
 </Project>

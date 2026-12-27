@@ -37,6 +37,7 @@ namespace LbpArchiveToolkit.Utils
         public Vector3D[] Normals { get; init; } = [];
         public Point[] Uv0 { get; init; } = [];
         public Point[] UvDecal { get; init; } = [];
+        public Rect DecalUvBounds { get; init; } = new(0, 0, 1, 1);
         public ushort[] RawIndices { get; init; } = [];
         public byte[] SkinStream { get; init; } = [];
         public List<LbpMeshPrimitive> Primitives { get; init; } = [];
@@ -85,11 +86,13 @@ namespace LbpArchiveToolkit.Utils
                     r.Position += 16;
                 if (r.Position > r.Length) return null;
 
+                float[]? minUv = null;
+                float[]? maxUv = null;
                 if (version >= 0x239) // MESH_MINMAX_UV
                 {
-                    _ = r.ReadFloatArray(); // minUV
-                    _ = r.ReadFloatArray(); // maxUV
-                    _ = r.ReadF32();        // areaScaleFactor
+                    minUv = r.ReadFloatArray(); // minUV
+                    maxUv = r.ReadFloatArray(); // maxUV
+                    _ = r.ReadF32();            // areaScaleFactor
                 }
 
                 // Stream offset table: (streamCount + 1) + 1 total offset entries
@@ -209,6 +212,7 @@ namespace LbpArchiveToolkit.Utils
                 }
 
                 ComputeReferencedBounds(positions, primitives, rawIndices, out var boundsMin, out var boundsMax, out double maxVertexRadius);
+                Rect decalUvBounds = ComputeDecalUvBounds(minUv, maxUv, decalUvs);
 
                 return new LbpMeshData
                 {
@@ -220,6 +224,7 @@ namespace LbpArchiveToolkit.Utils
                     Normals = normals,
                     Uv0 = uvs,
                     UvDecal = decalUvs,
+                    DecalUvBounds = decalUvBounds,
                     RawIndices = rawIndices,
                     SkinStream = skinStream,
                     Primitives = primitives,
@@ -234,6 +239,51 @@ namespace LbpArchiveToolkit.Utils
                 LogManager.Log("LbpMeshData.TryParse", ex);
                 return null;
             }
+        }
+
+        private static Rect ComputeDecalUvBounds(float[]? minUv, float[]? maxUv, Point[] decalUvs)
+        {
+            double minX = double.NaN, minY = double.NaN, maxX = double.NaN, maxY = double.NaN;
+            if (minUv is { Length: >= 2 } && maxUv is { Length: >= 2 } &&
+                float.IsFinite(minUv[0]) && float.IsFinite(minUv[1]) &&
+                float.IsFinite(maxUv[0]) && float.IsFinite(maxUv[1]) &&
+                maxUv[0] - minUv[0] > 1e-4f && maxUv[1] - minUv[1] > 1e-4f)
+            {
+                minX = minUv[0];
+                minY = minUv[1];
+                maxX = maxUv[0];
+                maxY = maxUv[1];
+            }
+            else if (decalUvs.Length > 0)
+            {
+                double loX = double.MaxValue, loY = double.MaxValue;
+                double hiX = double.MinValue, hiY = double.MinValue;
+                foreach (var p in decalUvs)
+                {
+                    if (!double.IsFinite(p.X) || !double.IsFinite(p.Y)) continue;
+                    if (p.X < loX) loX = p.X;
+                    if (p.X > hiX) hiX = p.X;
+                    if (p.Y < loY) loY = p.Y;
+                    if (p.Y > hiY) hiY = p.Y;
+                }
+                if (hiX - loX > 1e-4 && hiY - loY > 1e-4)
+                {
+                    minX = loX;
+                    minY = loY;
+                    maxX = hiX;
+                    maxY = hiY;
+                }
+            }
+
+            if (double.IsNaN(minX))
+                return new Rect(0, 0, 1, 1);
+
+            if (minX >= -0.01 && minY >= -0.01 && maxX <= 1.01 && maxY <= 1.01)
+                return new Rect(0, 0, 1, 1);
+
+            if (minX > 0 && minX < 0.05) minX = 0;
+            if (minY > 0 && minY < 0.05) minY = 0;
+            return new Rect(minX, minY, maxX - minX, maxY - minY);
         }
 
         private static void ComputeReferencedBounds(
@@ -411,6 +461,7 @@ namespace LbpArchiveToolkit.Utils
                 Normals = skinnedNormals,
                 Uv0 = Uv0,
                 UvDecal = UvDecal,
+                DecalUvBounds = DecalUvBounds,
                 RawIndices = RawIndices,
                 SkinStream = SkinStream,
                 Primitives = Primitives,

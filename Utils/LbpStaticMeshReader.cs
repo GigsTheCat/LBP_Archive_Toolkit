@@ -20,6 +20,7 @@ namespace LbpArchiveToolkit.Utils
         public Point3D[] Positions { get; init; } = [];
         public Vector3D[] Normals { get; init; } = [];
         public Point[] Uv0 { get; init; } = [];
+        public Point[] Uv1 { get; init; } = [];
         public ushort[] RawIndices { get; init; } = [];
         public List<StaticMeshPrimitiveInfo> Primitives { get; init; } = [];
         public Point3D BoundsMin { get; init; }
@@ -60,6 +61,7 @@ namespace LbpArchiveToolkit.Utils
                 var positions = new Point3D[numVerts];
                 var normals = new Vector3D[numVerts];
                 var uvs = new Point[numVerts];
+                var uv1s = new Point[numVerts];
 
                 double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
                 double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
@@ -74,10 +76,13 @@ namespace LbpArchiveToolkit.Utils
                     uint packedNorm = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(o + 12, 4));
                     float u = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 16, 2)));
                     float v = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 18, 2)));
+                    float u1 = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 24, 2)));
+                    float v1 = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 26, 2)));
 
                     positions[i] = new Point3D(x, y, z);
                     normals[i] = UnpackNormal32(packedNorm);
                     uvs[i] = new Point(float.IsFinite(u) ? u : 0.0, float.IsFinite(v) ? v : 0.0);
+                    uv1s[i] = new Point(float.IsFinite(u1) ? u1 : 0.0, float.IsFinite(v1) ? v1 : 0.0);
 
                     if (double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(z))
                     {
@@ -109,6 +114,7 @@ namespace LbpArchiveToolkit.Utils
                     Positions = positions,
                     Normals = normals,
                     Uv0 = uvs,
+                    Uv1 = uv1s,
                     RawIndices = indices,
                     Primitives = info.Primitives,
                     BoundsMin = new Point3D(minX, minY, minZ),
@@ -123,12 +129,13 @@ namespace LbpArchiveToolkit.Utils
             }
         }
 
-        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim)
+        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, bool useUv1 = false)
         {
             int start = Math.Clamp(prim.IndexStart, 0, RawIndices.Length);
             int count = Math.Clamp(prim.NumIndices, 0, RawIndices.Length - start);
             if (count < 3) return null;
 
+            var uvSource = useUv1 && Uv1.Length == NumVerts ? Uv1 : Uv0;
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -153,7 +160,7 @@ namespace LbpArchiveToolkit.Utils
                     remap[srcIdx] = dstIdx;
                     mesh.Positions.Add(Positions[srcIdx]);
                     mesh.Normals.Add(Normals[srcIdx]);
-                    mesh.TextureCoordinates.Add(Uv0[srcIdx]);
+                    mesh.TextureCoordinates.Add(uvSource[srcIdx]);
                 }
                 return dstIdx;
             }

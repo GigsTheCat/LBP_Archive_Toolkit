@@ -59,10 +59,11 @@ namespace LbpArchiveToolkit.Utils
             int height,
             IReadOnlyList<PlanetDecalInfo> decals,
             IReadOnlyDictionary<string, DecodedStickerImage> stickerCache,
-            out int appliedCount)
+            out int appliedCount,
+            System.Windows.Rect? uvBounds = null)
         {
             byte[] transparent = new byte[width * height * 4];
-            byte[] composited = CompositeBgra(transparent, width, height, decals, stickerCache, out appliedCount, preserveAlpha: true, premultiplyOutput: true);
+            byte[] composited = CompositeBgra(transparent, width, height, decals, stickerCache, out appliedCount, preserveAlpha: true, premultiplyOutput: true, uvBounds: uvBounds);
             var bmp = BitmapSource.Create(width, height, 96, 96, PixelFormats.Pbgra32, null, composited, width * 4);
             bmp.Freeze();
             return bmp;
@@ -123,7 +124,8 @@ namespace LbpArchiveToolkit.Utils
             IReadOnlyDictionary<string, DecodedStickerImage> stickerCache,
             out int appliedCount,
             bool preserveAlpha = false,
-            bool premultiplyOutput = false)
+            bool premultiplyOutput = false,
+            System.Windows.Rect? uvBounds = null)
         {
             byte[] canvas = new byte[width * height * 4];
             Buffer.BlockCopy(baseBgra, 0, canvas, 0, Math.Min(baseBgra.Length, canvas.Length));
@@ -136,7 +138,7 @@ namespace LbpArchiveToolkit.Utils
                 if (sticker.Width <= 0 || sticker.Height <= 0 || sticker.BgraPixels.Length < sticker.Width * sticker.Height * 4)
                     continue;
 
-                if (BlitDecal(canvas, width, height, decal, sticker, preserveAlpha))
+                if (BlitDecal(canvas, width, height, decal, sticker, preserveAlpha, uvBounds))
                     appliedCount++;
             }
 
@@ -162,35 +164,69 @@ namespace LbpArchiveToolkit.Utils
             return canvas;
         }
 
-        private static bool BlitDecal(byte[] dst, int dstW, int dstH, PlanetDecalInfo d, DecodedStickerImage src, bool preserveAlpha)
+        private static bool BlitDecal(byte[] dst, int dstW, int dstH, PlanetDecalInfo d, DecodedStickerImage src, bool preserveAlpha, System.Windows.Rect? uvBounds)
         {
-            double det = d.XVecU * (double)d.YVecV - d.YVecU * (double)d.XVecV;
-            if (Math.Abs(det) < 1e-8) return false;
+            bool useExplicitBounds = uvBounds is { IsEmpty: false } b && b.Width > 1e-4 && b.Height > 1e-4;
+            double xVecU = d.XVecU;
+            double xVecV = d.XVecV;
+            double yVecU = d.YVecU;
+            double yVecV = d.YVecV;
+            double centerU;
+            double centerV;
+
+            if (useExplicitBounds)
+            {
+                var bounds = uvBounds!.Value;
+                double invW = 1.0 / bounds.Width;
+                double invH = 1.0 / bounds.Height;
+                centerU = (d.U - bounds.Left) * invW;
+                centerV = (d.V - bounds.Top) * invH;
+                xVecU *= invW;
+                xVecV *= invH;
+                yVecU *= invW;
+                yVecV *= invH;
+            }
+            else
+            {
+                // Procedural fallback equirectangular sphere wraps across [0..1) seams.
+                centerU = ((d.U % 1.0) + 1.0) % 1.0;
+                centerV = ((d.V % 1.0) + 1.0) % 1.0;
+            }
+
+            double det = xVecU * yVecV - yVecU * xVecV;
+            if (Math.Abs(det) < 1e-10) return false;
             double invDet = 1.0 / det;
 
-            // Real earth2 decals store UV coordinates in tiled atlas space; wrap center into [0..1)
-            // and wrap both U and V bounds continuously across integer tile seams.
-            double centerU = ((d.U % 1.0) + 1.0) % 1.0;
-            double centerV = ((d.V % 1.0) + 1.0) % 1.0;
-
-            double halfSpanU = Math.Abs(d.XVecU) + Math.Abs(d.YVecU);
-            double halfSpanV = Math.Abs(d.XVecV) + Math.Abs(d.YVecV);
+            double halfSpanU = Math.Abs(xVecU) + Math.Abs(yVecU);
+            double halfSpanV = Math.Abs(xVecV) + Math.Abs(yVecV);
 
             int rawMinX = (int)Math.Floor((centerU - halfSpanU) * dstW) - 1;
             int rawMaxX = (int)Math.Ceiling((centerU + halfSpanU) * dstW) + 1;
-            // Avoid iterating more than one full tile wrap; center the window around centerU for giant flood-fill decals.
-            if (rawMaxX - rawMinX >= dstW)
-            {
-                rawMinX = (int)Math.Floor((centerU - 0.5) * dstW);
-                rawMaxX = rawMinX + dstW - 1;
-            }
-
             int rawMinY = (int)Math.Floor((centerV - halfSpanV) * dstH) - 1;
             int rawMaxY = (int)Math.Ceiling((centerV + halfSpanV) * dstH) + 1;
-            if (rawMaxY - rawMinY >= dstH)
+
+            if (useExplicitBounds)
             {
-                rawMinY = (int)Math.Floor((centerV - 0.5) * dstH);
-                rawMaxY = rawMinY + dstH - 1;
+                if (rawMaxX < 0 || rawMinX >= dstW || rawMaxY < 0 || rawMinY >= dstH)
+                    return false;
+                rawMinX = Math.Max(0, rawMinX);
+                rawMaxX = Math.Min(dstW - 1, rawMaxX);
+                rawMinY = Math.Max(0, rawMinY);
+                rawMaxY = Math.Min(dstH - 1, rawMaxY);
+            }
+            else
+            {
+                // Avoid iterating more than one full tile wrap; center the window around centerU/V for giant flood-fill decals.
+                if (rawMaxX - rawMinX >= dstW)
+                {
+                    rawMinX = (int)Math.Floor((centerU - 0.5) * dstW);
+                    rawMaxX = rawMinX + dstW - 1;
+                }
+                if (rawMaxY - rawMinY >= dstH)
+                {
+                    rawMinY = (int)Math.Floor((centerV - 0.5) * dstH);
+                    rawMaxY = rawMinY + dstH - 1;
+                }
             }
 
             // Default LBP Decal RGB565 tint is 0xAD55 (neutral); treat it / white / zero as untinted.
@@ -205,20 +241,20 @@ namespace LbpArchiveToolkit.Utils
 
             for (int rawY = rawMinY; rawY <= rawMaxY; rawY++)
             {
-                int py = ((rawY % dstH) + dstH) % dstH;
+                int py = useExplicitBounds ? rawY : (((rawY % dstH) + dstH) % dstH);
                 double v = (rawY + 0.5) / dstH;
                 double dv = v - centerV;
                 int rowOffset = py * dstW;
 
                 for (int rawX = rawMinX; rawX <= rawMaxX; rawX++)
                 {
-                    int px = ((rawX % dstW) + dstW) % dstW;
+                    int px = useExplicitBounds ? rawX : (((rawX % dstW) + dstW) % dstW);
                     double u = (rawX + 0.5) / dstW;
                     double du = u - centerU;
 
                     // Inverse half-extent mapping from DecalBaker.java: sx, sy in [-1, 1].
-                    double sx = (d.YVecV * du - d.YVecU * dv) * invDet;
-                    double sy = (-d.XVecV * du + d.XVecU * dv) * invDet;
+                    double sx = (yVecV * du - yVecU * dv) * invDet;
+                    double sy = (-xVecV * du + xVecU * dv) * invDet;
 
                     if (sx < -1.0 || sx > 1.0 || sy < -1.0 || sy > 1.0)
                         continue;
@@ -277,11 +313,15 @@ namespace LbpArchiveToolkit.Utils
             double cg = ((rgb565 >> 5) & 0x3F) / 63.0;
             double cb = (rgb565 & 0x1F) / 31.0;
 
-            // Normalize around LBP's neutral gray (0xAD55 ≈ 0.677) so untinted-like decals don't darken.
+            // Normalize around LBP's neutral gray (0xAD55 ≈ 0.677) and convert from sRGB to linear
+            // because BlitDecal multiplies in linear light space.
             const double invNeutral = 1.0 / 0.6774;
-            r = Math.Clamp(cr * invNeutral, 0.0, 1.35);
-            g = Math.Clamp(cg * invNeutral, 0.0, 1.35);
-            b = Math.Clamp(cb * invNeutral, 0.0, 1.35);
+            double sr = Math.Clamp(cr * invNeutral, 0.0, 1.35);
+            double sg = Math.Clamp(cg * invNeutral, 0.0, 1.35);
+            double sb = Math.Clamp(cb * invNeutral, 0.0, 1.35);
+            r = Math.Pow(sr, 2.2);
+            g = Math.Pow(sg, 2.2);
+            b = Math.Pow(sb, 2.2);
         }
 
         private static void SampleBilinearLinear(

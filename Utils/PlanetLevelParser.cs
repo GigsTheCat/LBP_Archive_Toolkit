@@ -165,7 +165,7 @@ namespace LbpArchiveToolkit.Utils
 
             try
             {
-                var visitedRenderMeshes = new Dictionary<int, LbpResourceRef?>();
+                var visitedRenderMeshes = new Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)>();
                 earth = TryParseNamedPlanetBody(container, Earth2Marker, "earth2", LbpCommonMeshes.EarthMeshGuid, visitedRenderMeshes, searchStart: 0);
                 moon = TryParseNamedPlanetBody(container, Moon2Marker, "moon2", LbpCommonMeshes.MoonMeshGuid, visitedRenderMeshes, searchStart: 0);
                 exactSuccess = earth != null || moon != null;
@@ -215,7 +215,7 @@ namespace LbpArchiveToolkit.Utils
             byte[] marker,
             string bodyName,
             uint defaultMeshGuid,
-            Dictionary<int, LbpResourceRef?> visitedRenderMeshes,
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visitedRenderMeshes,
             int searchStart)
         {
             byte[] data = container.Data;
@@ -225,8 +225,8 @@ namespace LbpArchiveToolkit.Utils
             int namePos = IndexOf(data, marker, searchStart);
             if (namePos < 0) return null;
 
-            // Find preceding Thing header anchor to read exact part flags.
-            ulong partFlags = FindPrecedingPartFlags(data, container.CompressionFlags, namePos);
+            // Parse preceding Thing header to read exact part flags (no hardcoded createdBy/planGUID/flags assumptions).
+            ulong partFlags = FindPrecedingPartFlags(container, namePos);
             bool hasStickers = partFlags == 0 || (partFlags & (1UL << PartStickersBit)) != 0;
             bool hasDecorations = partFlags == 0 || (partFlags & (1UL << PartDecorationsBit)) != 0;
             bool hasMaterialOverride = partFlags == 0 || (partFlags & (1UL << PartMaterialOverrideBit)) != 0;
@@ -243,12 +243,12 @@ namespace LbpArchiveToolkit.Utils
 
             if (hasStickers)
             {
-                stickers = ReadPStickers(r, version, subVersion);
+                stickers = ReadPStickers(r, version, subVersion, container.BranchId, container.BranchRevision);
             }
 
             if (hasDecorations)
             {
-                decorations = ReadPDecorations(r, version, subVersion, visitedRenderMeshes);
+                decorations = ReadPDecorations(r, version, subVersion, container.BranchId, container.BranchRevision, visitedRenderMeshes);
             }
 
             if (hasMaterialOverride && r.CanRead(1))
@@ -297,9 +297,19 @@ namespace LbpArchiveToolkit.Utils
                         };
 
                         if (r.ReadByte() != 0xAA) continue;
-                        int uid = r.ReadI32();
+                        int uid, parentRef;
+                        if (version < 0x27f)
+                        {
+                            parentRef = r.ReadI32();
+                            uid = r.ReadI32();
+                        }
+                        else
+                        {
+                            uid = r.ReadI32();
+                            parentRef = r.ReadI32();
+                        }
                         if (uid <= 0 || uid > 10_000_000) continue;
-                        if (r.ReadI32() != 0) continue; // parent == null
+                        if (parentRef != 0) continue; // parent == null
                         if (r.ReadI32() != 0) continue; // groupHead == null
                         if (r.ReadI32() != 0) continue; // oldEmitter == null
 
@@ -341,8 +351,16 @@ namespace LbpArchiveToolkit.Utils
                             if (r.ReadByte() != 0xAA)
                                 throw new InvalidOperationException("Invalid child Thing marker.");
 
-                            _ = r.ReadI32();        // UID
-                            _ = ReadMiniThingRef(); // parent
+                            if (version < 0x27f)
+                            {
+                                _ = ReadMiniThingRef(); // parent
+                                _ = r.ReadI32();        // UID
+                            }
+                            else
+                            {
+                                _ = r.ReadI32();        // UID
+                                _ = ReadMiniThingRef(); // parent
+                            }
                             _ = ReadMiniThingRef(); // groupHead
                             _ = ReadMiniThingRef(); // oldEmitter
                             _ = r.ReadI16();        // createdBy
@@ -441,7 +459,7 @@ namespace LbpArchiveToolkit.Utils
                                         int pstRef = r.ReadI32();
                                         if (pstRef != 0 && visitedStickers.Add(pstRef))
                                         {
-                                            _ = ReadPStickersBody(r, version, subVersion);
+                                            _ = ReadPStickersBody(r, version, subVersion, branchId, branchRev);
                                         }
                                         break;
                                     }
@@ -494,8 +512,10 @@ namespace LbpArchiveToolkit.Utils
         {
             if (version < 0x341)
             {
-                _ = r.ReadBool(); // isStamping (version > 0x21a)
-                _ = r.ReadU32();  // planGUID (version >= 0x254)
+                if (version > 0x21a)
+                    _ = r.ReadBool(); // isStamping
+                if (version >= 0x254)
+                    _ = r.ReadU32();  // planGUID
                 if (version >= 0x2f2)
                     _ = r.ReadBool(); // hidden
             }
@@ -523,11 +543,65 @@ namespace LbpArchiveToolkit.Utils
             return flags;
         }
 
-        private static ulong FindPrecedingPartFlags(byte[] data, byte compressionFlags, int beforeOffset)
+        private static ulong FindPrecedingPartFlags(LbpResourceContainer container, int beforeOffset)
         {
-            // Match the nearest preceding Thing header carrying RENDER_MESH + SCRIPT_NAME + MATERIAL_OVERRIDE,
-            // skipping inline child/shadow Things serialized between the planet header and its script name.
+            byte[] data = container.Data;
+            int version = container.Version;
+            int subVersion = container.RevisionHead >> 16;
+            short branchId = container.BranchId;
+            short branchRev = container.BranchRevision;
             int searchFrom = Math.Max(0, beforeOffset - 1024);
+
+            // Preferred path: parse real 0xAA Thing headers (supports arbitrary createdBy/planGUID/flags
+            // and LBP3 extraFlags), keeping the nearest header carrying RENDER_MESH + SCRIPT_NAME + MATERIAL_OVERRIDE.
+            if (version >= 0x2a1)
+            {
+                ulong bestParsed = 0;
+                for (int pos = searchFrom; pos < beforeOffset; pos++)
+                {
+                    if (data[pos] != 0xAA) continue;
+                    try
+                    {
+                        var r = new LbpBinaryReader(data, container.CompressionFlags) { Position = pos + 1 };
+                        int uid, parentRef;
+                        if (version < 0x27f)
+                        {
+                            parentRef = r.ReadI32();
+                            uid = r.ReadI32();
+                        }
+                        else
+                        {
+                            uid = r.ReadI32();
+                            parentRef = r.ReadI32();
+                        }
+                        if (uid <= 0 || uid > 10_000_000 || parentRef != 0) continue;
+                        if (r.ReadI32() != 0) continue; // groupHead == null
+                        if (r.ReadI32() != 0) continue; // oldEmitter == null
+
+                        _ = r.ReadI16(); // createdBy
+                        _ = r.ReadI16(); // changedBy
+                        SkipThingTailFlags(r, version, subVersion, branchId, branchRev);
+
+                        int partsRev = r.ReadS32();
+                        if (partsRev < 0 || partsRev > 0x100) continue;
+
+                        ulong flags = ReadPartFlagsU64(r, data);
+                        if ((flags & PlanetBodyMask) == PlanetBodyMask)
+                        {
+                            bestParsed = flags;
+                        }
+                    }
+                    catch
+                    {
+                        // Not a valid Thing header at this 0xAA byte; keep scanning.
+                    }
+                }
+
+                if (bestParsed != 0)
+                    return bestParsed;
+            }
+
+            // Fallback path for unusual/legacy headers: match the common LBP2 anchor pattern.
             ulong bestFlags = 0;
             int idx = searchFrom;
             while (idx < beforeOffset)
@@ -538,7 +612,7 @@ namespace LbpArchiveToolkit.Utils
 
                 try
                 {
-                    var r = new LbpBinaryReader(data, compressionFlags)
+                    var r = new LbpBinaryReader(data, container.CompressionFlags)
                     {
                         Position = found + ThingHeaderAnchor.Length
                     };
@@ -563,14 +637,14 @@ namespace LbpArchiveToolkit.Utils
             return v;
         }
 
-        private static List<PlanetDecalInfo> ReadPStickers(LbpBinaryReader r, int version, int subVersion)
+        private static List<PlanetDecalInfo> ReadPStickers(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
         {
             int refId = r.ReadI32();
             if (refId == 0) return [];
-            return ReadPStickersBody(r, version, subVersion);
+            return ReadPStickersBody(r, version, subVersion, branchId, branchRev);
         }
 
-        private static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion)
+        private static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
         {
             int decalCount = r.ReadI32();
             if (decalCount < 0 || decalCount > 4096)
@@ -579,7 +653,7 @@ namespace LbpArchiveToolkit.Utils
             var decals = new List<PlanetDecalInfo>(decalCount);
             for (int i = 0; i < decalCount; i++)
             {
-                var d = ReadDecal(r, version, subVersion);
+                var d = ReadDecal(r, version, subVersion, branchId, branchRev);
                 if (d != null) decals.Add(d);
             }
 
@@ -593,7 +667,7 @@ namespace LbpArchiveToolkit.Utils
                 if (subCount < 0 || subCount > 2048)
                     throw new InvalidOperationException($"Invalid costumeDecal sub-count: {subCount}");
                 for (int j = 0; j < subCount; j++)
-                    _ = ReadDecal(r, version, subVersion);
+                    _ = ReadDecal(r, version, subVersion, branchId, branchRev);
             }
 
             // paintControl (0x158..0x3ba)
@@ -628,7 +702,7 @@ namespace LbpArchiveToolkit.Utils
             return decals;
         }
 
-        private static PlanetDecalInfo? ReadDecal(LbpBinaryReader r, int version, int subVersion)
+        private static PlanetDecalInfo? ReadDecal(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
         {
             var texRef = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
             float u = r.ReadF32();
@@ -667,6 +741,11 @@ namespace LbpArchiveToolkit.Utils
             else if (version >= 0x25b)
                 _ = r.ReadU32();
 
+            if (branchId == 0x4431 && branchRev >= 0x3f)
+                _ = r.ReadV4(); // localHitPoint (Vita)
+            if (branchId == 0x4431 && branchRev >= 0x7e)
+                _ = r.ReadBool(); // dontWantGammaCorrection (Vita)
+
             if (!texRef.HasValue) return null;
             return new PlanetDecalInfo(texRef.Value, u, v, xvecu, xvecv, yvecu, yvecv, colorRgb565, decalType, scorchMark);
         }
@@ -675,7 +754,9 @@ namespace LbpArchiveToolkit.Utils
             LbpBinaryReader r,
             int version,
             int subVersion,
-            Dictionary<int, LbpResourceRef?> visitedRenderMeshes)
+            short branchId,
+            short branchRev,
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visitedRenderMeshes)
         {
             int refId = r.ReadI32();
             if (refId == 0) return [];
@@ -687,7 +768,7 @@ namespace LbpArchiveToolkit.Utils
             var list = new List<PlanetDecorationInfo>(count);
             for (int i = 0; i < count; i++)
             {
-                var meshRef = ReadPRenderMeshRef(r, version, visitedRenderMeshes);
+                var (meshRef, editorColor) = ReadPRenderMeshRef(r, version, visitedRenderMeshes);
                 var offset = r.ReadM44();
                 int parentBone = r.ReadI32();
                 int parentTriVert = r.ReadI32();
@@ -704,6 +785,7 @@ namespace LbpArchiveToolkit.Utils
                 if (subVersion >= 0x16c) _ = r.ReadBool(); // isQuest
                 if (version >= 0x215) _ = r.ReadI32(); // playModeFrame
                 uint planGuid = version >= 0x25b ? r.ReadU32() : 0u;
+                if (branchId == 0x4431 && branchRev >= 0x7c) _ = r.ReadF32(); // zBias (Vita)
 
                 if (meshRef.HasValue)
                 {
@@ -718,20 +800,21 @@ namespace LbpArchiveToolkit.Utils
                         earthDecoration,
                         decorationScale,
                         reversed,
-                        planGuid));
+                        planGuid,
+                        editorColor));
                 }
             }
 
             return list;
         }
 
-        private static LbpResourceRef? ReadPRenderMeshRef(
+        private static (LbpResourceRef? MeshRef, int EditorColor) ReadPRenderMeshRef(
             LbpBinaryReader r,
             int version,
-            Dictionary<int, LbpResourceRef?> visited)
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visited)
         {
             int refId = r.ReadI32();
-            if (refId == 0) return null;
+            if (refId == 0) return (null, -1);
             if (visited.TryGetValue(refId, out var existing))
                 return existing;
 
@@ -749,10 +832,19 @@ namespace LbpArchiveToolkit.Utils
             _ = r.ReadF32(); // loopStart
             _ = r.ReadF32(); // loopEnd
 
+            int editorColor = -1;
             if (version > 0x31a)
-                _ = r.ReadI32(); // editorColor
+            {
+                editorColor = r.ReadI32(); // ARGB packed editorColor
+            }
             else
-                _ = r.ReadV4();
+            {
+                var c = r.ReadV4();
+                int rv = Math.Clamp((int)Math.Round(c.X * 255.0), 0, 255);
+                int g = Math.Clamp((int)Math.Round(c.Y * 255.0), 0, 255);
+                int b = Math.Clamp((int)Math.Round(c.Z * 255.0), 0, 255);
+                editorColor = (0xFF << 24) | (rv << 16) | (g << 8) | b;
+            }
 
             _ = r.ReadByte(); // castShadows
             _ = r.ReadBool(); // RTTEnable
@@ -765,8 +857,9 @@ namespace LbpArchiveToolkit.Utils
                 _ = r.ReadF32(); // parentDistanceSide
             }
 
-            visited[refId] = meshRef;
-            return meshRef;
+            var result = (meshRef, editorColor);
+            visited[refId] = result;
+            return result;
         }
 
         private static (List<PlanetRegionOverride> Overrides, LbpResourceRef? MeshRef) ReadPMaterialOverride(
@@ -807,6 +900,12 @@ namespace LbpArchiveToolkit.Utils
                 }
 
                 var meshRef = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeMesh);
+                if (subVersion >= 0x15f)
+                {
+                    _ = r.ReadI32(); // PMaterialOverride.color (LBP3)
+                    if (subVersion >= 0x191)
+                        _ = r.ReadByte(); // PMaterialOverride.brightness (LBP3)
+                }
                 return (overrides, meshRef);
             }
 
@@ -883,9 +982,19 @@ namespace LbpArchiveToolkit.Utils
                     };
 
                     if (r.ReadByte() != 0xAA) continue;
-                    int uid = r.ReadI32();
+                    int uid, parentRef;
+                    if (version < 0x27f)
+                    {
+                        parentRef = r.ReadI32();
+                        uid = r.ReadI32();
+                    }
+                    else
+                    {
+                        uid = r.ReadI32();
+                        parentRef = r.ReadI32();
+                    }
                     if (uid <= 0 || uid > 10_000_000) continue;
-                    if (r.ReadI32() != 0) continue; // parent == null
+                    if (parentRef != 0) continue; // parent == null
                     if (r.ReadI32() != 0) continue; // groupHead == null
                     if (r.ReadI32() != 0) continue; // oldEmitter == null
 
@@ -895,8 +1004,10 @@ namespace LbpArchiveToolkit.Utils
                     uint planGuid = 0;
                     if (version < 0x341)
                     {
-                        _ = r.ReadBool(); // isStamping
-                        planGuid = r.ReadU32();
+                        if (version > 0x21a)
+                            _ = r.ReadBool(); // isStamping
+                        if (version >= 0x254)
+                            planGuid = r.ReadU32();
                         if (version >= 0x2f2)
                             _ = r.ReadBool(); // hidden
                     }

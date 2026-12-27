@@ -43,14 +43,28 @@ namespace LbpArchiveToolkit.Utils
             float UvScaleX = 1.0f,
             float UvScaleY = 1.0f,
             LbpMaterialData? MaterialData = null,
-            DecodedStickerImage? SpecularTexture = null);
+            DecodedStickerImage? SpecularTexture = null,
+            DecodedStickerImage? NormalTexture = null,
+            DecodedStickerImage? OpacityTexture = null,
+            DecodedStickerImage? EmissiveTexture = null,
+            IReadOnlyDictionary<int, DecodedStickerImage>? DiffuseGraphTextures = null,
+            DecodedStickerImage? PreBakedDiffuse = null,
+            DecodedStickerImage? ReflectTexture = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
             Point3D BoundsCenter,
             double BoundsRadius,
             LbpMeshBone[] Bones,
-            IReadOnlyList<Matrix3D>? BoneLocalPoses = null);
+            IReadOnlyList<Matrix3D>? BoneLocalPoses = null,
+            System.Windows.Rect? DecalUvBounds = null);
+
+        public static System.Windows.Rect GetEffectiveDecalUvBounds(LoadedLbpMeshAsset asset)
+        {
+            if (asset.DecalUvBounds is { IsEmpty: false } b && b.Width > 1e-4 && b.Height > 1e-4)
+                return b;
+            return new System.Windows.Rect(0, 0, 1, 1);
+        }
 
         /// <summary>
         /// Maps built-in LBP1 <c>cloth_earth.mol</c> (GUID 10173) default layer material GUIDs
@@ -65,6 +79,29 @@ namespace LbpArchiveToolkit.Utils
             15766u => PlanetLevelParser.EarthLayer4Region,
             _ => 0u
         };
+
+        private static async Task<DecodedStickerImage?> FetchDecodedTextureAsync(
+            LbpResourceRef? texRef,
+            LbpResourceRef? reuseRef,
+            DecodedStickerImage? reuseTex,
+            HttpClient client,
+            int preferredGame,
+            ConcurrentDictionary<string, DecodedStickerImage?>? textureMemo,
+            CancellationToken token)
+        {
+            if (!texRef.HasValue) return null;
+            string key = texRef.Value.DisplayKey;
+            if (reuseRef.HasValue && string.Equals(key, reuseRef.Value.DisplayKey, StringComparison.OrdinalIgnoreCase))
+                return reuseTex;
+            if (textureMemo != null && textureMemo.TryGetValue(key, out var cached))
+                return cached;
+
+            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
+                key, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+            var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
+            if (textureMemo != null) textureMemo[key] = decoded;
+            return decoded;
+        }
 
         public static async Task<LoadedLbpMeshAsset?> LoadStaticMeshAssetAsync(
             string staticMeshRefHex,
@@ -88,9 +125,18 @@ namespace LbpArchiveToolkit.Utils
 
                 var wpfGeom = meshData.BuildWpfMesh(prim);
                 if (wpfGeom == null) continue;
+                var uv1Geom = meshData.Uv1.Length == meshData.NumVerts
+                    ? meshData.BuildWpfMesh(prim, useUv1: true)
+                    : null;
 
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
+                DecodedStickerImage? normalTex = null;
+                DecodedStickerImage? opacityTex = null;
+                DecodedStickerImage? emissiveTex = null;
+                DecodedStickerImage? reflectTex = null;
+                Dictionary<int, DecodedStickerImage>? diffuseGraphTextures = null;
+                DecodedStickerImage? preBakedDiffuse = null;
                 LbpMaterialData? matData = null;
 
                 if (prim.MaterialRef.HasValue)
@@ -105,43 +151,35 @@ namespace LbpArchiveToolkit.Utils
                         byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
                             matKey, client, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
                         matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
+                        if (matData != null && prim.MaterialRef.Value.IsGuid)
+                            matData = ApplyKnownLbp1GlassFixup(matData, prim.MaterialRef.Value.Guid);
                         if (materialMemo != null) materialMemo[matKey] = matData;
                     }
 
                     var texRef = matData?.PrimaryTextureRef;
-                    if (texRef.HasValue)
+                    diffuseTex = await FetchDecodedTextureAsync(texRef, null, null, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    specularTex = await FetchDecodedTextureAsync(matData?.SpecularTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    normalTex = await FetchDecodedTextureAsync(matData?.NormalTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    opacityTex = await FetchDecodedTextureAsync(matData?.OpacityTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    emissiveTex = await FetchDecodedTextureAsync(matData?.EmissiveTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    if (matData?.HasComplexDiffuseGraph == true && matData.DiffuseTextureSlots.Length > 0)
                     {
-                        string texKey = texRef.Value.DisplayKey;
-                        if (textureMemo != null && textureMemo.TryGetValue(texKey, out var cachedTex))
-                            diffuseTex = cachedTex;
-                        else
+                        diffuseGraphTextures = new Dictionary<int, DecodedStickerImage>();
+                        foreach (int slot in matData.DiffuseTextureSlots)
                         {
-                            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
-                                texKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
-                            diffuseTex = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
-                            if (textureMemo != null) textureMemo[texKey] = diffuseTex;
+                            var slotTex = await FetchDecodedTextureAsync(matData.Textures[slot], texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                            if (slotTex.HasValue)
+                                diffuseGraphTextures[slot] = slotTex.Value;
                         }
-                    }
-
-                    var specRef = matData?.SpecularTextureRef;
-                    if (specRef.HasValue)
-                    {
-                        string specKey = specRef.Value.DisplayKey;
-                        if (texRef.HasValue && string.Equals(specKey, texRef.Value.DisplayKey, StringComparison.OrdinalIgnoreCase))
-                            specularTex = diffuseTex;
-                        else if (textureMemo != null && textureMemo.TryGetValue(specKey, out var cachedSpec))
-                            specularTex = cachedSpec;
-                        else
+                        if (!matData.HasUvAnimation && diffuseGraphTextures.Count > 0)
                         {
-                            byte[]? specBytes = await AssetDownloader.FetchResourceBytesAsync(
-                                specKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
-                            specularTex = specBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(specBytes) : null;
-                            if (textureMemo != null) textureMemo[specKey] = specularTex;
+                            preBakedDiffuse = matData.TryBakeDiffuse(diffuseGraphTextures, editorColorArgb: -1, maxBakeDim: 512);
                         }
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, null, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, uv1Geom, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex));
             }
 
             if (loadedPrimitives.Count == 0) return null;
@@ -157,7 +195,8 @@ namespace LbpArchiveToolkit.Utils
             ConcurrentDictionary<string, LbpMaterialData?>? materialMemo = null,
             IReadOnlyDictionary<uint, PlanetRegionOverride>? regionOverrides = null,
             bool applySkinning = false,
-            IReadOnlyList<Matrix3D>? boneLocalPoses = null)
+            IReadOnlyList<Matrix3D>? boneLocalPoses = null,
+            bool preBakeDiffuse = true)
         {
             byte[]? meshBytes = await AssetDownloader.FetchResourceBytesAsync(
                 meshRefHex, client, preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
@@ -185,6 +224,12 @@ namespace LbpArchiveToolkit.Utils
 
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
+                DecodedStickerImage? normalTex = null;
+                DecodedStickerImage? opacityTex = null;
+                DecodedStickerImage? emissiveTex = null;
+                DecodedStickerImage? reflectTex = null;
+                Dictionary<int, DecodedStickerImage>? diffuseGraphTextures = null;
+                DecodedStickerImage? preBakedDiffuse = null;
                 LbpMaterialData? matData = null;
                 LbpResourceRef? effectiveMatRef = prim.MaterialRef;
                 float uvScaleX = 1.0f;
@@ -218,53 +263,39 @@ namespace LbpArchiveToolkit.Utils
                         byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
                             matKey, client, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
                         matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
+                        if (matData != null && effectiveMatRef.Value.IsGuid)
+                            matData = ApplyKnownLbp1GlassFixup(matData, effectiveMatRef.Value.Guid);
                         if (materialMemo != null) materialMemo[matKey] = matData;
                     }
 
                     var texRef = matData?.PrimaryTextureRef;
-                    if (texRef.HasValue)
+                    diffuseTex = await FetchDecodedTextureAsync(texRef, null, null, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    specularTex = await FetchDecodedTextureAsync(matData?.SpecularTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    normalTex = await FetchDecodedTextureAsync(matData?.NormalTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    opacityTex = await FetchDecodedTextureAsync(matData?.OpacityTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    emissiveTex = await FetchDecodedTextureAsync(matData?.EmissiveTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    if (matData?.HasComplexDiffuseGraph == true && matData.DiffuseTextureSlots.Length > 0)
                     {
-                        string texKey = texRef.Value.DisplayKey;
-                        if (textureMemo != null && textureMemo.TryGetValue(texKey, out var cachedTex))
+                        diffuseGraphTextures = new Dictionary<int, DecodedStickerImage>();
+                        foreach (int slot in matData.DiffuseTextureSlots)
                         {
-                            diffuseTex = cachedTex;
+                            var slotTex = await FetchDecodedTextureAsync(matData.Textures[slot], texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                            if (slotTex.HasValue)
+                                diffuseGraphTextures[slot] = slotTex.Value;
                         }
-                        else
+                        if (preBakeDiffuse && !matData.HasUvAnimation && diffuseGraphTextures.Count > 0)
                         {
-                            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
-                                texKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
-                            diffuseTex = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
-                            if (textureMemo != null) textureMemo[texKey] = diffuseTex;
-                        }
-                    }
-
-                    var specRef = matData?.SpecularTextureRef;
-                    if (specRef.HasValue)
-                    {
-                        string specKey = specRef.Value.DisplayKey;
-                        if (texRef.HasValue && string.Equals(specKey, texRef.Value.DisplayKey, StringComparison.OrdinalIgnoreCase))
-                        {
-                            specularTex = diffuseTex;
-                        }
-                        else if (textureMemo != null && textureMemo.TryGetValue(specKey, out var cachedSpec))
-                        {
-                            specularTex = cachedSpec;
-                        }
-                        else
-                        {
-                            byte[]? specBytes = await AssetDownloader.FetchResourceBytesAsync(
-                                specKey, client, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
-                            specularTex = specBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(specBytes) : null;
-                            if (textureMemo != null) textureMemo[specKey] = specularTex;
+                            preBakedDiffuse = matData.TryBakeDiffuse(diffuseGraphTextures, editorColorArgb: -1, maxBakeDim: 512);
                         }
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex));
             }
 
             if (loadedPrimitives.Count == 0) return null;
-            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses);
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds);
         }
 
         /// <summary>
@@ -389,9 +420,14 @@ namespace LbpArchiveToolkit.Utils
             var group = new Model3DGroup();
             double scale = targetRadius / Math.Max(1e-5, earthAsset.BoundsRadius);
 
+            var uvBounds = GetEffectiveDecalUvBounds(earthAsset);
+            bool isMultiTileAtlas = uvBounds.Left < -0.01 || uvBounds.Top < -0.01 || uvBounds.Right > 1.01 || uvBounds.Bottom > 1.01;
+            double invW = 1.0 / uvBounds.Width;
+            double invH = 1.0 / uvBounds.Height;
+
             var ib = new ImageBrush(stickerAtlas)
             {
-                TileMode = TileMode.Tile,
+                TileMode = isMultiTileAtlas ? TileMode.None : TileMode.Tile,
                 ViewportUnits = BrushMappingMode.Absolute,
                 Viewport = new System.Windows.Rect(0, 0, 1, 1)
             };
@@ -411,7 +447,12 @@ namespace LbpArchiveToolkit.Utils
                     lifted.Positions.Add(p + n * normalLiftWorldUnits);
                     lifted.Normals.Add(n);
                     if (i < src.TextureCoordinates.Count)
-                        lifted.TextureCoordinates.Add(src.TextureCoordinates[i]);
+                    {
+                        var tc = src.TextureCoordinates[i];
+                        lifted.TextureCoordinates.Add(isMultiTileAtlas
+                            ? new System.Windows.Point((tc.X - uvBounds.Left) * invW, (tc.Y - uvBounds.Top) * invH)
+                            : tc);
+                    }
                 }
                 lifted.TriangleIndices = src.TriangleIndices.Clone();
                 lifted.Freeze();
@@ -554,10 +595,66 @@ namespace LbpArchiveToolkit.Utils
         }
 
         /// <summary>
+        /// Applies the hardcoded LBP1 glass material alphaLayer/alphaMode fixup from cwlib-gl SceneExporter.
+        /// </summary>
+        internal static LbpMaterialData ApplyKnownLbp1GlassFixup(LbpMaterialData mat, uint guid)
+        {
+            if (guid is 0x5407u or 0x2a32u or 0x436fu or 0x665fu or 0x2a35u or 0x10775u or 0x10c2cu)
+            {
+                if (mat.AlphaLayer != 0xC0 || mat.AlphaMode != 4)
+                {
+                    return new LbpMaterialData
+                    {
+                        Flags = mat.Flags,
+                        AlphaTestLevel = mat.AlphaTestLevel,
+                        AlphaLayer = 0xC0,
+                        AlphaMode = 4,
+                        BumpLevel = mat.BumpLevel,
+                        CosinePower = mat.CosinePower,
+                        ReflectionBlur = mat.ReflectionBlur,
+                        RefractiveIndex = mat.RefractiveIndex,
+                        FresnelFalloffPower = mat.FresnelFalloffPower,
+                        FresnelMultiplier = mat.FresnelMultiplier,
+                        FresnelOffset = mat.FresnelOffset,
+                        FresnelShift = mat.FresnelShift,
+                        HasOpacityPort = mat.HasOpacityPort,
+                        HasSpecularPort = mat.HasSpecularPort,
+                        HasBumpPort = mat.HasBumpPort,
+                        HasSelfIlluminationPort = mat.HasSelfIlluminationPort,
+                        HasRimLightPort = mat.HasRimLightPort,
+                        HasReflectPort = mat.HasReflectPort,
+                        DiffuseTextureSlot = mat.DiffuseTextureSlot,
+                        OpacityTextureSlot = mat.OpacityTextureSlot,
+                        SpecularTextureSlot = mat.SpecularTextureSlot,
+                        NormalTextureSlot = mat.NormalTextureSlot,
+                        SelfIlluminationTextureSlot = mat.SelfIlluminationTextureSlot,
+                        ReflectTextureSlot = mat.ReflectTextureSlot,
+                        DiffuseColorTint = mat.DiffuseColorTint,
+                        UsesThingColor = mat.UsesThingColor,
+                        GraphNodes = mat.GraphNodes,
+                        GraphWires = mat.GraphWires,
+                        DiffuseOutputBox = mat.DiffuseOutputBox,
+                        HasComplexDiffuseGraph = mat.HasComplexDiffuseGraph,
+                        DiffuseTextureSlots = mat.DiffuseTextureSlots,
+                        Textures = mat.Textures,
+                        WrapS = mat.WrapS,
+                        WrapT = mat.WrapT,
+                        TextureBoxes = mat.TextureBoxes,
+                        ColorAnimations = mat.ColorAnimations,
+                        IsDiffuseColorAnimated = mat.IsDiffuseColorAnimated,
+                        IsEmissiveColorAnimated = mat.IsEmissiveColorAnimated,
+                        ParameterAnimations = mat.ParameterAnimations
+                    };
+                }
+            }
+            return mat;
+        }
+
+        /// <summary>
         /// Builds the placement matrix for a decoration mesh in earth2's root-locator coordinate space.
         /// Uses <paramref name="offset"/> directly on the decoration's bind-pose vertices (without the
-        /// decoration's own <c>InvSkinPoseMatrix</c>) and transforms from <c>boneThings[parentBone]</c>
-        /// local space into earth2's root space via <paramref name="parentBoneLocalPose"/>.
+        /// decoration's own <c>SkinPoseMatrix</c>/<c>InvSkinPoseMatrix</c>) and transforms from
+        /// <c>boneThings[parentBone]</c> local space into earth2's root space via <paramref name="parentBoneLocalPose"/>.
         /// </summary>
         public static Matrix3D BuildDecorationMatrix(
             LoadedLbpMeshAsset asset,

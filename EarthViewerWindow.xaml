@@ -124,11 +124,37 @@
                                         <ColumnDefinition Width="8"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Ellipse Grid.Column="0" Width="40" Height="40" Stroke="{DynamicResource BorderSubtle}" StrokeThickness="1.5">
-                                        <Ellipse.Fill>
-                                            <ImageBrush ImageSource="{Binding IconSource}" Stretch="UniformToFill"/>
-                                        </Ellipse.Fill>
-                                    </Ellipse>
+                                    <Grid Grid.Column="0" Width="40" Height="40" RenderTransformOrigin="0.5,0.5">
+                                        <Grid.Style>
+                                            <Style TargetType="Grid">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Level.IsSubLevel}" Value="True">
+                                                        <Setter Property="RenderTransform">
+                                                            <Setter.Value>
+                                                                <ScaleTransform ScaleX="0.85" ScaleY="0.85"/>
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Grid.Style>
+                                        <Ellipse Width="40" Height="40" Stroke="{DynamicResource BorderSubtle}" StrokeThickness="1.5">
+                                            <Ellipse.Fill>
+                                                <MultiBinding Converter="{StaticResource IconToBrush}">
+                                                    <Binding Path="IconSource"/>
+                                                    <Binding Path="Level.IsLocked"/>
+                                                </MultiBinding>
+                                            </Ellipse.Fill>
+                                        </Ellipse>
+                                        <Path Visibility="{Binding Level.IsLocked, Converter={StaticResource BoolToVis}}"
+                                              Data="M9 11V7c0-2.76 2.24-5 5-5s5 2.24 5 5v4h1a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2H8a2 2 0 0 1 -2 -2V13a2 2 0 0 1 2 -2h1zm2 0h6V7a3 3 0 0 0 -6 0v4z"
+                                              Fill="{DynamicResource FgPrimary}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              Stretch="Uniform" Width="14" Height="18">
+                                            <Path.Effect>
+                                                <DropShadowEffect BlurRadius="3" ShadowDepth="1" Opacity="0.9" Color="Black" Direction="270"/>
+                                            </Path.Effect>
+                                        </Path>
+                                    </Grid>
                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                         <TextBlock Text="{Binding Level.LevelName}" FontWeight="Bold" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource FgPrimary}"/>
                                         <TextBlock FontSize="10" Foreground="{DynamicResource FgSecondary}" Margin="0,2,0,0">
@@ -177,7 +203,11 @@
                         </Ellipse.Fill>
                     </Ellipse>
 
-                    <!-- Native WPF 3D Viewport (zero external dependencies) -->
+                    <!-- Direct3D 11 Hardware Viewport (D3DImage shared surface, zero airspace issues, 4x MSAA + HLSL shaders) -->
+                    <Image x:Name="d3dViewportImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"
+                           RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+
+                    <!-- Native WPF 3D Viewport (runtime fallback if D3D11/D3D9Ex interop is unavailable) -->
                     <Viewport3D x:Name="earthViewport" ClipToBounds="True">
                         <Viewport3D.Camera>
                             <PerspectiveCamera x:Name="earthCamera" FieldOfView="42" NearPlaneDistance="0.1" FarPlaneDistance="200"/>

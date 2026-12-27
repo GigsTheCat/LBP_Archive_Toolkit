@@ -15,7 +15,8 @@ namespace LbpArchiveToolkit.Utils
         int EarthDecoration,
         float DecorationScale,
         bool Reversed,
-        uint PlanGuid);
+        uint PlanGuid,
+        int EditorColor = -1);
 
     /// <summary>
     /// Extracts 3D Decoration records from a decompressed LBP planet (.LVL) resource container.

@@ -1,4 +1,5 @@
 using LbpArchiveToolkit.Models;
+using LbpArchiveToolkit.Rendering;
 using LbpArchiveToolkit.Utils;
 using LbpArchiveToolkit.ViewModels;
 using System;
@@ -65,11 +66,22 @@ namespace LbpArchiveToolkit
         private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _decorAnimatedMaterials = [];
         private readonly List<LbpCommonMeshes.AnimatedMaterialBinding> _backdropAnimatedMaterials = [];
         private MatrixTransform3D? _backdropCameraTransform;
+        private MatrixTransform3D? _moonCameraTransform;
         private readonly MatrixTransform3D _lightsCameraTransform = new(Matrix3D.Identity);
+
+        private EarthD3D11Renderer? _d3dRenderer;
+        private bool _useD3D11;
+        private readonly Dictionary<EarthSlotItem, EarthD3D11Renderer.BadgeHitHandle> _d3dSlotHandles = new();
+        private EarthD3D11Renderer.BadgeHitHandle? _d3dHoveredBadge;
+        private EarthD3D11Renderer.BadgeHitHandle? _d3dSelectedBadge;
+        private BitmapSource? _lastProceduralPlanetBitmap;
+        private bool _d3dNeedsResize = true;
 
         public EarthViewerWindow(string creatorHandle, IViewService viewService)
         {
             InitializeComponent();
+
+            TryInitializeD3D11();
 
             _viewModel = new EarthViewerViewModel(creatorHandle, viewService);
             _viewModel.PositionsInvalidated += RebuildBadges;
@@ -89,13 +101,59 @@ namespace LbpArchiveToolkit
             lightsVisual.Transform = _lightsCameraTransform;
             BuildStarfield();
             BuildGlobe(creatorHandle);
+            ApplyPlanetLighting();
             ApplyCamera();
 
             Loaded += async (_, _) =>
             {
+                EnsureD3D11Size();
                 CompositionTarget.Rendering += OnRendering;
                 await _viewModel.LoadAsync();
             };
+        }
+
+        private void TryInitializeD3D11()
+        {
+            try
+            {
+                _d3dRenderer = new EarthD3D11Renderer();
+                d3dViewportImage.Source = _d3dRenderer.SurfaceImage;
+                d3dViewportImage.Visibility = Visibility.Visible;
+                earthViewport.Visibility = Visibility.Collapsed;
+                atmosphereHalo.Visibility = Visibility.Collapsed;
+                _useD3D11 = true;
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("EarthViewerWindow.TryInitializeD3D11 (falling back to WPF Viewport3D)", ex);
+                _d3dRenderer?.Dispose();
+                _d3dRenderer = null;
+                _useD3D11 = false;
+                d3dViewportImage.Visibility = Visibility.Collapsed;
+                earthViewport.Visibility = Visibility.Visible;
+                atmosphereHalo.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void EnsureD3D11Size()
+        {
+            if (!_useD3D11 || _d3dRenderer == null) return;
+            double w = viewportHost.ActualWidth;
+            double h = viewportHost.ActualHeight;
+            if (w <= 0 || h <= 0) return;
+
+            double dpiX = 1.0, dpiY = 1.0;
+            var ps = PresentationSource.FromVisual(this);
+            if (ps?.CompositionTarget != null)
+            {
+                dpiX = Math.Max(1.0, ps.CompositionTarget.TransformToDevice.M11);
+                dpiY = Math.Max(1.0, ps.CompositionTarget.TransformToDevice.M22);
+            }
+
+            int pxW = Math.Max(64, (int)Math.Round(w * dpiX));
+            int pxH = Math.Max(64, (int)Math.Round(h * dpiY));
+            _d3dRenderer.EnsureSize(pxW, pxH);
+            _d3dNeedsResize = false;
         }
 
         private void BuildStarfield()
@@ -160,6 +218,7 @@ namespace LbpArchiveToolkit
             if (!_viewModel.ShowAvatar || _viewModel.CreatorAvatarSource == null)
             {
                 polaroidVisual.Content = null;
+                _d3dRenderer?.SetPolaroid(null, default, default, default, default, 0, 0, 0, 0, 0);
                 return;
             }
 
@@ -199,29 +258,37 @@ namespace LbpArchiveToolkit
             var right = baseRight * cosT + baseUp * sinT;
             var up = -baseRight * sinT + baseUp * cosT;
 
-            const double frameHalfW = 0.42;
-            const double frameHalfH = 0.44;
-            const double frameHalfThick = 0.012;
-            const double photoHalf = 0.34;
+            const double frameHalfW = 0.38;
+            const double frameHalfH = 0.415;
+            const double frameHalfThick = 0.010;
+            const double photoHalf = 0.335;
             // Shift the photo slightly upward inside the frame for the classic thicker polaroid bottom chin.
-            const double photoOffsetY = 0.025;
+            const double photoOffsetY = 0.030;
 
-            double centerDist = surfaceRadius + 0.04 + frameHalfThick;
+            double centerDist = surfaceRadius + 0.14 + frameHalfThick;
             var cardCenter = new Point3D(frontNormal.X * centerDist, frontNormal.Y * centerDist, frontNormal.Z * centerDist);
+            ImageSource avatarImg = CenterCropSquare(_viewModel.CreatorAvatarSource);
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetPolaroid(
+                    avatarImg, cardCenter, frontNormal, right, up,
+                    frameHalfW, frameHalfH, frameHalfThick, photoHalf, photoOffsetY);
+                return;
+            }
 
             var group = new Model3DGroup();
 
-            // Warm taupe-brown polaroid matte frame slab (front, back, and edges).
+            // Light taupe-gray polaroid matte frame slab (front, back, and edges) matching LBP2.
             var frameMat = new MaterialGroup();
-            frameMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(0x7B, 0x62, 0x56))));
-            frameMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(0x22, 0x1A, 0x16))));
+            frameMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(0xC2, 0xBD, 0xC8))));
+            frameMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(0x28, 0x25, 0x2A))));
             frameMat.Freeze();
             var frameMesh = EarthGeometryHelper.BuildOrientedSlab(
                 cardCenter, frontNormal, right, up, frameHalfW, frameHalfH, frameHalfThick);
             group.Children.Add(new GeometryModel3D(frameMesh, frameMat));
 
             // Center-cropped square avatar image matching how creator avatars are centered across the app.
-            ImageSource avatarImg = CenterCropSquare(_viewModel.CreatorAvatarSource);
             var photoBrush = new ImageBrush(avatarImg)
             {
                 Stretch = Stretch.UniformToFill,
@@ -270,6 +337,7 @@ namespace LbpArchiveToolkit
         private void ApplyPlanetLighting()
         {
             var settings = _viewModel.UsePlanetLighting ? _viewModel.PlanetBackdrop?.MainSettings : null;
+            _d3dRenderer?.SetLighting(settings);
             var group = new Model3DGroup();
 
             if (settings == null)
@@ -348,6 +416,14 @@ namespace LbpArchiveToolkit
         private void BuildGlobe(string seedKey)
         {
             var data = EarthTextureGenerator.GeneratePlanetTexture(seedKey, width: 768, height: 384);
+            _lastProceduralPlanetBitmap = data;
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetGlobeProcedural(data, GlobeRadius);
+                return;
+            }
+
             var meshData = EarthGeometryHelper.BuildSphereMeshData(GlobeRadius, lonSegments: 72, latSegments: 36);
 
             var mesh = new MeshGeometry3D
@@ -383,7 +459,15 @@ namespace LbpArchiveToolkit
             if (!_viewModel.ShowBackground || assets.Count == 0)
             {
                 backdropVisual.Content = null;
+                _d3dRenderer?.SetBackdropAssets([]);
                 starfieldCanvas.Opacity = 1.0;
+                return;
+            }
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetBackdropAssets(assets);
+                starfieldCanvas.Opacity = 0.2;
                 return;
             }
 
@@ -463,11 +547,31 @@ namespace LbpArchiveToolkit
             _lightsCameraTransform.Matrix = basis;
             if (_backdropCameraTransform != null)
                 _backdropCameraTransform.Matrix = basis;
+            if (_moonCameraTransform != null)
+                _moonCameraTransform.Matrix = basis;
         }
 
         private void RebuildGlobeModel()
         {
             _globeAnimatedMaterials.Clear();
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                if (_viewModel.ShowLayers && _viewModel.RealEarthAsset != null)
+                {
+                    _d3dRenderer.SetGlobeAsset(_viewModel.RealEarthAsset, GlobeRadius);
+                }
+                else if (_lastProceduralPlanetBitmap != null)
+                {
+                    _d3dRenderer.SetGlobeProcedural(_lastProceduralPlanetBitmap, GlobeRadius);
+                }
+
+                RebuildStickerOverlay();
+                RebuildDecorations();
+                RebuildPolaroid();
+                RebuildBadges();
+                return;
+            }
+
             if (_viewModel.ShowLayers && _viewModel.RealEarthAsset != null)
             {
                 globeVisual.Content = LbpCommonMeshes.BuildModelGroup(
@@ -495,6 +599,13 @@ namespace LbpArchiveToolkit
                 _viewModel.StickerOverlayBitmap == null)
             {
                 earthStickersVisual.Content = null;
+                _d3dRenderer?.SetStickerOverlay(null);
+                return;
+            }
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetStickerOverlay(_viewModel.StickerOverlayBitmap);
                 return;
             }
 
@@ -511,19 +622,28 @@ namespace LbpArchiveToolkit
             if (!_viewModel.ShowMoon || _viewModel.RealMoonAsset == null)
             {
                 moonVisual.Content = null;
+                _d3dRenderer?.SetMoonAsset(null);
+                return;
+            }
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50);
                 return;
             }
 
             var moonModel = LbpCommonMeshes.BuildModelGroup(
                 _viewModel.RealMoonAsset,
-                targetRadius: 0.62,
+                targetRadius: 0.50,
                 Color.FromRgb(180, 186, 198),
                 animatedBindings: _moonAnimatedMaterials);
             var wrapper = new Model3DGroup
             {
-                Transform = new TranslateTransform3D(2.95, 0.75, -1.15)
+                Transform = new TranslateTransform3D(1.52, 0.56, -1.95)
             };
             wrapper.Children.Add(moonModel);
+            _moonCameraTransform = new MatrixTransform3D(_lightsCameraTransform.Matrix);
+            moonVisual.Transform = _moonCameraTransform;
             moonVisual.Content = wrapper;
         }
 
@@ -533,6 +653,17 @@ namespace LbpArchiveToolkit
             if (!_viewModel.ShowDecorations || _viewModel.LoadedDecorations.Count == 0)
             {
                 decorationsVisual.Content = null;
+                _d3dRenderer?.SetDecorations([], null, false, GlobeRadius);
+                return;
+            }
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.SetDecorations(
+                    _viewModel.LoadedDecorations,
+                    _viewModel.RealEarthAsset,
+                    _viewModel.ShowLayers,
+                    GlobeRadius);
                 return;
             }
 
@@ -601,6 +732,12 @@ namespace LbpArchiveToolkit
 
         private void OnPlanetTextureUpdated(System.Windows.Media.Imaging.BitmapSource bitmap)
         {
+            _lastProceduralPlanetBitmap = bitmap;
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dRenderer.UpdateProceduralGlobeTexture(bitmap);
+                return;
+            }
             if (_globeDiffuseMaterial == null) return;
             var brush = new ImageBrush(bitmap)
             {
@@ -633,6 +770,31 @@ namespace LbpArchiveToolkit
                 GlobeRadius,
                 surfaceSampler,
                 _viewModel.ShowPins);
+
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                _d3dSlotHandles.Clear();
+                _d3dHoveredBadge = null;
+                _d3dSelectedBadge = null;
+
+                var handles = _d3dRenderer.SetBadges(
+                    resolved,
+                    _viewModel.ShowPins,
+                    _viewModel.UseAuthenticBadges,
+                    _viewModel.LevelBadgeAsset,
+                    _viewModel.AdventureBadgeAsset,
+                    GetBadgeFrameColor,
+                    _viewModel.SelectedSlot);
+
+                foreach (var h in handles)
+                {
+                    _slotNormals[h.Slot] = h.UnitNormal;
+                    _d3dSlotHandles[h.Slot] = h;
+                    if (_viewModel.SelectedSlot == h.Slot)
+                        _d3dSelectedBadge = h;
+                }
+                return;
+            }
 
             var stalkMaterial = new DiffuseMaterial(new SolidColorBrush(Color.FromArgb(220, 210, 224, 248)));
             stalkMaterial.Freeze();
@@ -766,6 +928,13 @@ namespace LbpArchiveToolkit
 
         private void OnSlotIconUpdated(EarthSlotItem slot)
         {
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                if (_d3dSlotHandles.TryGetValue(slot, out var handle))
+                    _d3dRenderer.UpdateBadgeIcon(handle);
+                return;
+            }
+
             if (!_slotVisuals.TryGetValue(slot, out var refs)) return;
 
             var brush = CreateFaceBrush(slot, refs.BaseFrameColor);
@@ -775,6 +944,27 @@ namespace LbpArchiveToolkit
 
         private void OnViewModelSelectionChanged(EarthSlotItem? slot)
         {
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                if (_d3dSelectedBadge != null)
+                {
+                    _d3dRenderer.ApplyBadgeHighlight(_d3dSelectedBadge, isSelected: false, isHovered: _d3dHoveredBadge == _d3dSelectedBadge);
+                    _d3dSelectedBadge = null;
+                }
+
+                if (slot != null && _d3dSlotHandles.TryGetValue(slot, out var handle))
+                {
+                    _d3dSelectedBadge = handle;
+                    _d3dRenderer.ApplyBadgeHighlight(handle, isSelected: true, isHovered: _d3dHoveredBadge == handle);
+
+                    if (!_suppressAutoFocusOnce && !_isDragging)
+                        FocusOnNormal(handle.UnitNormal);
+                }
+
+                _suppressAutoFocusOnce = false;
+                return;
+            }
+
             if (_selectedBadge != null)
             {
                 ApplyBadgeHighlight(_selectedBadge, isSelected: false, isHovered: _hoveredBadge == _selectedBadge);
@@ -824,6 +1014,15 @@ namespace LbpArchiveToolkit
 
         private static Brush CreateFaceBrush(EarthSlotItem slot, Color fallbackColor)
         {
+            if (slot.Level.IsLocked)
+            {
+                var lockedBmp = LbpArchiveToolkit.Rendering.EarthD3D11Renderer.CreateBadgeIconBitmap(
+                    slot.IconSource as ImageSource, isLocked: true, fallbackColor);
+                var lockedBrush = new ImageBrush(lockedBmp) { Stretch = Stretch.UniformToFill };
+                lockedBrush.Freeze();
+                return lockedBrush;
+            }
+
             if (slot.IconSource is ImageSource img)
             {
                 var ib = new ImageBrush(img) { Stretch = Stretch.UniformToFill };
@@ -838,6 +1037,15 @@ namespace LbpArchiveToolkit
 
         private static Brush CreateFaceEmissiveBrush(EarthSlotItem slot)
         {
+            if (slot.Level.IsLocked)
+            {
+                var lockedBmp = LbpArchiveToolkit.Rendering.EarthD3D11Renderer.CreateBadgeIconBitmap(
+                    slot.IconSource as ImageSource, isLocked: true, Color.FromRgb(42, 50, 72));
+                var lockedBrush = new ImageBrush(lockedBmp) { Stretch = Stretch.UniformToFill, Opacity = 0.42 };
+                lockedBrush.Freeze();
+                return lockedBrush;
+            }
+
             if (slot.IconSource is ImageSource img)
             {
                 var ib = new ImageBrush(img) { Stretch = Stretch.UniformToFill, Opacity = 0.42 };
@@ -915,7 +1123,41 @@ namespace LbpArchiveToolkit
                 ApplyCamera();
             }
 
-            UpdateAnimatedMaterials(now);
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                if (_d3dNeedsResize)
+                    EnsureD3D11Size();
+                try
+                {
+                    _d3dRenderer.Render(
+                        earthCamera.Position,
+                        earthCamera.LookDirection,
+                        earthCamera.UpDirection,
+                        earthCamera.FieldOfView,
+                        earthCamera.NearPlaneDistance,
+                        earthCamera.FarPlaneDistance,
+                        now);
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log("EarthViewerWindow.D3D11Render (falling back to WPF Viewport3D)", ex);
+                    _d3dRenderer.Dispose();
+                    _d3dRenderer = null;
+                    _useD3D11 = false;
+                    d3dViewportImage.Visibility = Visibility.Collapsed;
+                    earthViewport.Visibility = Visibility.Visible;
+                    atmosphereHalo.Visibility = Visibility.Visible;
+                    BuildGlobe(_viewModel.CreatorHandle);
+                    RebuildGlobeModel();
+                    RebuildMoonModel();
+                    RebuildBackdropModel();
+                    ApplyPlanetLighting();
+                }
+            }
+            else
+            {
+                UpdateAnimatedMaterials(now);
+            }
         }
 
         private void UpdateAnimatedMaterials(double timeSeconds)
@@ -1014,6 +1256,46 @@ namespace LbpArchiveToolkit
                 return;
             }
 
+            if (_useD3D11 && _d3dRenderer != null)
+            {
+                var hit = _d3dRenderer.HitTestBadge(
+                    pos,
+                    viewportHost.ActualWidth,
+                    viewportHost.ActualHeight,
+                    earthCamera.Position,
+                    earthCamera.LookDirection,
+                    earthCamera.UpDirection,
+                    earthCamera.FieldOfView);
+
+                if (!ReferenceEquals(hit, _d3dHoveredBadge))
+                {
+                    if (_d3dHoveredBadge != null)
+                        _d3dRenderer.ApplyBadgeHighlight(_d3dHoveredBadge, isSelected: _d3dSelectedBadge == _d3dHoveredBadge, isHovered: false);
+
+                    _d3dHoveredBadge = hit;
+
+                    if (_d3dHoveredBadge != null)
+                    {
+                        _d3dRenderer.ApplyBadgeHighlight(_d3dHoveredBadge, isSelected: _d3dSelectedBadge == _d3dHoveredBadge, isHovered: true);
+                        hoverTitle.Text = _d3dHoveredBadge.Slot.Level.LevelName ?? "Unnamed Level";
+                        hoverMeta.Text = $"{_d3dHoveredBadge.Slot.GameLabel} · {_d3dHoveredBadge.Slot.StatsSummary}";
+                        hoverTooltip.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        hoverTooltip.Visibility = Visibility.Collapsed;
+                    }
+                }
+
+                if (hit != null && hoverTooltip.Visibility == Visibility.Visible)
+                {
+                    double left = Math.Min(pos.X + 16, Math.Max(8, viewportHost.ActualWidth - 260));
+                    double top = Math.Min(pos.Y + 16, Math.Max(8, viewportHost.ActualHeight - 56));
+                    hoverTooltip.Margin = new Thickness(left, top, 0, 0);
+                }
+                return;
+            }
+
             var badge = HitTestBadge(pos);
             if (!ReferenceEquals(badge, _hoveredBadge))
             {
@@ -1054,6 +1336,28 @@ namespace LbpArchiveToolkit
             if (!_dragMoved)
             {
                 var pos = e.GetPosition(viewportHost);
+                if (_useD3D11 && _d3dRenderer != null)
+                {
+                    var hit = _d3dRenderer.HitTestBadge(
+                        pos,
+                        viewportHost.ActualWidth,
+                        viewportHost.ActualHeight,
+                        earthCamera.Position,
+                        earthCamera.LookDirection,
+                        earthCamera.UpDirection,
+                        earthCamera.FieldOfView);
+                    if (hit != null)
+                    {
+                        if (!ReferenceEquals(_viewModel.SelectedSlot, hit.Slot))
+                        {
+                            _suppressAutoFocusOnce = true;
+                            _viewModel.SelectedSlot = hit.Slot;
+                        }
+                        lstSlots.ScrollIntoView(hit.Slot);
+                    }
+                    return;
+                }
+
                 var badge = HitTestBadge(pos);
                 if (badge != null)
                 {
@@ -1069,6 +1373,11 @@ namespace LbpArchiveToolkit
 
         private void Viewport_MouseLeave(object sender, MouseEventArgs e)
         {
+            if (_useD3D11 && _d3dRenderer != null && _d3dHoveredBadge != null)
+            {
+                _d3dRenderer.ApplyBadgeHighlight(_d3dHoveredBadge, isSelected: _d3dSelectedBadge == _d3dHoveredBadge, isHovered: false);
+                _d3dHoveredBadge = null;
+            }
             if (_hoveredBadge != null)
             {
                 ApplyBadgeHighlight(_hoveredBadge, isSelected: _selectedBadge == _hoveredBadge, isHovered: false);
@@ -1087,6 +1396,7 @@ namespace LbpArchiveToolkit
         private void ViewportHost_SizeChanged(object sender, SizeChangedEventArgs e)
         {
             LayoutStarfield();
+            _d3dNeedsResize = true;
         }
 
         private void LstSlots_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -1121,6 +1431,8 @@ namespace LbpArchiveToolkit
             _viewModel.BackdropModelUpdated -= RebuildBackdropModel;
             _viewModel.SelectionChanged -= OnViewModelSelectionChanged;
             _viewModel.Cleanup();
+            _d3dRenderer?.Dispose();
+            _d3dRenderer = null;
             base.OnClosed(e);
         }
     }

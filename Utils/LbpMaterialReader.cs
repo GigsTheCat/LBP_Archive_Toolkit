@@ -34,6 +34,18 @@ namespace LbpArchiveToolkit.Utils
         }
     }
 
+    public enum LbpTextureWrap : byte
+    {
+        Wrap = 1,
+        Mirror = 2,
+        ClampToEdge = 3,
+        Border = 4,
+        Clamp = 5,
+        MirrorOnceClampToEdge = 6,
+        MirrorOnceBorder = 7,
+        MirrorOnceClamp = 8
+    }
+
     public sealed record MaterialTextureBoxInfo(
         int TextureUnit,
         int Channel,
@@ -42,11 +54,36 @@ namespace LbpArchiveToolkit.Utils
         float OffsetX,
         float OffsetY,
         MaterialParamAnim? Anim1,
-        MaterialParamAnim? Anim2)
+        MaterialParamAnim? Anim2,
+        int SubType = 0)
     {
         public bool HasUvAnimation =>
             (Anim1?.HasKeyframes == true) || (Anim2?.HasKeyframes == true);
     }
+
+    public sealed record MaterialGraphNode(
+        int Type,
+        int SubType,
+        int[] Params,
+        bool HasAnimation);
+
+    public sealed record MaterialGraphWire(
+        int BoxFrom,
+        int BoxTo,
+        byte PortFrom,
+        byte PortTo,
+        string Swizzle);
+
+    public readonly record struct MaterialUvTransformSample(
+        bool HasUv,
+        float ScaleX,
+        float ScaleY,
+        float OffsetX,
+        float OffsetY,
+        bool HasColor,
+        byte ColorR,
+        byte ColorG,
+        byte ColorB);
 
     public readonly record struct MaterialAnimSample(
         bool HasUv,
@@ -69,12 +106,32 @@ namespace LbpArchiveToolkit.Utils
     {
         private const int BoxTypeOutput = 0;
         private const int BoxTypeTextureSample = 1;
+        private const int BoxTypeThingColor = 2;
         private const int BoxTypeColor = 3;
+        private const int BoxTypeConstant = 4;
+        private const int BoxTypeConstant2 = 5;
+        private const int BoxTypeConstant3 = 6;
+        private const int BoxTypeConstant4 = 7;
+        private const int BoxTypeMultiplyAdd = 9;
+        private const int BoxTypeMultiply = 10;
+        private const int BoxTypeAdd = 11;
+        private const int BoxTypeMix = 12;
+        private const int BoxTypeMakeFloat2 = 13;
+        private const int BoxTypeMakeFloat3 = 14;
+        private const int BoxTypeMakeFloat4 = 15;
+        private const int BoxTypeBlend = 16;
+        private const int BoxTypeExponent = 19;
+        private const int BrdfPortDiffuse = 0;
         private const int BrdfPortOpacity = 1;
         private const int BrdfPortSpecular = 2;
+        private const int BrdfPortBump = 3;
         private const int BrdfPortSelfIllumination = 4;
+        private const int BrdfPortRimLight = 5;
         private const int BrdfPortReflect = 6;
+        private const int GfxFlagTwoSided = 0x1;
         private const int GfxFlagSpecular = 0x40;
+        private const int GfxFlagNormalMap = 0x80;
+        private const int GfxFlagAlphaClip = 0x800;
         private const double DefaultFramesPerSecond = 24.0;
 
         public int Flags { get; init; }
@@ -91,20 +148,107 @@ namespace LbpArchiveToolkit.Utils
         public float FresnelShift { get; init; }
         public bool HasOpacityPort { get; init; }
         public bool HasSpecularPort { get; init; }
+        public bool HasBumpPort { get; init; }
         public bool HasSelfIlluminationPort { get; init; }
+        public bool HasRimLightPort { get; init; }
         public bool HasReflectPort { get; init; }
+        public int DiffuseTextureSlot { get; init; } = -1;
+        public int OpacityTextureSlot { get; init; } = -1;
         public int SpecularTextureSlot { get; init; } = -1;
+        public int NormalTextureSlot { get; init; } = -1;
+        public int SelfIlluminationTextureSlot { get; init; } = -1;
+        public int ReflectTextureSlot { get; init; } = -1;
+        public PlanetColorRgba? DiffuseColorTint { get; init; }
+        public bool UsesThingColor { get; init; }
+        public MaterialGraphNode[] GraphNodes { get; init; } = [];
+        public MaterialGraphWire[] GraphWires { get; init; } = [];
+        public int DiffuseOutputBox { get; init; } = -1;
+        public bool HasComplexDiffuseGraph { get; init; }
+        public int[] DiffuseTextureSlots { get; init; } = [];
         public LbpResourceRef?[] Textures { get; init; } = new LbpResourceRef?[8];
+        public byte[] WrapS { get; init; } = [];
+        public byte[] WrapT { get; init; } = [];
         public List<MaterialTextureBoxInfo> TextureBoxes { get; init; } = [];
         public List<MaterialParamAnim> ColorAnimations { get; init; } = [];
+        public bool IsDiffuseColorAnimated { get; init; }
+        public bool IsEmissiveColorAnimated { get; init; }
         public List<MaterialParamAnim> ParameterAnimations { get; init; } = [];
 
+        public LbpTextureWrap GetWrapS(int slot) =>
+            slot >= 0 && slot < WrapS.Length && WrapS[slot] is >= 1 and <= 8
+                ? (LbpTextureWrap)WrapS[slot]
+                : LbpTextureWrap.Wrap;
+
+        public LbpTextureWrap GetWrapT(int slot) =>
+            slot >= 0 && slot < WrapT.Length && WrapT[slot] is >= 1 and <= 8
+                ? (LbpTextureWrap)WrapT[slot]
+                : LbpTextureWrap.Wrap;
+
+        public LbpTextureWrap PrimaryWrapS => GetWrapS(PrimaryTextureSlot);
+        public LbpTextureWrap PrimaryWrapT => GetWrapT(PrimaryTextureSlot);
+        public LbpTextureWrap OpacityWrapS => OpacityTextureSlot >= 0 ? GetWrapS(OpacityTextureSlot) : PrimaryWrapS;
+        public LbpTextureWrap OpacityWrapT => OpacityTextureSlot >= 0 ? GetWrapT(OpacityTextureSlot) : PrimaryWrapT;
+        public LbpTextureWrap EmissiveWrapS => SelfIlluminationTextureSlot >= 0 ? GetWrapS(SelfIlluminationTextureSlot) : PrimaryWrapS;
+        public LbpTextureWrap EmissiveWrapT => SelfIlluminationTextureSlot >= 0 ? GetWrapT(SelfIlluminationTextureSlot) : PrimaryWrapT;
+
+        public MaterialTextureBoxInfo? OpacityTextureBox =>
+            OpacityTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == OpacityTextureSlot) : null;
+
+        public MaterialTextureBoxInfo? OpacityAnimatedTextureBox =>
+            OpacityTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == OpacityTextureSlot && b.HasUvAnimation) : null;
+
+        public bool HasOpacityUvAnimation => OpacityAnimatedTextureBox != null;
+
+        public MaterialTextureBoxInfo? PrimaryTextureBox
+        {
+            get
+            {
+                int slot = PrimaryTextureSlot;
+                if (slot >= 0)
+                {
+                    var match = TextureBoxes.FirstOrDefault(b => b.TextureUnit == slot);
+                    if (match != null) return match;
+                }
+                return TextureBoxes.FirstOrDefault();
+            }
+        }
+
+        public bool IsTwoSided => (Flags & GfxFlagTwoSided) != 0;
+        public bool IsAlphaClip => (Flags & GfxFlagAlphaClip) != 0;
+        public bool IsGlass => AlphaLayer == 0xC0;
+        public bool IsAdditiveBlend => AlphaMode is 2 or 3;
+        public bool IsAdditiveNoAlpha => AlphaMode == 3;
+        public bool IsAlphaBlended => AlphaMode != 0 || IsGlass;
+        public bool UsesNormalMap => (Flags & GfxFlagNormalMap) != 0 || HasBumpPort;
+
         public LbpResourceRef? PrimaryTextureRef =>
-            Textures.FirstOrDefault(t => t.HasValue);
+            DiffuseTextureSlot >= 0 && DiffuseTextureSlot < Textures.Length && Textures[DiffuseTextureSlot].HasValue
+                ? Textures[DiffuseTextureSlot]
+                : Textures.FirstOrDefault(t => t.HasValue);
 
         public LbpResourceRef? SpecularTextureRef =>
             SpecularTextureSlot >= 0 && SpecularTextureSlot < Textures.Length
                 ? Textures[SpecularTextureSlot]
+                : null;
+
+        public LbpResourceRef? NormalTextureRef =>
+            NormalTextureSlot >= 0 && NormalTextureSlot < Textures.Length
+                ? Textures[NormalTextureSlot]
+                : null;
+
+        public LbpResourceRef? OpacityTextureRef =>
+            OpacityTextureSlot >= 0 && OpacityTextureSlot < Textures.Length
+                ? Textures[OpacityTextureSlot]
+                : null;
+
+        public LbpResourceRef? EmissiveTextureRef =>
+            SelfIlluminationTextureSlot >= 0 && SelfIlluminationTextureSlot < Textures.Length
+                ? Textures[SelfIlluminationTextureSlot]
+                : null;
+
+        public LbpResourceRef? ReflectTextureRef =>
+            ReflectTextureSlot >= 0 && ReflectTextureSlot < Textures.Length
+                ? Textures[ReflectTextureSlot]
                 : null;
 
         // Avoid turning matte NORMAL_MAP (0x80 | 0x40) fabrics/cardboard shiny by requiring
@@ -127,7 +271,8 @@ namespace LbpArchiveToolkit.Utils
                 return IsReflectiveOrGlassy ? 48.0 : 20.0;
 
             double fromBlur = IsReflectiveOrGlassy ? (1.0 - Math.Clamp(ReflectionBlur, 0f, 1f)) * 40.0 : 0.0;
-            return Math.Clamp(Math.Max(CosinePower * 1.1, 14.0 + fromBlur), 8.0, 96.0);
+            // Match cwlib GfxAssembler ENV.COSINE_POWER = material.cosinePower * 22.0f.
+            return Math.Clamp(Math.Max(CosinePower * 22.0, 14.0 + fromBlur), 8.0, 256.0);
         }
 
         public double ComputeSpecularIntensity()
@@ -151,7 +296,9 @@ namespace LbpArchiveToolkit.Utils
         }
 
         public int PrimaryTextureSlot =>
-            Array.FindIndex(Textures, t => t.HasValue);
+            DiffuseTextureSlot >= 0 && DiffuseTextureSlot < Textures.Length && Textures[DiffuseTextureSlot].HasValue
+                ? DiffuseTextureSlot
+                : Array.FindIndex(Textures, t => t.HasValue);
 
         public MaterialTextureBoxInfo? PrimaryAnimatedTextureBox
         {
@@ -229,8 +376,574 @@ namespace LbpArchiveToolkit.Utils
             return new MaterialAnimSample(hasUv, vx, vy, vw, vh, hasColor, cr, cg, cb);
         }
 
+        /// <summary>
+        /// Samples GPU UV scale/offset and emissive color pulse following cwlib's GfxAssembler.java
+        /// (<c>uv = (uv - anim.zw) * anim.xy</c> for subType 0, and 2x3 row-matrix for subType 1).
+        /// </summary>
+        public MaterialUvTransformSample SampleUvTransform(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var uvBox = PrimaryAnimatedTextureBox ?? PrimaryTextureBox;
+            int wrapSlot = uvBox?.TextureUnit ?? PrimaryTextureSlot;
+            var (hasUv, outSx, outSy, outOx, outOy) = SampleBoxUvTransform(
+                uvBox, GetWrapS(wrapSlot), GetWrapT(wrapSlot), timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            bool hasColor = false;
+            byte cr = 0, cg = 0, cb = 0;
+            var colorAnim = ColorAnimations.FirstOrDefault(a => a.HasKeyframes);
+            if (colorAnim != null)
+            {
+                double fps = colorAnim.Keys.Length <= 3 ? 2.5 : 30.0;
+                var sampled = colorAnim.Sample(timeSeconds * fps);
+                cr = ToByte(sampled.X);
+                cg = ToByte(sampled.Y);
+                cb = ToByte(sampled.Z);
+                hasColor = true;
+            }
+
+            return new MaterialUvTransformSample(hasUv, outSx, outSy, outOx, outOy, hasColor, cr, cg, cb);
+        }
+
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleOpacityUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var opBox = OpacityAnimatedTextureBox ?? OpacityTextureBox;
+            if (opBox != null)
+                return SampleBoxUvTransform(opBox, OpacityWrapS, OpacityWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
+            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+        }
+
+        private static (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleBoxUvTransform(
+            MaterialTextureBoxInfo? uvBox,
+            LbpTextureWrap wrapS,
+            LbpTextureWrap wrapT,
+            double timeSeconds,
+            float overrideUvScaleX,
+            float overrideUvScaleY)
+        {
+            double ovSx = float.IsFinite(overrideUvScaleX) && Math.Abs(overrideUvScaleX) > 0.01f ? overrideUvScaleX : 1.0;
+            double ovSy = float.IsFinite(overrideUvScaleY) && Math.Abs(overrideUvScaleY) > 0.01f ? overrideUvScaleY : 1.0;
+
+            if (uvBox == null)
+                return (false, (float)ovSx, (float)ovSy, 0f, 0f);
+
+            float sx = uvBox.ScaleX;
+            float sy = uvBox.ScaleY;
+            float ox = uvBox.OffsetX;
+            float oy = uvBox.OffsetY;
+
+            bool hasA1 = uvBox.Anim1?.HasKeyframes == true;
+            bool hasA2 = uvBox.Anim2?.HasKeyframes == true;
+            bool isRowMatrix = false;
+
+            if (hasA1 || hasA2)
+            {
+                // Use 30 fps base (matching LBP's fixed 30 Hz simulation), and gently slow
+                // very short 2-3 key loops so they don't strobe.
+                var primary = hasA1 ? uvBox.Anim1! : uvBox.Anim2!;
+                double fps = primary.Keys.Length <= 3 ? 2.5 : 30.0;
+                double frame = timeSeconds * fps;
+
+                if (uvBox.SubType == 0)
+                {
+                    if (hasA1 && hasA2)
+                    {
+                        isRowMatrix = true;
+                        var r0 = uvBox.Anim1!.Sample(frame);
+                        var r1 = uvBox.Anim2!.Sample(frame);
+                        sx = MathF.Sqrt(r0.X * r0.X + r0.Y * r0.Y);
+                        sy = MathF.Sqrt(r1.X * r1.X + r1.Y * r1.Y);
+                        ox = r0.Z;
+                        oy = r1.Z;
+                    }
+                    else
+                    {
+                        var sampled = primary.Sample(frame);
+                        byte mask = primary.ComponentsAnimated;
+                        if ((mask & 1) != 0) sx = sampled.X;
+                        if ((mask & 2) != 0) sy = sampled.Y;
+                        if ((mask & 4) != 0) ox = sampled.Z;
+                        if ((mask & 8) != 0) oy = sampled.W;
+                    }
+                }
+                else
+                {
+                    isRowMatrix = true;
+                    if (hasA1)
+                    {
+                        var r0 = uvBox.Anim1!.Sample(frame);
+                        sx = MathF.Sqrt(r0.X * r0.X + r0.Y * r0.Y);
+                        ox = r0.Z;
+                    }
+                    if (hasA2)
+                    {
+                        var r1 = uvBox.Anim2!.Sample(frame);
+                        sy = MathF.Sqrt(r1.X * r1.X + r1.Y * r1.Y);
+                        oy = r1.Z;
+                    }
+                }
+            }
+
+            float boxSx = float.IsFinite(sx) && Math.Abs(sx) > 0.01f ? sx : 1.0f;
+            float boxSy = float.IsFinite(sy) && Math.Abs(sy) > 0.01f ? sy : 1.0f;
+            float offX = float.IsFinite(ox) ? ox : 0.0f;
+            float offY = float.IsFinite(oy) ? oy : 0.0f;
+
+            float outSx = (float)Math.Clamp(boxSx * ovSx, -64.0, 64.0);
+            float outSy = (float)Math.Clamp(boxSy * ovSy, -64.0, 64.0);
+
+            // Matches GfxAssembler: ((uv - anim.zw) * anim.xy) for subType 0 single-anim,
+            // and dot(float3(uv, 1.0), row.xyz) for row-matrix animations.
+            float shiftX = isRowMatrix ? offX : -offX * boxSx;
+            float shiftY = isRowMatrix ? offY : -offY * boxSy;
+
+            // Only wrap modulo 1.0 when the sampler repeats; clamped/border animations (such as
+            // particle/spark streaks sweeping off a ribbon) must keep their raw offset.
+            bool wrapU = wrapS is LbpTextureWrap.Wrap or LbpTextureWrap.Mirror;
+            bool wrapV = wrapT is LbpTextureWrap.Wrap or LbpTextureWrap.Mirror;
+            float outOx = wrapU ? (float)((shiftX % 1.0 + 1.0) % 1.0) : shiftX;
+            float outOy = wrapV ? (float)((shiftY % 1.0 + 1.0) % 1.0) : shiftY;
+            return (true, outSx, outSy, outOx, outOy);
+        }
+
         private static byte ToByte(float v) =>
             (byte)Math.Clamp((int)Math.Round((float.IsFinite(v) ? v : 0f) * 255f), 0, 255);
+
+        public DecodedStickerImage? TryBakeDiffuse(
+            IReadOnlyDictionary<int, DecodedStickerImage> texturesBySlot,
+            int editorColorArgb = -1,
+            int maxBakeDim = 512)
+        {
+            if (!HasComplexDiffuseGraph || DiffuseOutputBox < 0 || DiffuseOutputBox >= GraphNodes.Length)
+                return null;
+
+            try
+            {
+                // Determine bake resolution from referenced textures, capped for snappy loading.
+                int w = 0, h = 0;
+                foreach (int slot in DiffuseTextureSlots)
+                {
+                    if (texturesBySlot.TryGetValue(slot, out var t) && t.Width > 0 && t.Height > 0)
+                    {
+                        if (t.Width > w) w = t.Width;
+                        if (t.Height > h) h = t.Height;
+                    }
+                }
+                if (w == 0 || h == 0)
+                {
+                    w = 128;
+                    h = 128;
+                }
+                int cap = Math.Clamp(maxBakeDim, 32, 1024);
+                if (w > cap || h > cap)
+                {
+                    double s = (double)cap / Math.Max(w, h);
+                    w = Math.Max(16, (int)Math.Round(w * s));
+                    h = Math.Max(16, (int)Math.Round(h * s));
+                }
+
+                // Instance THING_COLOR (PRenderMesh.editorColor ARGB; treat 0 as white/unset).
+                float tcR = 1f, tcG = 1f, tcB = 1f, tcA = 1f;
+                if (editorColorArgb != -1 && editorColorArgb != 0)
+                {
+                    uint argb = unchecked((uint)editorColorArgb);
+                    tcA = ((argb >> 24) & 0xFF) / 255f;
+                    tcR = ((argb >> 16) & 0xFF) / 255f;
+                    tcG = ((argb >> 8) & 0xFF) / 255f;
+                    tcB = (argb & 0xFF) / 255f;
+                    if (tcA < 0.01f) tcA = 1f;
+                }
+
+                // Pre-compile the incoming wire map into flat arrays once (zero Dictionary/string work per pixel).
+                var incoming = new Dictionary<(int BoxTo, byte PortTo), MaterialGraphWire>(GraphWires.Length);
+                foreach (var wire in GraphWires)
+                    incoming[(wire.BoxTo, wire.PortTo)] = wire;
+
+                var compiled = new CompiledNode[GraphNodes.Length];
+                for (int i = 0; i < GraphNodes.Length; i++)
+                {
+                    var node = GraphNodes[i];
+                    var p = node.Params;
+                    static float F(int[] arr, int idx) => idx < arr.Length ? BitConverter.Int32BitsToSingle(arr[idx]) : 0f;
+
+                    var cn = new CompiledNode
+                    {
+                        Type = node.Type,
+                        SubType = node.SubType,
+                        HasAnimation = node.HasAnimation,
+                        P0 = F(p, 0),
+                        P1 = F(p, 1),
+                        P2 = F(p, 2),
+                        P3 = F(p, 3),
+                        P6 = F(p, 6),
+                        P7 = F(p, 7),
+                        In0 = CompileLink(incoming, i, 0),
+                        In1 = CompileLink(incoming, i, 1),
+                        In2 = CompileLink(incoming, i, 2),
+                        In3 = CompileLink(incoming, i, 3)
+                    };
+
+                    if (node.Type == BoxTypeTextureSample)
+                    {
+                        int slot = p.Length > 5 ? p[5] : -1;
+                        if (texturesBySlot.TryGetValue(slot, out var tex) && tex.Width > 0 && tex.Height > 0)
+                        {
+                            cn.Tex = tex;
+                            cn.WrapU = GetWrapS(slot);
+                            cn.WrapV = GetWrapT(slot);
+                        }
+                        if (node.SubType == 0)
+                        {
+                            if (!float.IsFinite(cn.P0) || MathF.Abs(cn.P0) < 1e-4f) cn.P0 = 1f;
+                            if (!float.IsFinite(cn.P1) || MathF.Abs(cn.P1) < 1e-4f) cn.P1 = 1f;
+                        }
+                    }
+
+                    compiled[i] = cn;
+                }
+
+                var outPixels = new byte[w * h * 4];
+                double invW = 1.0 / w;
+                double invH = 1.0 / h;
+                int rootBox = DiffuseOutputBox;
+                var tcVec = new EvalVec4(tcR, tcG, tcB, tcA);
+
+                System.Threading.Tasks.Parallel.For(0, h, py =>
+                {
+                    float v = (float)((py + 0.5) * invH);
+                    int rowBase = py * w * 4;
+                    for (int px = 0; px < w; px++)
+                    {
+                        float u = (float)((px + 0.5) * invW);
+                        var col = EvalCompiledNode(compiled, rootBox, u, v, 0, tcVec, out _);
+                        int o = rowBase + px * 4;
+                        outPixels[o + 0] = (byte)Math.Clamp((int)MathF.Round(col.B * 255f), 0, 255);
+                        outPixels[o + 1] = (byte)Math.Clamp((int)MathF.Round(col.G * 255f), 0, 255);
+                        outPixels[o + 2] = (byte)Math.Clamp((int)MathF.Round(col.R * 255f), 0, 255);
+                        outPixels[o + 3] = (byte)Math.Clamp((int)MathF.Round(col.A * 255f), 0, 255);
+                    }
+                });
+
+                return new DecodedStickerImage(outPixels, w, h);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("LbpMaterialData.TryBakeDiffuse", ex);
+                return null;
+            }
+        }
+
+        private readonly record struct EvalVec4(float R, float G, float B, float A);
+
+        private struct CompiledLink
+        {
+            public int BoxFrom; // -1 = unconnected
+            public byte SwizzleLen; // 0 = no swizzle
+            public byte Sw0, Sw1, Sw2, Sw3; // 0=R, 1=G, 2=B, 3=A
+        }
+
+        private struct CompiledNode
+        {
+            public int Type;
+            public int SubType;
+            public bool HasAnimation;
+            public float P0, P1, P2, P3, P6, P7;
+            public DecodedStickerImage? Tex;
+            public LbpTextureWrap WrapU;
+            public LbpTextureWrap WrapV;
+            public CompiledLink In0, In1, In2, In3;
+        }
+
+        private static CompiledLink CompileLink(Dictionary<(int, byte), MaterialGraphWire> incoming, int boxTo, byte portTo)
+        {
+            if (!incoming.TryGetValue((boxTo, portTo), out var wire))
+                return new CompiledLink { BoxFrom = -1 };
+
+            static byte MapCh(char ch) => ch switch
+            {
+                'x' or 'r' or 'X' or 'R' => 0,
+                'y' or 'g' or 'Y' or 'G' => 1,
+                'z' or 'b' or 'Z' or 'B' => 2,
+                'w' or 'a' or 'W' or 'A' => 3,
+                _ => 0
+            };
+
+            string sw = wire.Swizzle;
+            if (string.IsNullOrEmpty(sw))
+                return new CompiledLink { BoxFrom = wire.BoxFrom, SwizzleLen = 0 };
+
+            byte len = (byte)Math.Clamp(sw.Length, 1, 4);
+            return new CompiledLink
+            {
+                BoxFrom = wire.BoxFrom,
+                SwizzleLen = len,
+                Sw0 = MapCh(sw[0]),
+                Sw1 = len >= 2 ? MapCh(sw[1]) : (byte)0,
+                Sw2 = len >= 3 ? MapCh(sw[2]) : (byte)0,
+                Sw3 = len >= 4 ? MapCh(sw[3]) : (byte)0
+            };
+        }
+
+        private static float PickComp(EvalVec4 c, byte idx) => idx switch
+        {
+            0 => c.R,
+            1 => c.G,
+            2 => c.B,
+            _ => c.A
+        };
+
+        private static EvalVec4 EvalCompiledLink(
+            CompiledNode[] nodes, in CompiledLink link, float u, float v, int depth, in EvalVec4 tc,
+            out bool found, out int compCount)
+        {
+            if (depth > 16 || link.BoxFrom < 0)
+            {
+                found = false;
+                compCount = 4;
+                return new EvalVec4(1f, 1f, 1f, 1f);
+            }
+
+            found = true;
+            var val = EvalCompiledNode(nodes, link.BoxFrom, u, v, depth + 1, tc, out compCount);
+            if (link.SwizzleLen == 0)
+                return val;
+
+            compCount = link.SwizzleLen;
+            float r = PickComp(val, link.Sw0);
+            float g = compCount >= 2 ? PickComp(val, link.Sw1) : r;
+            float b = compCount >= 3 ? PickComp(val, link.Sw2) : r;
+            float a = compCount >= 4 ? PickComp(val, link.Sw3) : (compCount == 1 ? r : 1f);
+            return new EvalVec4(r, g, b, a);
+        }
+
+        private static EvalVec4 EvalCompiledNode(
+            CompiledNode[] nodes, int boxIdx, float u, float v, int depth, in EvalVec4 tc, out int compCount)
+        {
+            compCount = 4;
+            if (depth > 16 || (uint)boxIdx >= (uint)nodes.Length)
+                return new EvalVec4(1f, 1f, 1f, 1f);
+
+            ref readonly var node = ref nodes[boxIdx];
+            switch (node.Type)
+            {
+                case BoxTypeTextureSample:
+                {
+                    if (!node.Tex.HasValue)
+                        return new EvalVec4(1f, 1f, 1f, 1f);
+
+                    float su, sv;
+                    if (node.SubType == 0)
+                    {
+                        su = u * node.P0 + node.P2;
+                        sv = v * node.P1 + node.P3;
+                        // Match GfxAssembler TEXTURE_SAMPLE wired UV modifiers: port 0=add, port 1=scale, port 2=sub.
+                        var addUv = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool okAdd, out int cAdd);
+                        if (okAdd) { su += addUv.R; sv += cAdd == 1 ? addUv.R : addUv.G; }
+                        var sclUv = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool okScl, out int cScl);
+                        if (okScl) { su *= sclUv.R; sv *= cScl == 1 ? sclUv.R : sclUv.G; }
+                        var subUv = EvalCompiledLink(nodes, in node.In2, u, v, depth, in tc, out bool okSub, out int cSub);
+                        if (okSub) { su -= subUv.R; sv -= cSub == 1 ? subUv.R : subUv.G; }
+                    }
+                    else
+                    {
+                        su = u * node.P0 + v * node.P1 + node.P2;
+                        sv = u * node.P3 + v * node.P6 + node.P7;
+                    }
+                    return SampleDecoded(node.Tex.Value, su, sv, node.WrapU, node.WrapV);
+                }
+                case BoxTypeThingColor:
+                    return tc;
+                case BoxTypeColor:
+                {
+                    if (node.HasAnimation)
+                        return new EvalVec4(1f, 1f, 1f, 1f);
+                    return new EvalVec4(
+                        Math.Clamp(node.P0, 0f, 1f),
+                        Math.Clamp(node.P1, 0f, 1f),
+                        Math.Clamp(node.P2, 0f, 1f),
+                        Math.Clamp(node.P3, 0f, 1f));
+                }
+                case BoxTypeConstant:
+                    compCount = 1;
+                    return new EvalVec4(node.P0, node.P0, node.P0, node.P0);
+                case BoxTypeConstant2:
+                    compCount = 2;
+                    return new EvalVec4(node.P0, node.P1, 0f, 1f);
+                case BoxTypeConstant3:
+                    compCount = 3;
+                    return new EvalVec4(node.P0, node.P1, node.P2, 1f);
+                case BoxTypeConstant4:
+                    return new EvalVec4(node.P0, node.P1, node.P2, node.P3);
+                case BoxTypeMultiplyAdd:
+                {
+                    var inp = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool ok, out compCount);
+                    if (!ok) return new EvalVec4(1f, 1f, 1f, 1f);
+                    return new EvalVec4(inp.R * node.P0 + node.P1, inp.G * node.P0 + node.P1, inp.B * node.P0 + node.P1, compCount == 4 ? inp.A * node.P0 + node.P1 : inp.A);
+                }
+                case BoxTypeMultiply:
+                {
+                    var l = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool okL, out int cL);
+                    var r = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool okR, out int cR);
+                    if (!okL && !okR) return new EvalVec4(1f, 1f, 1f, 1f);
+                    if (!okL) { compCount = cR; return r; }
+                    if (!okR) { compCount = cL; return l; }
+                    compCount = Math.Max(cL, cR);
+                    return new EvalVec4(l.R * r.R, l.G * r.G, l.B * r.B, l.A * r.A);
+                }
+                case BoxTypeAdd:
+                {
+                    var l = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool okL, out int cL);
+                    var r = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool okR, out int cR);
+                    if (!okL && !okR) return new EvalVec4(0f, 0f, 0f, 1f);
+                    if (!okL) { compCount = cR; return r; }
+                    if (!okR) { compCount = cL; return l; }
+                    compCount = Math.Max(cL, cR);
+                    return new EvalVec4(l.R + r.R, l.G + r.G, l.B + r.B, Math.Clamp(l.A + r.A, 0f, 1f));
+                }
+                case BoxTypeMix:
+                {
+                    var l = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool okL, out int cL);
+                    var r = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool okR, out int cR);
+                    var wv = EvalCompiledLink(nodes, in node.In2, u, v, depth, in tc, out bool okW, out int cW);
+                    if (!okL && !okR) return new EvalVec4(1f, 1f, 1f, 1f);
+                    if (!okL) { compCount = cR; return r; }
+                    if (!okR) { compCount = cL; return l; }
+                    compCount = Math.Max(cL, cR);
+                    float wr, wg, wb, wa;
+                    if (okW)
+                    {
+                        if (cW == 1) { wr = wg = wb = wa = Math.Clamp(wv.R, 0f, 1f); }
+                        else { wr = Math.Clamp(wv.R, 0f, 1f); wg = Math.Clamp(wv.G, 0f, 1f); wb = Math.Clamp(wv.B, 0f, 1f); wa = Math.Clamp(wv.A, 0f, 1f); }
+                    }
+                    else
+                    {
+                        float f = Math.Clamp(node.P0, 0f, 1f);
+                        wr = wg = wb = wa = f;
+                    }
+                    return new EvalVec4(
+                        l.R + (r.R - l.R) * wr,
+                        l.G + (r.G - l.G) * wg,
+                        l.B + (r.B - l.B) * wb,
+                        l.A + (r.A - l.A) * wa);
+                }
+                case BoxTypeBlend:
+                {
+                    var l = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool okL, out int cL);
+                    var r = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool okR, out int cR);
+                    var m = EvalCompiledLink(nodes, in node.In2, u, v, depth, in tc, out bool okM, out _);
+                    if (!okL) { compCount = cR; return r; }
+                    if (!okR) { compCount = cL; return l; }
+                    compCount = Math.Max(cL, cR);
+                    float t = okM ? Math.Clamp(m.R * 100f - 15f, 0f, 1f) : 0.5f;
+                    return new EvalVec4(
+                        l.R + (r.R - l.R) * t,
+                        l.G + (r.G - l.G) * t,
+                        l.B + (r.B - l.B) * t,
+                        l.A + (r.A - l.A) * t);
+                }
+                case BoxTypeMakeFloat2:
+                case BoxTypeMakeFloat3:
+                case BoxTypeMakeFloat4:
+                {
+                    compCount = node.Type - 11;
+                    float v0 = node.P0, v1 = node.P1, v2 = node.P2, v3 = node.P3;
+                    var cv0 = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool ok0, out int c0);
+                    if (ok0) v0 = c0 == 3 ? (cv0.R + cv0.G + cv0.B) / 3f : (c0 == 4 ? (0.299f * cv0.R + 0.587f * cv0.G + 0.114f * cv0.B) : cv0.R);
+                    if (compCount >= 2)
+                    {
+                        var cv1 = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool ok1, out int c1);
+                        if (ok1) v1 = c1 == 3 ? (cv1.R + cv1.G + cv1.B) / 3f : (c1 == 4 ? (0.299f * cv1.R + 0.587f * cv1.G + 0.114f * cv1.B) : cv1.R);
+                    }
+                    if (compCount >= 3)
+                    {
+                        var cv2 = EvalCompiledLink(nodes, in node.In2, u, v, depth, in tc, out bool ok2, out int c2);
+                        if (ok2) v2 = c2 == 3 ? (cv2.R + cv2.G + cv2.B) / 3f : (c2 == 4 ? (0.299f * cv2.R + 0.587f * cv2.G + 0.114f * cv2.B) : cv2.R);
+                    }
+                    if (compCount >= 4)
+                    {
+                        var cv3 = EvalCompiledLink(nodes, in node.In3, u, v, depth, in tc, out bool ok3, out int c3);
+                        if (ok3) v3 = c3 == 3 ? (cv3.R + cv3.G + cv3.B) / 3f : (c3 == 4 ? (0.299f * cv3.R + 0.587f * cv3.G + 0.114f * cv3.B) : cv3.R);
+                    }
+                    return new EvalVec4(v0, v1, v2, v3);
+                }
+                case BoxTypeExponent:
+                {
+                    var inp = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool ok0, out compCount);
+                    var ex = EvalCompiledLink(nodes, in node.In1, u, v, depth, in tc, out bool ok1, out _);
+                    if (!ok0) return new EvalVec4(1f, 1f, 1f, 1f);
+                    float e = ok1 ? ex.R : node.P0;
+                    return new EvalVec4(
+                        MathF.Pow(MathF.Max(inp.R, 0f), e),
+                        MathF.Pow(MathF.Max(inp.G, 0f), e),
+                        MathF.Pow(MathF.Max(inp.B, 0f), e),
+                        inp.A);
+                }
+                default:
+                    return new EvalVec4(1f, 1f, 1f, 1f);
+            }
+        }
+
+        private static EvalVec4 SampleDecoded(DecodedStickerImage tex, float u, float v, LbpTextureWrap wrapU, LbpTextureWrap wrapV)
+        {
+            static float MapCoord(float coord, int size, LbpTextureWrap wrap)
+            {
+                if (!float.IsFinite(coord)) return 0f;
+                float c;
+                if (wrap == LbpTextureWrap.Mirror)
+                {
+                    float m = coord % 2f;
+                    if (m < 0f) m += 2f;
+                    c = m <= 1f ? m : 2f - m;
+                }
+                else if (wrap is LbpTextureWrap.ClampToEdge or LbpTextureWrap.Clamp or LbpTextureWrap.Border)
+                {
+                    c = Math.Clamp(coord, 0f, 1f);
+                }
+                else
+                {
+                    c = coord - MathF.Floor(coord);
+                }
+                return Math.Clamp(c * size - 0.5f, 0f, Math.Max(0, size - 1));
+            }
+
+            static int WrapIndex(int idx, int size, LbpTextureWrap wrap)
+            {
+                if (size <= 1) return 0;
+                if (wrap is LbpTextureWrap.ClampToEdge or LbpTextureWrap.Clamp or LbpTextureWrap.Border)
+                    return Math.Clamp(idx, 0, size - 1);
+                return ((idx % size) + size) % size;
+            }
+
+            float fx = MapCoord(u, tex.Width, wrapU);
+            float fy = MapCoord(v, tex.Height, wrapV);
+            int x0 = (int)MathF.Floor(fx);
+            int y0 = (int)MathF.Floor(fy);
+            int x1 = WrapIndex(x0 + 1, tex.Width, wrapU);
+            int y1 = WrapIndex(y0 + 1, tex.Height, wrapV);
+            x0 = Math.Clamp(x0, 0, tex.Width - 1);
+            y0 = Math.Clamp(y0, 0, tex.Height - 1);
+
+            float tx = fx - MathF.Floor(fx);
+            float ty = fy - MathF.Floor(fy);
+            float w00 = (1f - tx) * (1f - ty);
+            float w10 = tx * (1f - ty);
+            float w01 = (1f - tx) * ty;
+            float w11 = tx * ty;
+
+            int i00 = (y0 * tex.Width + x0) * 4;
+            int i10 = (y0 * tex.Width + x1) * 4;
+            int i01 = (y1 * tex.Width + x0) * 4;
+            int i11 = (y1 * tex.Width + x1) * 4;
+            byte[] p = tex.BgraPixels;
+
+            const float inv255 = 1f / 255f;
+            return new EvalVec4(
+                (p[i00 + 2] * w00 + p[i10 + 2] * w10 + p[i01 + 2] * w01 + p[i11 + 2] * w11) * inv255,
+                (p[i00 + 1] * w00 + p[i10 + 1] * w10 + p[i01 + 1] * w01 + p[i11 + 1] * w11) * inv255,
+                (p[i00 + 0] * w00 + p[i10 + 0] * w10 + p[i01 + 0] * w01 + p[i11 + 0] * w11) * inv255,
+                (p[i00 + 3] * w00 + p[i10 + 3] * w10 + p[i01 + 3] * w01 + p[i11 + 3] * w11) * inv255);
+        }
 
         public static LbpMaterialData? TryParse(byte[]? rawBytes)
         {
@@ -287,25 +1000,45 @@ namespace LbpArchiveToolkit.Utils
                 var textureBoxes = new List<MaterialTextureBoxInfo>();
                 var colorAnimations = new List<MaterialParamAnim>();
                 var parameterAnimations = new List<MaterialParamAnim>();
+                byte[] wrapS = [];
+                byte[] wrapT = [];
                 bool hasOpacityPort = false;
                 bool hasSpecularPort = false;
+                bool hasBumpPort = false;
                 bool hasSelfIlluminationPort = false;
+                bool hasRimLightPort = false;
                 bool hasReflectPort = false;
+                int diffuseTextureSlot = -1;
+                int opacityTextureSlot = -1;
                 int specularTextureSlot = -1;
+                int normalTextureSlot = -1;
+                int selfIlluminationTextureSlot = -1;
+                int reflectTextureSlot = -1;
+                PlanetColorRgba? diffuseColorTint = null;
+                bool usesThingColor = false;
+                MaterialGraphNode[] graphNodes = [];
+                MaterialGraphWire[] graphWires = [];
+                int diffuseOutputBox = -1;
+                bool hasComplexDiffuseGraph = false;
+                bool isDiffuseColorAnimated = false;
+                bool isEmissiveColorAnimated = false;
+                int[] diffuseTextureSlots = [];
 
                 // Parse node graph and parameter animations best-effort so static textures stay
                 // intact even if an exotic material revision diverges after the texture slots.
                 try
                 {
                     bool isVita = container.BranchId == 0x4431;
-                    SkipEnumArray(r); // wrapS
-                    SkipEnumArray(r); // wrapT
+                    wrapS = ReadEnumArray(r); // wrapS
+                    wrapT = ReadEnumArray(r); // wrapT
 
                     int boxCount = r.ReadI32();
                     if (boxCount >= 0 && boxCount <= 512)
                     {
                         var boxTypes = new int[boxCount];
                         var boxTexUnits = new int[boxCount];
+                        var boxColors = new PlanetColorRgba?[boxCount];
+                        var parsedNodes = new MaterialGraphNode[boxCount];
                         Array.Fill(boxTexUnits, -1);
 
                         Span<int> prm = stackalloc int[8];
@@ -335,6 +1068,12 @@ namespace LbpArchiveToolkit.Utils
                             int subType = version > 0x2a3 ? r.ReadI32() : 0;
                             MaterialParamAnim? anim1 = version > 0x2a1 ? ReadParamAnimation(r) : null;
                             MaterialParamAnim? anim2 = version > 0x2a3 ? ReadParamAnimation(r) : null;
+
+                            parsedNodes[i] = new MaterialGraphNode(
+                                boxType,
+                                subType,
+                                prm.ToArray(),
+                                anim1?.HasKeyframes == true || anim2?.HasKeyframes == true);
 
                             if (boxType == BoxTypeTextureSample)
                             {
@@ -367,40 +1106,234 @@ namespace LbpArchiveToolkit.Utils
                                     OffsetX: ox,
                                     OffsetY: oy,
                                     Anim1: anim1,
-                                    Anim2: anim2));
+                                    Anim2: anim2,
+                                    SubType: subType));
                             }
                             else if (boxType == BoxTypeColor)
                             {
                                 if (anim1?.HasKeyframes == true) colorAnimations.Add(anim1);
                                 if (anim2?.HasKeyframes == true) colorAnimations.Add(anim2);
+
+                                bool isAnimatedColor = anim1?.HasKeyframes == true || anim2?.HasKeyframes == true;
+                                if (!isAnimatedColor)
+                                {
+                                    float cr = BitConverter.Int32BitsToSingle(prm[0]);
+                                    float cg = BitConverter.Int32BitsToSingle(prm[1]);
+                                    float cb = BitConverter.Int32BitsToSingle(prm[2]);
+                                    float ca = BitConverter.Int32BitsToSingle(prm[3]);
+                                    if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                                    {
+                                        boxColors[i] = new PlanetColorRgba(
+                                            Math.Clamp(cr, 0f, 1f),
+                                            Math.Clamp(cg, 0f, 1f),
+                                            Math.Clamp(cb, 0f, 1f),
+                                            Math.Clamp(ca, 0f, 1f));
+                                    }
+                                }
                             }
                         }
 
                         int wireCount = r.ReadI32();
                         if (wireCount >= 0 && wireCount <= 2048)
                         {
+                            var incomingByBox = new List<(int BoxFrom, byte PortTo)>[boxCount];
+                            var outputWires = new List<(int BoxFrom, byte PortTo)>();
+                            var parsedWires = new List<MaterialGraphWire>(wireCount);
+
                             for (int i = 0; i < wireCount; i++)
                             {
                                 int boxFrom = r.ReadS32();
                                 int boxTo = r.ReadS32();
-                                _ = r.ReadByte(); // portFrom
+                                byte portFrom = r.ReadByte(); // portFrom
                                 byte portTo = r.ReadByte();
-                                r.Position += 5;  // swizzle[5]
+                                var swBytes = r.ReadBytes(5); // swizzle[5]
 
-                                if (boxTo >= 0 && boxTo < boxCount && boxTypes[boxTo] == BoxTypeOutput)
+                                int swLen = 0;
+                                while (swLen < swBytes.Length && swBytes[swLen] != 0) swLen++;
+                                string swizzle = swLen > 0 ? System.Text.Encoding.ASCII.GetString(swBytes, 0, swLen) : string.Empty;
+
+                                if (boxFrom >= 0 && boxFrom < boxCount && boxTo >= 0 && boxTo < boxCount)
                                 {
-                                    switch (portTo)
+                                    parsedWires.Add(new MaterialGraphWire(boxFrom, boxTo, portFrom, portTo, swizzle));
+                                    (incomingByBox[boxTo] ??= []).Add((boxFrom, portTo));
+                                    if (boxTypes[boxTo] == BoxTypeOutput)
+                                        outputWires.Add((boxFrom, portTo));
+                                }
+                            }
+
+                            graphNodes = parsedNodes;
+                            graphWires = [.. parsedWires];
+
+                            const int BoxTypeMultiply = 10;
+                            const int BoxTypeMix = 12;
+
+                            int FindUpstreamTextureUnit(int startBox)
+                            {
+                                var queue = new Queue<int>();
+                                var visited = new HashSet<int>();
+                                queue.Enqueue(startBox);
+                                visited.Add(startBox);
+                                while (queue.Count > 0)
+                                {
+                                    int cur = queue.Dequeue();
+                                    if (boxTexUnits[cur] >= 0 && boxTexUnits[cur] < 8 && textures[boxTexUnits[cur]].HasValue)
+                                        return boxTexUnits[cur];
+                                    var inc = incomingByBox[cur];
+                                    if (inc == null) continue;
+                                    foreach (var (prev, prevPortTo) in inc)
                                     {
-                                        case BrdfPortOpacity: hasOpacityPort = true; break;
-                                        case BrdfPortSpecular:
-                                            hasSpecularPort = true;
-                                            if (boxFrom >= 0 && boxFrom < boxCount && boxTexUnits[boxFrom] >= 0)
-                                                specularTextureSlot = boxTexUnits[boxFrom];
-                                            break;
-                                        case BrdfPortSelfIllumination: hasSelfIlluminationPort = true; break;
-                                        case BrdfPortReflect: hasReflectPort = true; break;
+                                        // Skip MIX weight/mask input (port 2) so a mask never replaces a diffuse texture.
+                                        if (boxTypes[cur] == BoxTypeMix && prevPortTo == 2) continue;
+                                        if (visited.Add(prev))
+                                            queue.Enqueue(prev);
                                     }
                                 }
+                                return -1;
+                            }
+
+                            void InspectDiffuseTint(int startBox)
+                            {
+                                // Only propagate direct COLOR / THING_COLOR nodes or nodes feeding a MULTIPLY chain
+                                // so MIX/BLEND shader tricks don't over-darken textured materials.
+                                var stack = new Stack<int>();
+                                var visited = new HashSet<int>();
+                                stack.Push(startBox);
+                                visited.Add(startBox);
+                                while (stack.Count > 0)
+                                {
+                                    int cur = stack.Pop();
+                                    if (boxTypes[cur] == BoxTypeThingColor)
+                                    {
+                                        usesThingColor = true;
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] == BoxTypeColor && boxColors[cur].HasValue)
+                                    {
+                                        var c = boxColors[cur]!.Value;
+                                        diffuseColorTint = diffuseColorTint.HasValue
+                                            ? new PlanetColorRgba(
+                                                diffuseColorTint.Value.R * c.R,
+                                                diffuseColorTint.Value.G * c.G,
+                                                diffuseColorTint.Value.B * c.B,
+                                                diffuseColorTint.Value.A * c.A)
+                                            : c;
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] == BoxTypeMultiply)
+                                    {
+                                        var inc = incomingByBox[cur];
+                                        if (inc == null) continue;
+                                        foreach (var (prev, _) in inc)
+                                        {
+                                            if (visited.Add(prev))
+                                                stack.Push(prev);
+                                        }
+                                    }
+                                }
+                            }
+
+                            bool HasUpstreamAnimatedColor(int startBox)
+                            {
+                                var q = new Queue<int>();
+                                var vis = new HashSet<int>();
+                                q.Enqueue(startBox);
+                                vis.Add(startBox);
+                                while (q.Count > 0)
+                                {
+                                    int cur = q.Dequeue();
+                                    if (boxTypes[cur] == BoxTypeColor && parsedNodes[cur].HasAnimation)
+                                        return true;
+                                    var inc = incomingByBox[cur];
+                                    if (inc == null) continue;
+                                    foreach (var (prev, _) in inc)
+                                    {
+                                        if (vis.Add(prev))
+                                            q.Enqueue(prev);
+                                    }
+                                }
+                                return false;
+                            }
+
+                            foreach (var (boxFrom, portTo) in outputWires)
+                            {
+                                switch (portTo)
+                                {
+                                    case BrdfPortDiffuse:
+                                        if (diffuseOutputBox < 0)
+                                            diffuseOutputBox = boxFrom;
+                                        if (diffuseTextureSlot < 0)
+                                            diffuseTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (!isDiffuseColorAnimated && HasUpstreamAnimatedColor(boxFrom))
+                                            isDiffuseColorAnimated = true;
+                                        InspectDiffuseTint(boxFrom);
+                                        break;
+                                    case BrdfPortOpacity:
+                                        hasOpacityPort = true;
+                                        if (opacityTextureSlot < 0)
+                                            opacityTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                    case BrdfPortSpecular:
+                                        hasSpecularPort = true;
+                                        if (specularTextureSlot < 0)
+                                            specularTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                    case BrdfPortBump:
+                                        hasBumpPort = true;
+                                        if (normalTextureSlot < 0)
+                                            normalTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                    case BrdfPortSelfIllumination:
+                                        hasSelfIlluminationPort = true;
+                                        if (selfIlluminationTextureSlot < 0)
+                                            selfIlluminationTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
+                                            isEmissiveColorAnimated = true;
+                                        break;
+                                    case BrdfPortRimLight:
+                                        hasRimLightPort = true;
+                                        break;
+                                    case BrdfPortReflect:
+                                        hasReflectPort = true;
+                                        if (reflectTextureSlot < 0)
+                                            reflectTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                }
+                            }
+
+                            // Detect multi-node / multi-texture DIFFUSE graphs that benefit from exact baking.
+                            if (diffuseOutputBox >= 0 && diffuseOutputBox < boxCount)
+                            {
+                                var texSlotSet = new HashSet<int>();
+                                var seen = new HashSet<int>();
+                                var st = new Stack<int>();
+                                st.Push(diffuseOutputBox);
+                                seen.Add(diffuseOutputBox);
+                                bool complexOp = false;
+                                while (st.Count > 0)
+                                {
+                                    int cur = st.Pop();
+                                    int bt = boxTypes[cur];
+                                    if (bt is BoxTypeMix or BoxTypeBlend or BoxTypeAdd or BoxTypeMultiplyAdd
+                                        or BoxTypeMakeFloat2 or BoxTypeMakeFloat3 or BoxTypeMakeFloat4
+                                        or BoxTypeExponent or BoxTypeConstant or BoxTypeConstant2
+                                        or BoxTypeConstant3 or BoxTypeConstant4)
+                                    {
+                                        complexOp = true;
+                                    }
+                                    if (bt == BoxTypeTextureSample && boxTexUnits[cur] >= 0 && boxTexUnits[cur] < 8 && textures[boxTexUnits[cur]].HasValue)
+                                    {
+                                        texSlotSet.Add(boxTexUnits[cur]);
+                                    }
+                                    var inc = incomingByBox[cur];
+                                    if (inc == null) continue;
+                                    foreach (var (prev, _) in inc)
+                                    {
+                                        if (seen.Add(prev))
+                                            st.Push(prev);
+                                    }
+                                }
+                                diffuseTextureSlots = [.. texSlotSet];
+                                hasComplexDiffuseGraph = complexOp || texSlotSet.Count > 1;
                             }
 
                             if (version >= 0x15b)
@@ -442,12 +1375,30 @@ namespace LbpArchiveToolkit.Utils
                     FresnelShift = fresnelShift,
                     HasOpacityPort = hasOpacityPort,
                     HasSpecularPort = hasSpecularPort,
+                    HasBumpPort = hasBumpPort,
                     HasSelfIlluminationPort = hasSelfIlluminationPort,
+                    HasRimLightPort = hasRimLightPort,
                     HasReflectPort = hasReflectPort,
+                    DiffuseTextureSlot = diffuseTextureSlot,
+                    OpacityTextureSlot = opacityTextureSlot,
                     SpecularTextureSlot = specularTextureSlot,
+                    NormalTextureSlot = normalTextureSlot,
+                    SelfIlluminationTextureSlot = selfIlluminationTextureSlot,
+                    ReflectTextureSlot = reflectTextureSlot,
+                    DiffuseColorTint = diffuseColorTint,
+                    UsesThingColor = usesThingColor,
+                    GraphNodes = graphNodes,
+                    GraphWires = graphWires,
+                    DiffuseOutputBox = diffuseOutputBox,
+                    HasComplexDiffuseGraph = hasComplexDiffuseGraph,
+                    DiffuseTextureSlots = diffuseTextureSlots,
                     Textures = textures,
+                    WrapS = wrapS,
+                    WrapT = wrapT,
                     TextureBoxes = textureBoxes,
                     ColorAnimations = colorAnimations,
+                    IsDiffuseColorAnimated = isDiffuseColorAnimated,
+                    IsEmissiveColorAnimated = isEmissiveColorAnimated,
                     ParameterAnimations = parameterAnimations
                 };
             }
@@ -469,12 +1420,12 @@ namespace LbpArchiveToolkit.Utils
             }
         }
 
-        private static void SkipEnumArray(LbpBinaryReader r)
+        private static byte[] ReadEnumArray(LbpBinaryReader r)
         {
             int count = r.ReadI32();
-            if (count < 0 || !r.CanRead(count))
+            if (count < 0 || count > 64 || !r.CanRead(count))
                 throw new InvalidOperationException($"Invalid enum array count: {count}");
-            r.Position += count;
+            return r.ReadBytes(count);
         }
 
         private static MaterialParamAnim? ReadParamAnimation(LbpBinaryReader r)

@@ -296,17 +296,18 @@ namespace LbpArchiveToolkit.Utils
                 // using a golden-angle spiral until clear of every previously placed badge.
                 var adjusted = baseNormal;
                 int spiralStep = 0;
-                if (HasOverlap(adjusted, placedNormals, 0.992))
+                const double overlapMaxDot = 0.988;
+                if (HasOverlap(adjusted, placedNormals, overlapMaxDot))
                 {
                     ComputeTangentBasis(baseNormal, out var baseRight, out var baseUp);
                     for (spiralStep = 1; spiralStep <= 200; spiralStep++)
                     {
-                        double radius = 0.145 * Math.Sqrt(spiralStep);
+                        double radius = 0.185 * Math.Sqrt(spiralStep);
                         double angle = spiralStep * goldenAngle;
                         var candidate = baseNormal + baseRight * (Math.Cos(angle) * radius) + baseUp * (Math.Sin(angle) * radius);
                         candidate.Normalize();
                         adjusted = candidate;
-                        if (!HasOverlap(adjusted, placedNormals, 0.992))
+                        if (!HasOverlap(adjusted, placedNormals, overlapMaxDot))
                             break;
                     }
                 }
@@ -316,9 +317,9 @@ namespace LbpArchiveToolkit.Utils
 
                 double scale = slot.IsAdventurePlanet ? 1.28 : (slot.Level.IsSubLevel ? 0.85 : 1.0);
                 double elevation = showPins
-                    ? (slot.IsAdventurePlanet ? 0.085 : (slot.Level.IsSubLevel ? 0.050 : 0.065))
-                    : (slot.IsAdventurePlanet ? 0.045 : (slot.Level.IsSubLevel ? 0.028 : 0.036));
-                double badgeRadiusSize = 0.145 * scale;
+                    ? (slot.IsAdventurePlanet ? 0.105 : (slot.Level.IsSubLevel ? 0.062 : 0.080))
+                    : (slot.IsAdventurePlanet ? 0.056 : (slot.Level.IsSubLevel ? 0.035 : 0.045));
+                double badgeRadiusSize = 0.195 * scale;
                 double halfW = badgeRadiusSize;
                 double halfH = badgeRadiusSize;
 

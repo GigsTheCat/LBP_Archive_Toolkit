@@ -2018,6 +2018,101 @@ public sealed class EarthViewerTests : IDisposable
         Assert.Equal(300u, info.DynamicMeshRefs[0].Guid);
     }
 
+    [Fact]
+    public void PlanetTextureCompositor_MultiTileUvBounds_DoesNotWrapOrCollide()
+    {
+        int w = 256, h = 256;
+        var uvBounds = new System.Windows.Rect(0, 0, 4.0, 3.6);
+        byte[] redSticker = new byte[4 * 4 * 4];
+        for (int i = 0; i < redSticker.Length; i += 4)
+        {
+            redSticker[i + 0] = 0;
+            redSticker[i + 1] = 0;
+            redSticker[i + 2] = 255;
+            redSticker[i + 3] = 255;
+        }
+
+        var texRef = new LbpResourceRef(0xE735, string.Empty, LbpResourceContainer.ResTypeTexture);
+        var decal = new PlanetDecalInfo(
+            texRef,
+            U: 2.27f,
+            V: 0.92f,
+            XVecU: 0.20f,
+            XVecV: 0.0f,
+            YVecU: 0.0f,
+            YVecV: 0.20f,
+            ColorRgb565: 0xAD55,
+            DecalType: 0,
+            ScorchMark: false);
+
+        var cache = new Dictionary<string, DecodedStickerImage>
+        {
+            [texRef.DisplayKey] = new(redSticker, 4, 4)
+        };
+
+        var bmp = PlanetTextureCompositor.CompositeStickersTransparentToBitmap(w, h, [decal], cache, out int applied, uvBounds);
+        Assert.Equal(1, applied);
+
+        byte[] px = new byte[w * h * 4];
+        bmp.CopyPixels(px, w * 4, 0);
+
+        byte AlphaAt(double u, double v)
+        {
+            int x = Math.Clamp((int)(u / uvBounds.Width * w), 0, w - 1);
+            int y = Math.Clamp((int)(v / uvBounds.Height * h), 0, h - 1);
+            return px[(y * w + x) * 4 + 3];
+        }
+
+        // True decal location in [0..4] x [0..3.6] is painted opaque red.
+        Assert.Equal(255, AlphaAt(2.27, 0.92));
+
+        // Modulo-1.0 aliased tiles across earth2 must stay completely transparent.
+        Assert.Equal(0, AlphaAt(0.27, 0.92));
+        Assert.Equal(0, AlphaAt(1.27, 0.92));
+        Assert.Equal(0, AlphaAt(3.27, 0.92));
+        Assert.Equal(0, AlphaAt(2.27, 1.92));
+        Assert.Equal(0, AlphaAt(2.27, 2.92));
+    }
+
+    [Fact]
+    public void BuildStickerOverlayGroup_RemapsMultiTileUvBoundsAndDisablesTiling()
+    {
+        var geom = new MeshGeometry3D();
+        geom.Positions.Add(new Point3D(0, 0, 1));
+        geom.Positions.Add(new Point3D(1, 0, 1));
+        geom.Positions.Add(new Point3D(0, 1, 1));
+        geom.Normals.Add(new Vector3D(0, 0, 1));
+        geom.Normals.Add(new Vector3D(0, 0, 1));
+        geom.Normals.Add(new Vector3D(0, 0, 1));
+        geom.TextureCoordinates.Add(new System.Windows.Point(2.27, 0.92));
+        geom.TextureCoordinates.Add(new System.Windows.Point(0.27, 0.92));
+        geom.TextureCoordinates.Add(new System.Windows.Point(2.27, 1.92));
+        geom.TriangleIndices.Add(0);
+        geom.TriangleIndices.Add(1);
+        geom.TriangleIndices.Add(2);
+
+        var asset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+            [new LbpCommonMeshes.LoadedMeshPrimitive(geom, geom, null)],
+            new Point3D(0, 0, 0),
+            1.0,
+            [],
+            DecalUvBounds: new System.Windows.Rect(0, 0, 4.0, 3.6));
+        var atlas = System.Windows.Media.Imaging.BitmapSource.Create(
+            2, 2, 96, 96, System.Windows.Media.PixelFormats.Pbgra32, null, new byte[16], 8);
+        atlas.Freeze();
+
+        var overlay = LbpCommonMeshes.BuildStickerOverlayGroup(asset, atlas, targetRadius: 1.65, normalLiftWorldUnits: 0.01);
+        var model = (GeometryModel3D)overlay.Children[0];
+        var overlayGeom = (MeshGeometry3D)model.Geometry;
+        var brush = (System.Windows.Media.ImageBrush)((DiffuseMaterial)model.Material).Brush;
+
+        Assert.Equal(System.Windows.Media.TileMode.None, brush.TileMode);
+        Assert.InRange(overlayGeom.TextureCoordinates[0].X, 2.27 / 4.0 - 0.001, 2.27 / 4.0 + 0.001);
+        Assert.InRange(overlayGeom.TextureCoordinates[0].Y, 0.92 / 3.6 - 0.001, 0.92 / 3.6 + 0.001);
+        Assert.InRange(overlayGeom.TextureCoordinates[1].X, 0.27 / 4.0 - 0.001, 0.27 / 4.0 + 0.001);
+        Assert.InRange(overlayGeom.TextureCoordinates[2].Y, 1.92 / 3.6 - 0.001, 1.92 / 3.6 + 0.001);
+    }
+
     private static string? FindSamplePlanetsDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
