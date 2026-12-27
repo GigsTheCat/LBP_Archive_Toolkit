@@ -370,8 +370,106 @@ public sealed class EarthD3D11ShaderTests
 
         Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(lbp2Icicles, allowStickerOverlay: false));
         Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(dccWindow, allowStickerOverlay: true));
-        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(dccSpeed, allowStickerOverlay: true));
+        Assert.True(EarthD3D11Renderer.ShouldUseAdditiveRayPath(dccSpeed, allowStickerOverlay: true));
         Assert.True(EarthD3D11Renderer.ShouldUseAdditiveRayPath(sparks, allowStickerOverlay: false));
+    }
+
+    [Fact]
+    public void LbpMaterialData_SampleSpecularUvTransform_ReturnsSpecularScaleWhenDiffuseIsColorOnly()
+    {
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = -1,
+            SpecularTextureSlot = 0,
+            DiffuseOutputBox = 6,
+            Textures = [new LbpResourceRef(373973, "", 1)],
+            TextureBoxes = [new MaterialTextureBoxInfo(0, 0, 0.25f, 0.25f, 0f, 0f, null, null, SubType: 0)]
+        };
+
+        var primary = mat.SampleUvTransform(0.0);
+        Assert.False(primary.HasUv);
+
+        var spec = mat.SampleSpecularUvTransform(0.0);
+        Assert.True(spec.HasUv);
+        Assert.Equal(0.25f, spec.ScaleX, 4);
+        Assert.Equal(0.25f, spec.ScaleY, 4);
+    }
+
+    [Fact]
+    public void LbpMaterialData_TryParse_ReadsSt7ColorAndFresnelPort()
+    {
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+
+        I32(w, 0x2708); // flags
+        F32(w, 0.5f);   // alphaTestLevel
+        w.Add(0);       // alphaLayer
+        w.Add(0);       // alphaMode
+        w.Add(1);       // shadowCastMode
+        F32(w, 0.3f);   // bumpLevel
+        F32(w, 1.0f);   // cosinePower
+        F32(w, 1.0f);   // reflectionBlur
+        F32(w, 0.01f);  // refractiveIndex
+        for (int i = 0; i < 4; i++) I32(w, 0); // blobOffsets (ver 0x340 -> 4)
+        I32(w, 0);      // ps3BinaryCode len
+        for (int i = 0; i < 8; i++) { I32(w, 0); w.Add(0); } // 8 empty texture descriptors
+        I32(w, 0);      // wrapS
+        I32(w, 0);      // wrapT
+
+        // Boxes: [0] OUTPUT, [1] COLOR(0.577, 0.888, 1.119, 1.0), [2] FRESNEL(1.0), [3] ADD
+        I32(w, 4);
+        void WriteBox(int type, int[] prm)
+        {
+            I32(w, type);
+            I32(w, 8);
+            for (int i = 0; i < 8; i++) I32(w, i < prm.Length ? prm[i] : 0);
+            ZeroBytes(w, 16); // x,y,w,h
+            I32(w, 0); // subType
+            for (int a = 0; a < 2; a++)
+            {
+                ZeroBytes(w, 16); // base value
+                I32(w, 0);        // keys len
+                I32(w, 0);        // name len
+                w.Add(0);         // mask
+            }
+        }
+        WriteBox(0, []);
+        WriteBox(3, [
+            BitConverter.SingleToInt32Bits(0.577f),
+            BitConverter.SingleToInt32Bits(0.888f),
+            BitConverter.SingleToInt32Bits(1.119f),
+            BitConverter.SingleToInt32Bits(1.0f)
+        ]);
+        WriteBox(18, [BitConverter.SingleToInt32Bits(1.0f)]); // FRESNEL(1.0)
+        WriteBox(11, []); // ADD
+
+        I32(w, 3);
+        void WriteWire(int bf, int bt, byte pt)
+        {
+            I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5);
+        }
+        WriteWire(1, 3, 0);
+        WriteWire(2, 3, 1);
+        WriteWire(3, 0, 7); // ST7 port
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "GMT",
+            RevisionHead = 0x340,
+            CompressionFlags = 0,
+            Data = [.. w]
+        };
+        var mat = LbpMaterialData.TryParse(container);
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasSt7Port);
+        Assert.True(mat.St7UsesFresnel);
+        Assert.Equal(1.0f, mat.St7FresnelPower, 3);
+        Assert.NotNull(mat.St7Color);
+        Assert.Equal(0.577f, mat.St7Color!.Value.R, 3);
+        Assert.Equal(0.888f, mat.St7Color!.Value.G, 3);
+        Assert.Equal(1.119f, mat.St7Color!.Value.B, 3);
     }
 
     [Fact]

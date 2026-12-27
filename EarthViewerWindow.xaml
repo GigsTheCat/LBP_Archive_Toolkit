@@ -59,6 +59,14 @@
                         <ComboBoxItem Content="LBP3"/>
                     </ComboBox>
 
+                    <TextBlock Text="RENDER" Foreground="{DynamicResource FgSecondary}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" Margin="0,2,6,2"/>
+                    <ComboBox SelectedIndex="{Binding RenderGameModeIndex}" Width="78" Margin="0,2,12,2"
+                              ToolTip="Choose which game's assets (.gmat / .mol / .tex) to prefer when rendering this Earth. Missing assets fall back automatically.">
+                        <ComboBoxItem Content="Auto"/>
+                        <ComboBoxItem Content="LBP2"/>
+                        <ComboBoxItem Content="LBP3"/>
+                    </ComboBox>
+
                     <CheckBox Content="Sub-levels" IsChecked="{Binding ShowSubLevels}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2"/>
                     <CheckBox Content="Pins" IsChecked="{Binding ShowPins}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2"/>
                     <CheckBox Content="Layers" IsChecked="{Binding ShowLayers}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply Planet Material elevation layers (0–4) from PMaterialOverride onto the real earth2 mesh (or procedural bands)."/>

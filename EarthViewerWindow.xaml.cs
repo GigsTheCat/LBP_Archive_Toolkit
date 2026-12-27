@@ -639,7 +639,7 @@ namespace LbpArchiveToolkit
                 animatedBindings: _moonAnimatedMaterials);
             var wrapper = new Model3DGroup
             {
-                Transform = new TranslateTransform3D(1.52, 0.56, -1.95)
+                Transform = new TranslateTransform3D(2.70, 0.56, -1.95)
             };
             wrapper.Children.Add(moonModel);
             _moonCameraTransform = new MatrixTransform3D(_lightsCameraTransform.Matrix);

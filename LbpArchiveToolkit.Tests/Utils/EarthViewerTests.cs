@@ -306,6 +306,17 @@ public sealed class EarthViewerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(0, 0x00000272, 1)] // Auto on LBP1 planet
+    [InlineData(0, 0x000003F8, 2)] // Auto on LBP2 planet
+    [InlineData(0, 0x000003F9, 3)] // Auto on LBP3 planet
+    [InlineData(1, 0x000003F9, 2)] // Force LBP2
+    [InlineData(2, 0x000003F8, 3)] // Force LBP3
+    public void ResolveRenderPreferredGame_RespectsAutoLbp2AndLbp3Modes(int modeIndex, int revisionHead, int expectedGame)
+    {
+        Assert.Equal(expectedGame, EarthViewerViewModel.ResolveRenderPreferredGame(modeIndex, revisionHead));
+    }
+
     private sealed class FakeDbTestViewService(DatabaseService db) : TestViewService
     {
         public override DatabaseService DatabaseService => db;

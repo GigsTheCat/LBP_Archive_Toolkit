@@ -120,6 +120,7 @@ namespace LbpArchiveToolkit.Utils
         private const int BoxTypeMakeFloat3 = 14;
         private const int BoxTypeMakeFloat4 = 15;
         private const int BoxTypeBlend = 16;
+        private const int BoxTypeFresnel = 18;
         private const int BoxTypeExponent = 19;
         private const int BrdfPortDiffuse = 0;
         private const int BrdfPortOpacity = 1;
@@ -128,6 +129,7 @@ namespace LbpArchiveToolkit.Utils
         private const int BrdfPortSelfIllumination = 4;
         private const int BrdfPortRimLight = 5;
         private const int BrdfPortReflect = 6;
+        private const int BrdfPortSt7 = 7;
         private const int GfxFlagTwoSided = 0x1;
         private const int GfxFlagSpecular = 0x40;
         private const int GfxFlagNormalMap = 0x80;
@@ -152,6 +154,12 @@ namespace LbpArchiveToolkit.Utils
         public bool HasSelfIlluminationPort { get; init; }
         public bool HasRimLightPort { get; init; }
         public bool HasReflectPort { get; init; }
+        public bool HasSt7Port { get; init; }
+        /// <summary>Constant linear RGB color wired into BrdfPort.UNKNOWN (ST7: color += ambcol * ST7).</summary>
+        public PlanetColorRgba? St7Color { get; init; }
+        /// <summary>True when a FRESNEL node is wired into ST7 (e.g. LBP2 proc_frost.gmat).</summary>
+        public bool St7UsesFresnel { get; init; }
+        public float St7FresnelPower { get; init; } = 1.0f;
         public int DiffuseTextureSlot { get; init; } = -1;
         /// <summary>True when DIFFUSE is a direct MULTIPLY of two textures sampled on distinct UV channels (0 and 1).</summary>
         public bool HasDualUvDiffuseMultiply { get; init; }
@@ -221,6 +229,12 @@ namespace LbpArchiveToolkit.Utils
 
         public LbpTextureWrap NormalWrapS => NormalTextureSlot >= 0 ? GetWrapS(NormalTextureSlot) : PrimaryWrapS;
         public LbpTextureWrap NormalWrapT => NormalTextureSlot >= 0 ? GetWrapT(NormalTextureSlot) : PrimaryWrapT;
+
+        public MaterialTextureBoxInfo? SpecularTextureBox =>
+            SpecularTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SpecularTextureSlot) : null;
+
+        public LbpTextureWrap SpecularWrapS => SpecularTextureSlot >= 0 ? GetWrapS(SpecularTextureSlot) : PrimaryWrapS;
+        public LbpTextureWrap SpecularWrapT => SpecularTextureSlot >= 0 ? GetWrapT(SpecularTextureSlot) : PrimaryWrapT;
 
         public MaterialTextureBoxInfo? PrimaryTextureBox
         {
@@ -471,6 +485,17 @@ namespace LbpArchiveToolkit.Utils
             var normBox = NormalAnimatedTextureBox ?? NormalTextureBox;
             if (normBox != null)
                 return SampleBoxUvTransform(normBox, NormalWrapS, NormalWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
+            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+        }
+
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleSpecularUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var specBox = SpecularTextureBox;
+            if (specBox != null)
+                return SampleBoxUvTransform(specBox, SpecularWrapS, SpecularWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
             return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
@@ -1070,6 +1095,10 @@ namespace LbpArchiveToolkit.Utils
                 bool hasSelfIlluminationPort = false;
                 bool hasRimLightPort = false;
                 bool hasReflectPort = false;
+                bool hasSt7Port = false;
+                PlanetColorRgba? st7Color = null;
+                bool st7UsesFresnel = false;
+                float st7FresnelPower = 1.0f;
                 int diffuseTextureSlot = -1;
                 int opacityTextureSlot = -1;
                 int specularTextureSlot = -1;
@@ -1554,6 +1583,62 @@ namespace LbpArchiveToolkit.Utils
                                             reflectTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         reflectMixWeight = Math.Clamp(ComputeReflectMixWeight(boxFrom, 0), 0f, 1f);
                                         break;
+                                    case BrdfPortSt7:
+                                        hasSt7Port = true;
+                                        InspectSt7Chain(boxFrom);
+                                        break;
+                                }
+                            }
+
+                            void InspectSt7Chain(int startBox)
+                            {
+                                var stack = new Stack<int>();
+                                var visited = new HashSet<int>();
+                                stack.Push(startBox);
+                                visited.Add(startBox);
+                                while (stack.Count > 0)
+                                {
+                                    int cur = stack.Pop();
+                                    int bt = boxTypes[cur];
+                                    if (bt == BoxTypeColor && boxColors[cur].HasValue)
+                                    {
+                                        var np = parsedNodes[cur].Params;
+                                        float cr = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : boxColors[cur]!.Value.R;
+                                        float cg = np.Length > 1 ? BitConverter.Int32BitsToSingle(np[1]) : boxColors[cur]!.Value.G;
+                                        float cb = np.Length > 2 ? BitConverter.Int32BitsToSingle(np[2]) : boxColors[cur]!.Value.B;
+                                        float ca = np.Length > 3 ? BitConverter.Int32BitsToSingle(np[3]) : boxColors[cur]!.Value.A;
+                                        cr = float.IsFinite(cr) ? Math.Clamp(cr, 0f, 4f) : 0f;
+                                        cg = float.IsFinite(cg) ? Math.Clamp(cg, 0f, 4f) : 0f;
+                                        cb = float.IsFinite(cb) ? Math.Clamp(cb, 0f, 4f) : 0f;
+                                        ca = float.IsFinite(ca) ? Math.Clamp(ca, 0f, 1f) : 1f;
+                                        st7Color = st7Color.HasValue
+                                            ? new PlanetColorRgba(
+                                                st7Color.Value.R + cr,
+                                                st7Color.Value.G + cg,
+                                                st7Color.Value.B + cb,
+                                                Math.Clamp(st7Color.Value.A + ca, 0f, 1f))
+                                            : new PlanetColorRgba(cr, cg, cb, ca);
+                                        continue;
+                                    }
+                                    if (bt == BoxTypeFresnel)
+                                    {
+                                        st7UsesFresnel = true;
+                                        var np = parsedNodes[cur].Params;
+                                        float fp = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 1.0f;
+                                        if (float.IsFinite(fp) && fp > 0.01f)
+                                            st7FresnelPower = Math.Clamp(fp, 0.1f, 8.0f);
+                                        continue;
+                                    }
+                                    if (bt is BoxTypeAdd or BoxTypeMultiply)
+                                    {
+                                        var inc = incomingByBox[cur];
+                                        if (inc == null) continue;
+                                        foreach (var (prev, _) in inc)
+                                        {
+                                            if (visited.Add(prev))
+                                                stack.Push(prev);
+                                        }
+                                    }
                                 }
                             }
 
@@ -1723,6 +1808,10 @@ namespace LbpArchiveToolkit.Utils
                     HasSelfIlluminationPort = hasSelfIlluminationPort,
                     HasRimLightPort = hasRimLightPort,
                     HasReflectPort = hasReflectPort,
+                    HasSt7Port = hasSt7Port,
+                    St7Color = st7Color,
+                    St7UsesFresnel = st7UsesFresnel,
+                    St7FresnelPower = st7FresnelPower,
                     DiffuseTextureSlot = diffuseTextureSlot,
                     HasDualUvDiffuseMultiply = hasDualUvDiffuseMultiply,
                     Diffuse2TextureSlot = diffuse2TextureSlot,

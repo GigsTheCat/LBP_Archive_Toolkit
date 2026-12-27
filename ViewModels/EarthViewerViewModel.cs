@@ -26,6 +26,7 @@ namespace LbpArchiveToolkit.ViewModels
         private CancellationTokenSource? _iconLoadCts;
         private CancellationTokenSource? _stickerLoadCts;
         private CancellationTokenSource? _avatarLoadCts;
+        private int _badgeLoadSeq;
         private bool _isCleanedUp;
         private bool _hasAutoSelectedProjection;
 
@@ -324,6 +325,21 @@ namespace LbpArchiveToolkit.ViewModels
             }
         } = 0;
 
+        /// <summary>
+        /// Asset-version override for rendering the Earth: 0 = Auto (planet revision), 1 = LBP2, 2 = LBP3.
+        /// </summary>
+        public int RenderGameModeIndex
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    ReloadRenderAssetsForCurrentMode();
+                }
+            }
+        } = 0;
+
         public EarthProjectionMode ProjectionMode => ProjectionModeIndex switch
         {
             1 => EarthProjectionMode.SignedInt16,
@@ -476,7 +492,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                 _ = RunSafeAsync(() => LoadIconsAsync(_allSlots), "EarthViewerViewModel.LoadIconsAsync");
                 _ = RunSafeAsync(() => LoadCreatorAvatarAsync(data.User.IconHash), "EarthViewerViewModel.LoadCreatorAvatarAsync");
-                _ = RunSafeAsync(() => LoadCommonBadgeMeshesAsync(), "EarthViewerViewModel.LoadCommonBadgeMeshesAsync");
+                _ = RunSafeAsync(() => LoadCommonBadgeMeshesAsync(GetBadgePreferredGame()), "EarthViewerViewModel.LoadCommonBadgeMeshesAsync");
                 _ = RunSafeAsync(() => LoadPlanetStickersAsync(data), "EarthViewerViewModel.LoadPlanetStickersAsync");
             }
             catch (OperationCanceledException)
@@ -698,6 +714,21 @@ namespace LbpArchiveToolkit.ViewModels
                 PlanetTextureUpdated?.Invoke(bmp);
         }
 
+        private int GetBadgePreferredGame() =>
+            RenderGameModeIndex switch
+            {
+                1 => 2,
+                2 => 3,
+                _ => _planetLevelData != null ? InferPreferredGameVersion(_planetLevelData.RevisionHead) : 3
+            };
+
+        private void ReloadRenderAssetsForCurrentMode()
+        {
+            if (_isCleanedUp || _earthData == null) return;
+            _ = RunSafeAsync(() => LoadCommonBadgeMeshesAsync(GetBadgePreferredGame()), "EarthViewerViewModel.LoadCommonBadgeMeshesAsync");
+            _ = RunSafeAsync(() => LoadPlanetStickersAsync(_earthData), "EarthViewerViewModel.LoadPlanetStickersAsync");
+        }
+
         private async Task LoadPlanetStickersAsync(CreatorEarthData data)
         {
             if (_isCleanedUp) return;
@@ -722,13 +753,21 @@ namespace LbpArchiveToolkit.ViewModels
 
             try
             {
-                PlanetsArchiveStatusText = $"Fetching planet {TruncateHash(planetRef)}...";
-                byte[]? rawLevel = await AssetDownloader.FetchResourceBytesAsync(
-                    planetRef,
-                    _viewService.HttpClient,
-                    preferredGame: 3,
-                    maxBytes: 16 * 1024 * 1024,
-                    token).ConfigureAwait(false);
+                var cached = _cachedPlanetEntry;
+                byte[]? rawLevel = (cached != null && string.Equals(cached.Item1, planetRef, StringComparison.OrdinalIgnoreCase))
+                    ? cached.Item2
+                    : null;
+
+                if (rawLevel == null)
+                {
+                    PlanetsArchiveStatusText = $"Fetching planet {TruncateHash(planetRef)}...";
+                    rawLevel = await AssetDownloader.FetchResourceBytesAsync(
+                        planetRef,
+                        _viewService.HttpClient,
+                        preferredGame: 3,
+                        maxBytes: 16 * 1024 * 1024,
+                        token).ConfigureAwait(false);
+                }
 
                 if (token.IsCancellationRequested || _isCleanedUp) return;
                 if (rawLevel == null)
@@ -770,18 +809,21 @@ namespace LbpArchiveToolkit.ViewModels
                 var earthOverrides = earthBody?.OverridesByRegion;
                 _decorStatusNote = null;
 
+                int renderPreferredGame = ResolveRenderPreferredGame(RenderGameModeIndex, levelData.RevisionHead);
+                int earthMeshPreferredGame = InferPreferredGameVersion(levelData.RevisionHead);
+
                 // Load real earth2 & moon2 meshes with PMaterialOverride layers + decoration meshes in parallel.
                 var sharedMatMemo = new ConcurrentDictionary<string, LbpMaterialData?>(StringComparer.OrdinalIgnoreCase);
                 var sharedTexMemo = new ConcurrentDictionary<string, DecodedStickerImage?>(StringComparer.OrdinalIgnoreCase);
 
                 if (parsedDecors.Count > 0)
                 {
-                    _ = RunSafeAsync(() => LoadDecorationsAsync(parsedDecors, token), "EarthViewerViewModel.LoadDecorationsAsync");
+                    _ = RunSafeAsync(() => LoadDecorationsAsync(parsedDecors, renderPreferredGame, token), "EarthViewerViewModel.LoadDecorationsAsync");
                 }
 
                 if (ShowBackground && GameDataService.IsConfigured && levelData.Backdrop != null)
                 {
-                    _ = RunSafeAsync(() => LoadBackdropPlanAsync(levelData.Backdrop, sharedMatMemo, sharedTexMemo, token), "EarthViewerViewModel.LoadBackdropPlanAsync");
+                    _ = RunSafeAsync(() => LoadBackdropPlanAsync(levelData.Backdrop, sharedMatMemo, sharedTexMemo, renderPreferredGame, token), "EarthViewerViewModel.LoadBackdropPlanAsync");
                 }
 
                 // Resolve Planet Material layer textures (0..4) for both real earth2 mesh and procedural fallback.
@@ -799,7 +841,7 @@ namespace LbpArchiveToolkit.ViewModels
                     foreach (var ov in activeEarthLayers)
                     {
                         if (token.IsCancellationRequested || _isCleanedUp) return;
-                        var tex = await ResolveMaterialDiffuseTextureAsync(ov.MaterialRef!.Value.DisplayKey, sharedMatMemo, sharedTexMemo, token).ConfigureAwait(false);
+                        var tex = await ResolveMaterialDiffuseTextureAsync(ov.MaterialRef!.Value.DisplayKey, sharedMatMemo, sharedTexMemo, renderPreferredGame, token).ConfigureAwait(false);
                         if (tex.HasValue)
                         {
                             earthLayersResolved++;
@@ -809,10 +851,9 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                 }
 
-                // Match cloth_earth.mol's UV unwrap to the planet archive's game version (LBP3 re-unwrapped
-                // cloth_earth.mol's UvDecal chart, shifting LBP2 planets' stickers left relative to decorations).
-                // Keep preferredGame = 3 for materials/textures so updated shaders still load.
-                int earthMeshPreferredGame = InferPreferredGameVersion(levelData.RevisionHead);
+                // Keep cloth_earth.mol's UV unwrap matched to the planet archive's game version
+                // (LBP3 re-unwrapped cloth_earth.mol's UvDecal chart, shifting LBP2 stickers left)
+                // while allowing materials/textures/decorations to follow the user's RENDER switcher.
                 System.Windows.Rect? stickerAtlasUvBounds = null;
                 if (GameDataService.IsConfigured)
                 {
@@ -820,7 +861,7 @@ namespace LbpArchiveToolkit.ViewModels
                     var realEarth = await LbpCommonMeshes.LoadMeshAssetAsync(
                         earthMeshKey,
                         _viewService.HttpClient,
-                        3,
+                        renderPreferredGame,
                         token,
                         sharedTexMemo,
                         sharedMatMemo,
@@ -840,7 +881,7 @@ namespace LbpArchiveToolkit.ViewModels
                         realMoon = await LbpCommonMeshes.LoadMeshAssetAsync(
                             moonMeshKey,
                             _viewService.HttpClient,
-                            3,
+                            renderPreferredGame,
                             token,
                             sharedTexMemo,
                             sharedMatMemo,
@@ -1022,13 +1063,14 @@ namespace LbpArchiveToolkit.ViewModels
             string materialKey,
             ConcurrentDictionary<string, LbpMaterialData?> matMemo,
             ConcurrentDictionary<string, DecodedStickerImage?> texMemo,
+            int preferredGame,
             CancellationToken token)
         {
             LbpMaterialData? matData;
             if (!matMemo.TryGetValue(materialKey, out matData))
             {
                 byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
-                    materialKey, _viewService.HttpClient, 3, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
+                    materialKey, _viewService.HttpClient, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
                 matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
                 matMemo[materialKey] = matData;
             }
@@ -1041,7 +1083,7 @@ namespace LbpArchiveToolkit.ViewModels
                 return cachedTex;
 
             byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
-                texKey, _viewService.HttpClient, 3, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
+                texKey, _viewService.HttpClient, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
             var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
             texMemo[texKey] = decoded;
             return decoded;
@@ -1051,6 +1093,7 @@ namespace LbpArchiveToolkit.ViewModels
             PlanetBackdropData backdrop,
             ConcurrentDictionary<string, LbpMaterialData?> matMemo,
             ConcurrentDictionary<string, DecodedStickerImage?> texMemo,
+            int preferredGame,
             CancellationToken token)
         {
             if (_isCleanedUp || !GameDataService.IsConfigured) return;
@@ -1068,7 +1111,7 @@ namespace LbpArchiveToolkit.ViewModels
                     byte[]? planBytes = await AssetDownloader.FetchResourceBytesAsync(
                         backdrop.BackdropPlanRef.Value.DisplayKey,
                         _viewService.HttpClient,
-                        preferredGame: 3,
+                        preferredGame: preferredGame,
                         maxBytes: 12 * 1024 * 1024,
                         token).ConfigureAwait(false);
 
@@ -1096,7 +1139,7 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     if (token.IsCancellationRequested || _isCleanedUp) return;
                     var asset = await LbpCommonMeshes.LoadStaticMeshAssetAsync(
-                        key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                        key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
                     if (asset != null) loaded.Add(asset);
                 }
 
@@ -1106,7 +1149,7 @@ namespace LbpArchiveToolkit.ViewModels
                     {
                         if (token.IsCancellationRequested || _isCleanedUp) return;
                         var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
-                            key, _viewService.HttpClient, 3, token, texMemo, matMemo).ConfigureAwait(false);
+                            key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
                         if (asset != null) loaded.Add(asset);
                     }
                 }
@@ -1127,9 +1170,10 @@ namespace LbpArchiveToolkit.ViewModels
             }
         }
 
-        private async Task LoadCommonBadgeMeshesAsync()
+        private async Task LoadCommonBadgeMeshesAsync(int preferredGame)
         {
             if (_isCleanedUp || !GameDataService.IsConfigured) return;
+            int seq = Interlocked.Increment(ref _badgeLoadSeq);
             var token = _lifetimeCts.Token;
 
             try
@@ -1138,12 +1182,12 @@ namespace LbpArchiveToolkit.ViewModels
                 var texMemo = new ConcurrentDictionary<string, DecodedStickerImage?>(StringComparer.OrdinalIgnoreCase);
 
                 var levelTask = LbpCommonMeshes.LoadMeshAssetAsync(
-                    $"{LbpCommonMeshes.LevelBadgeGuid:x8}", _viewService.HttpClient, 3, token, texMemo, matMemo);
+                    $"{LbpCommonMeshes.LevelBadgeGuid:x8}", _viewService.HttpClient, preferredGame, token, texMemo, matMemo);
                 var advTask = LbpCommonMeshes.LoadMeshAssetAsync(
-                    $"{LbpCommonMeshes.AdventureBadgeGuid:x8}", _viewService.HttpClient, 3, token, texMemo, matMemo);
+                    $"{LbpCommonMeshes.AdventureBadgeGuid:x8}", _viewService.HttpClient, preferredGame, token, texMemo, matMemo);
 
                 await Task.WhenAll(levelTask, advTask).ConfigureAwait(false);
-                if (token.IsCancellationRequested || _isCleanedUp) return;
+                if (token.IsCancellationRequested || _isCleanedUp || seq != Volatile.Read(ref _badgeLoadSeq)) return;
 
                 var levelAsset = await levelTask.ConfigureAwait(false);
                 var advAsset = await advTask.ConfigureAwait(false);
@@ -1151,7 +1195,7 @@ namespace LbpArchiveToolkit.ViewModels
 
                 await _viewService.InvokeOnUIThreadAsync(() =>
                 {
-                    if (_isCleanedUp || token.IsCancellationRequested) return;
+                    if (_isCleanedUp || token.IsCancellationRequested || seq != Volatile.Read(ref _badgeLoadSeq)) return;
                     _levelBadgeAsset = levelAsset;
                     _adventureBadgeAsset = advAsset;
                     if (UseAuthenticBadges)
@@ -1173,7 +1217,15 @@ namespace LbpArchiveToolkit.ViewModels
             return 3;
         }
 
-        private async Task LoadDecorationsAsync(List<PlanetDecorationInfo> decorInfos, CancellationToken token)
+        internal static int ResolveRenderPreferredGame(int renderGameModeIndex, int revisionHead) =>
+            renderGameModeIndex switch
+            {
+                1 => 2, // LBP2
+                2 => 3, // LBP3
+                _ => InferPreferredGameVersion(revisionHead)
+            };
+
+        private async Task LoadDecorationsAsync(List<PlanetDecorationInfo> decorInfos, int preferredGame, CancellationToken token)
         {
             if (_isCleanedUp || decorInfos.Count == 0) return;
 
@@ -1194,7 +1246,7 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     if (token.IsCancellationRequested || _isCleanedUp) return;
                     var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
-                        key, _viewService.HttpClient, 3, token, texMemo, matMemo, preBakeDiffuse: false).ConfigureAwait(false);
+                        key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo, preBakeDiffuse: false).ConfigureAwait(false);
                     assetCache[key] = asset;
                 }
                 catch (OperationCanceledException) { }

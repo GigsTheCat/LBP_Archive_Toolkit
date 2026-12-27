@@ -76,6 +76,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 Diffuse2UvTransform;
             public Vector4 EmissiveTexTint;
             public Vector4 NormalUvTransform;
+            public Vector4 St7Params;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -124,6 +125,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 NormalUvTransform { get; set; } = new(1, 1, 0, 0);
+            public Vector4 St7Params { get; init; } = Vector4.Zero;
             public float BumpLevel { get; init; }
             public float SpecPower { get; init; } = 18f;
             public float SpecIntensity { get; init; }
@@ -137,6 +139,7 @@ namespace LbpArchiveToolkit.Rendering
             public bool IsUnlit { get; init; }
             public bool IsTransparent { get; init; }
             public bool IsAdditive { get; init; }
+            public bool IsSmokyAdditive { get; init; }
             public bool IgnoreAlphaForAdditive { get; init; }
             public bool IsGlass { get; init; }
             public byte AlphaMode { get; init; }
@@ -245,7 +248,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private GpuTexture? _stickerAtlasTex;
         private readonly GpuMesh _atmoSphereMesh;
-        private Vector3 _moonCenter = new(1.52f, 0.56f, -1.95f);
+        private Vector3 _moonCenter = new(2.70f, 0.56f, -1.95f);
         private float _moonRadius = 0.50f;
         private float _globeRadius = 1.65f;
         private bool _hasMoon;
@@ -1382,7 +1385,7 @@ namespace LbpArchiveToolkit.Rendering
                 }
 
                 bool bindSticker = item.AllowStickerOverlay && _stickerAtlasTex != null;
-                float additiveFlag = item.IsAdditive ? (item.IgnoreAlphaForAdditive ? 2f : 1f) : 0f;
+                float additiveFlag = item.IsSmokyAdditive ? 3f : (item.IsAdditive ? (item.IgnoreAlphaForAdditive ? 2f : 1f) : 0f);
 
                 var cb = new ObjectConstants
                 {
@@ -1418,12 +1421,13 @@ namespace LbpArchiveToolkit.Rendering
                         (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
                     Diffuse2UvTransform = diff2UvXform,
                     EmissiveTexTint = new Vector4(item.EmissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f),
-                    NormalUvTransform = normUvXform
+                    NormalUvTransform = normUvXform,
+                    St7Params = item.St7Params
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
                 if (transparentPass)
-                    _context.OMSetBlendState(item.IsAdditive ? _blendAdditive : _blendAlpha);
+                    _context.OMSetBlendState((item.IsAdditive && !item.IsSmokyAdditive) ? _blendAdditive : _blendAlpha);
 
                 _context.PSSetSampler(0, GetOrCreateSampler(item.AddressU, item.AddressV, item.SurfaceSoftness > 0.3f));
                 _context.PSSetSampler(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, item.SurfaceSoftness > 0.3f));
@@ -1558,7 +1562,10 @@ namespace LbpArchiveToolkit.Rendering
         internal static bool ShouldUseAdditiveRayPath(LbpMaterialData? md, bool allowStickerOverlay)
         {
             if (md == null || !md.IsAdditiveBlend || md.IsAlphaClip) return false;
-            return !md.IsGlass && !allowStickerOverlay;
+            // Match brdf.cg: only GLASS materials (e.g. dcc_proc_window.gmat, LBP2 deco_icicles_refract.gmat)
+            // bypass the additive shortcut; non-glass alphaMode 3 earth layers (dcc_lanternpower.gmat on
+            // Apple-hime, dcc_proc_speed.gmat on v0rtex2002) genuinely render additively / invisible when dark.
+            return !md.IsGlass;
         }
 
         private void AddAssetDraws(
@@ -1700,6 +1707,17 @@ namespace LbpArchiveToolkit.Rendering
                         staticOx = uvSample.OffsetX;
                         staticOy = uvSample.OffsetY;
                     }
+                    else if (md.DiffuseTextureSlot < 0 && md.SpecularTextureSlot >= 0)
+                    {
+                        var specSample = md.SampleSpecularUvTransform(0.0, uvSx, uvSy);
+                        if (specSample.HasUv)
+                        {
+                            staticSx = specSample.ScaleX;
+                            staticSy = specSample.ScaleY;
+                            staticOx = specSample.OffsetX;
+                            staticOy = specSample.OffsetY;
+                        }
+                    }
                     var opSample = md.SampleOpacityUvTransform(0.0, uvSx, uvSy);
                     if (opSample.HasUv)
                     {
@@ -1730,6 +1748,7 @@ namespace LbpArchiveToolkit.Rendering
                 bool isAlphaClippedAdditive = md?.IsAdditiveBlend == true && md?.IsAlphaClip == true;
                 bool isGlass = md?.IsGlass == true;
                 bool isAdditive = ShouldUseAdditiveRayPath(md, allowStickerOverlay);
+                bool isSmokyAdditive = isAdditive && allowStickerOverlay && md?.HasOpacityPort != true && md?.HasSelfIlluminationPort != true;
                 bool ignoreAlphaForAdditive = isAdditive && md?.IsAdditiveNoAlpha == true;
                 // Match brdf.cg: PROPERTIES & GLASS without an OPACITY port writes illumination = tintcol.w (1.0).
                 bool isSolidGlass = isGlass && opTex == null && md?.HasOpacityPort != true && !isAdditive;
@@ -1804,6 +1823,19 @@ namespace LbpArchiveToolkit.Rendering
                     emissiveColor = new Vector4(emissiveTexTint, 1.5f);
                 }
 
+                var st7Params = Vector4.Zero;
+                if (md?.HasSt7Port == true)
+                {
+                    if (md.St7Color is { } st7c)
+                    {
+                        st7Params.X = Math.Max(0f, st7c.R);
+                        st7Params.Y = Math.Max(0f, st7c.G);
+                        st7Params.Z = Math.Max(0f, st7c.B);
+                    }
+                    if (md.St7UsesFresnel)
+                        st7Params.W = Math.Max(0.1f, md.St7FresnelPower);
+                }
+
                 targetDraws.Add(new DrawItem
                 {
                     Mesh = gpuMesh,
@@ -1823,6 +1855,7 @@ namespace LbpArchiveToolkit.Rendering
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     NormalUvTransform = new Vector4(normSx, normSy, normOx, normOy),
+                    St7Params = st7Params,
                     BumpLevel = bump,
                     SpecPower = specPower,
                     SpecIntensity = specIntensity,
@@ -1835,6 +1868,7 @@ namespace LbpArchiveToolkit.Rendering
                     IsTwoSided = md?.IsTwoSided != false,
                     IsTransparent = isTransparent,
                     IsAdditive = isAdditive,
+                    IsSmokyAdditive = isSmokyAdditive,
                     IgnoreAlphaForAdditive = ignoreAlphaForAdditive,
                     IsGlass = isGlass,
                     AlphaMode = md?.AlphaMode ?? 0,

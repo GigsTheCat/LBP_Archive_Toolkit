@@ -43,6 +43,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gDiffuse2UvTransform; // xy = scale, zw = offset
                 float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = multiply by gDiffuse2Tex (0..1)
                 float4 gNormalUvTransform;   // xy = scale, zw = offset (independent from diffuse UV for flowing normal maps)
+                float4 gSt7Params;           // rgb = linear ST7 color (color += ambient * ST7), w = ST7 Fresnel power (0 = off)
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -210,6 +211,19 @@ namespace LbpArchiveToolkit.Rendering
                     float rayAlpha = saturate(alpha);
                     float3 addOut = glow * rayAlpha * 0.42;
                     float addAlpha = saturate(max(addOut.r, max(addOut.g, addOut.b)));
+                    if (additiveMode > 2.5)
+                    {
+                        // Smoky translucent silhouette for non-glowing alphaMode 3 earth layers without OPACITY/SELF_ILLUM
+                        // (e.g. v0rtex2002's dcc_proc_speed.gmat with editorColor=0xFF000000), matching the real game's haze & contours.
+                        float3 Nsm = normalize(input.WorldNrm);
+                        if (!isFrontFace) Nsm = -Nsm;
+                        float3 Vsm = normalize(gCameraPos.xyz - input.WorldPos);
+                        float ndv = saturate(dot(Nsm, Vsm));
+                        float fres = pow(1.0 - ndv, 2.2);
+                        float3 smokeCol = float3(0.36, 0.38, 0.41) * lerp(0.78, 0.32, fres) + addOut;
+                        float smokeAlpha = max(addAlpha, lerp(0.24, 0.54, fres));
+                        return float4(smokeCol * smokeAlpha, smokeAlpha);
+                    }
                     return float4(addOut, addAlpha);
                 }
 
@@ -383,6 +397,18 @@ namespace LbpArchiveToolkit.Rendering
                              + rimLight
                              + envSheen
                              + emissive;
+
+                // Match cwlib brdf.cg ST7 port (BrdfPort.UNKNOWN = 7): color += ambcol * ST7
+                if (any(gSt7Params.xyz > 0.0) || gSt7Params.w > 0.0)
+                {
+                    float3 st7 = gSt7Params.xyz;
+                    if (gSt7Params.w > 0.0)
+                    {
+                        float st7F = pow(saturate(1.0 - NdotV), clamp(gSt7Params.w * 2.0, 0.8, 5.0));
+                        st7 += float3(st7F, st7F, st7F);
+                    }
+                    color += ambient * st7;
+                }
 
                 // Subtle distance fog for deep backdrop rooms
                 if (gFogColor.a > 0.001 && camDist > gRimColor.a)
