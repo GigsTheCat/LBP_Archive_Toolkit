@@ -433,6 +433,71 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_DualAnimatedMultiply_PreservesBothTexturesAndClearsRedundantOpacity()
+    {
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+
+        I32(w, 0x2E08); // ALPHA_CLIP
+        F32(w, 0.5f);
+        w.Add(0x00);    // alphaLayer
+        w.Add(0x00);    // alphaMode
+        w.Add(0x00);    // shadowCastMode
+        F32(w, 0.5f); F32(w, 1.0f); F32(w, 1.0f); F32(w, 0.01f);
+        for (int i = 0; i < 4; i++) I32(w, 0);
+        I32(w, 0); // ps3BinaryCode
+        // textures: slot 0 = fireflakes (375129), slot 1 = 1bitcloud (375130)
+        I32(w, 0); w.Add(2); I32(w, 375129);
+        I32(w, 0); w.Add(2); I32(w, 375130);
+        for (int i = 2; i < 8; i++) { I32(w, 0); w.Add(0); }
+        I32(w, 0); I32(w, 0);
+
+        void WriteAnim(float[] yKeys, string name, byte mask)
+        {
+            F32(w, 0.5f); F32(w, 0.5f); F32(w, 0f); F32(w, 0f);
+            I32(w, yKeys.Length);
+            foreach (float k in yKeys) F32(w, k);
+            I32(w, name.Length);
+            foreach (char c in name) w.Add((byte)c);
+            w.Add(mask);
+        }
+        void WriteBox(int type, int p0 = 0, int p1 = 0, int unit = 0, float[]? animKeys = null, string animName = "")
+        {
+            I32(w, type); I32(w, 8);
+            I32(w, p0); I32(w, p1); I32(w, 0); I32(w, 0); I32(w, 0); I32(w, unit); I32(w, 0); I32(w, 0);
+            ZeroBytes(w, 16); I32(w, 0);
+            if (animKeys != null) WriteAnim(animKeys, animName, 8);
+            else WriteAnim([], "", 0);
+            WriteAnim([], "", 0);
+        }
+
+        // [0] OUTPUT, [1] THING_COLOR, [2] TEX(0), [3] TEX(1), [4] MUL, [5] MUL
+        I32(w, 6);
+        WriteBox(0);
+        WriteBox(2);
+        WriteBox(1, BitConverter.SingleToInt32Bits(0.5f), BitConverter.SingleToInt32Bits(0.5f), 0, [0f, -0.5f, -1f], "b2");
+        WriteBox(1, BitConverter.SingleToInt32Bits(0.25f), BitConverter.SingleToInt32Bits(0.25f), 1, [0f, -0.25f, -0.5f], "b3");
+        WriteBox(10);
+        WriteBox(10);
+
+        I32(w, 7);
+        void Wire(int bf, int bt, byte pt) { I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5); }
+        Wire(1, 4, 0); Wire(2, 4, 1); Wire(4, 5, 0); Wire(3, 5, 1);
+        Wire(5, 0, 0); Wire(5, 0, 1); Wire(5, 0, 4); // DIFFUSE, OPACITY, SELF_ILLUM
+
+        var mat = LbpMaterialData.TryParse(new LbpResourceContainer { RevisionHead = 0x340, CompressionFlags = 0, Data = [.. w] });
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasDualUvDiffuseMultiply);
+        Assert.True(mat.DiffuseTextureSlot >= 0 && mat.Diffuse2TextureSlot >= 0);
+        Assert.NotEqual(mat.DiffuseTextureSlot, mat.Diffuse2TextureSlot);
+        Assert.Equal(-1, mat.OpacityTextureSlot);
+        Assert.Equal(mat.DiffuseTextureSlot, mat.SelfIlluminationTextureSlot);
+        Assert.True(mat.HasDiffuse2UvAnimation);
+    }
+
+    [Fact]
     public void PlanetTextureCompositor_AppliesRgb565TintInLinearSpace()
     {
         // Half-gray sticker (sRGB ~128/255) on dark gray background, tinted to ~50% of neutral 0xAD55.

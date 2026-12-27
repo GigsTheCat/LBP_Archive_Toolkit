@@ -1340,6 +1340,7 @@ namespace LbpArchiveToolkit.Rendering
                 var uvXform = item.UvTransform;
                 var opUvXform = item.OpacityUvTransform;
                 var normUvXform = item.NormalUvTransform;
+                var diff2UvXform = item.Diffuse2UvTransform;
                 var emissive = item.EmissiveColor;
 
                 if (item.MaterialData != null && item.MaterialData.HasAnimation)
@@ -1358,6 +1359,13 @@ namespace LbpArchiveToolkit.Rendering
                     if (normSample.HasUv)
                     {
                         normUvXform = new Vector4(normSample.ScaleX, normSample.ScaleY, normSample.OffsetX, normSample.OffsetY);
+                    }
+                    if (item.MaterialData.Diffuse2TextureSlot != item.MaterialData.DiffuseTextureSlot &&
+                        item.MaterialData.HasDiffuse2UvAnimation)
+                    {
+                        var d2Sample = item.MaterialData.SampleDiffuse2UvTransform(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                        if (d2Sample.HasUv)
+                            diff2UvXform = new Vector4(d2Sample.ScaleX, d2Sample.ScaleY, d2Sample.OffsetX, d2Sample.OffsetY);
                     }
                     if (sample.HasColor)
                     {
@@ -1408,7 +1416,7 @@ namespace LbpArchiveToolkit.Rendering
                         item.HasConstSpecular ? 1f : 0f,
                         item.Diffuse2Tex != null ? 1f : 0f,
                         (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
-                    Diffuse2UvTransform = item.Diffuse2UvTransform,
+                    Diffuse2UvTransform = diff2UvXform,
                     EmissiveTexTint = new Vector4(item.EmissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f),
                     NormalUvTransform = normUvXform
                 };

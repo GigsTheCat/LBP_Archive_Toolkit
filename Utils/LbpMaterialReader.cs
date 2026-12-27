@@ -239,6 +239,18 @@ namespace LbpArchiveToolkit.Utils
         public MaterialTextureBoxInfo? Diffuse2TextureBox =>
             Diffuse2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Diffuse2TextureSlot) : null;
 
+        public MaterialTextureBoxInfo? Diffuse2AnimatedTextureBox =>
+            Diffuse2TextureSlot >= 0
+                ? (Diffuse2TextureSlot == DiffuseTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == Diffuse2TextureSlot && b.HasUvAnimation)
+                    : TextureBoxes.FirstOrDefault(b => b.TextureUnit == Diffuse2TextureSlot && b.HasUvAnimation))
+                : null;
+
+        public bool HasDiffuse2UvAnimation => Diffuse2AnimatedTextureBox != null;
+
+        public LbpTextureWrap Diffuse2WrapS => Diffuse2TextureSlot >= 0 ? GetWrapS(Diffuse2TextureSlot) : PrimaryWrapS;
+        public LbpTextureWrap Diffuse2WrapT => Diffuse2TextureSlot >= 0 ? GetWrapT(Diffuse2TextureSlot) : PrimaryWrapT;
+
         public bool IsTwoSided => (Flags & GfxFlagTwoSided) != 0;
         public bool IsAlphaClip => (Flags & GfxFlagAlphaClip) != 0;
         public bool IsGlass => AlphaLayer == 0xC0;
@@ -342,7 +354,7 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation;
+        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -438,6 +450,19 @@ namespace LbpArchiveToolkit.Utils
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
             return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+        }
+
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleDiffuse2UvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var d2Box = Diffuse2AnimatedTextureBox ??
+                (Diffuse2TextureSlot == DiffuseTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == Diffuse2TextureSlot)
+                    : Diffuse2TextureBox);
+            if (d2Box != null)
+                return SampleBoxUvTransform(d2Box, Diffuse2WrapS, Diffuse2WrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            return (false, overrideUvScaleX, overrideUvScaleY, 0f, 0f);
         }
 
         public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleNormalUvTransform(
@@ -1061,6 +1086,7 @@ namespace LbpArchiveToolkit.Utils
                 MaterialGraphNode[] graphNodes = [];
                 MaterialGraphWire[] graphWires = [];
                 int diffuseOutputBox = -1;
+                int opacityOutputBox = -1;
                 int selfIlluminationOutputBox = -1;
                 bool hasComplexDiffuseGraph = false;
                 bool hasDualUvDiffuseMultiply = false;
@@ -1490,6 +1516,8 @@ namespace LbpArchiveToolkit.Utils
                                         break;
                                     case BrdfPortOpacity:
                                         hasOpacityPort = true;
+                                        if (opacityOutputBox < 0)
+                                            opacityOutputBox = boxFrom;
                                         if (opacityTextureSlot < 0)
                                             opacityTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         if (opacityChannel < 0)
@@ -1610,7 +1638,8 @@ namespace LbpArchiveToolkit.Utils
                                         int c1 = parsedNodes[b1].Params.Length > 4 ? parsedNodes[b1].Params[4] : 0;
                                         bool distinctUv = c0 != c1 && (!parsedNodes[b0].HasAnimation || !parsedNodes[b1].HasAnimation);
                                         bool dualSampleSameTex = u0 == u1 && c0 == c1;
-                                        if (distinctUv || dualSampleSameTex)
+                                        bool dualAnimated = parsedNodes[b0].HasAnimation && parsedNodes[b1].HasAnimation;
+                                        if (distinctUv || dualSampleSameTex || dualAnimated)
                                         {
                                             hasDualUvDiffuseMultiply = true;
                                             // Keep the animated box on slot 0 (DiffuseTex) so UV scrolling updates it,
@@ -1641,6 +1670,11 @@ namespace LbpArchiveToolkit.Utils
 
                                             if (selfIlluminationOutputBox == diffuseOutputBox)
                                                 selfIlluminationTextureSlot = diffuseTextureSlot;
+                                            // When OPACITY is wired to the exact same dual-multiply node (e.g.
+                                            // dcc_proc_fireflakes.gmat), PS_Main already computes texCol.a * texCol2.a,
+                                            // so binding a single texture to gOpacityTex would drop the other factor.
+                                            if (opacityOutputBox == diffuseOutputBox)
+                                                opacityTextureSlot = -1;
                                         }
                                     }
                                 }
