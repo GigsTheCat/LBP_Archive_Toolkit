@@ -1767,7 +1767,8 @@ namespace LbpArchiveToolkit.Rendering
                     ReflectTex = refTex,
                     BaseColor = baseColor,
                     EmissiveTexTint = emissiveTexTint,
-                    EmissiveMultiplyDiffuse2 = diff2Tex != null && md != null && md.SelfIlluminationTextureSlot == md.DiffuseTextureSlot && md.Diffuse2TextureSlot == md.DiffuseTextureSlot,
+                    EmissiveMultiplyDiffuse2 = diff2Tex != null && md != null && md.HasDualUvDiffuseMultiply &&
+                        (md.SelfIlluminationTextureSlot == md.DiffuseTextureSlot || md.SelfIlluminationTextureSlot == md.Diffuse2TextureSlot),
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     BumpLevel = bump,

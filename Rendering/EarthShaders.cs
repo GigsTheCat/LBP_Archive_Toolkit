@@ -193,7 +193,12 @@ namespace LbpArchiveToolkit.Rendering
                     float3 em = gEmissiveColor.rgb * gEmissiveColor.a;
                     if (gMatFlags2.y > 0.5)
                     {
-                        em += SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
+                        float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
+                        if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
+                        {
+                            emTex *= SrgbToLinear(texCol2.rgb);
+                        }
+                        em += emTex * gEmissiveTexTint.rgb;
                     }
                     float3 glow = (addCol + em) * max(0.35, gAmbientColor.a);
                     glow = LinearToSrgb(AcesToneMap(glow));

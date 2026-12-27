@@ -1039,6 +1039,7 @@ namespace LbpArchiveToolkit.Utils
                 MaterialGraphNode[] graphNodes = [];
                 MaterialGraphWire[] graphWires = [];
                 int diffuseOutputBox = -1;
+                int selfIlluminationOutputBox = -1;
                 bool hasComplexDiffuseGraph = false;
                 bool hasDualUvDiffuseMultiply = false;
                 int diffuse2TextureSlot = -1;
@@ -1469,6 +1470,8 @@ namespace LbpArchiveToolkit.Utils
                                         break;
                                     case BrdfPortSelfIllumination:
                                         hasSelfIlluminationPort = true;
+                                        if (selfIlluminationOutputBox < 0)
+                                            selfIlluminationOutputBox = boxFrom;
                                         if (selfIlluminationTextureSlot < 0)
                                             selfIlluminationTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
@@ -1566,12 +1569,26 @@ namespace LbpArchiveToolkit.Utils
                                         int u1 = boxTexUnits[b1];
                                         int c0 = parsedNodes[b0].Params.Length > 4 ? parsedNodes[b0].Params[4] : 0;
                                         int c1 = parsedNodes[b1].Params.Length > 4 ? parsedNodes[b1].Params[4] : 0;
-                                        bool distinctUvStatic = c0 != c1 && !parsedNodes[b0].HasAnimation && !parsedNodes[b1].HasAnimation;
+                                        bool distinctUv = c0 != c1 && (!parsedNodes[b0].HasAnimation || !parsedNodes[b1].HasAnimation);
                                         bool dualSampleSameTex = u0 == u1 && c0 == c1;
-                                        if (distinctUvStatic || dualSampleSameTex)
+                                        if (distinctUv || dualSampleSameTex)
                                         {
                                             hasDualUvDiffuseMultiply = true;
-                                            if (diffuseTextureSlot == u0)
+                                            // Keep the animated box on slot 0 (DiffuseTex) so UV scrolling updates it,
+                                            // and put the static mask/secondary texture on slot 1 (Diffuse2Tex).
+                                            if (parsedNodes[b0].HasAnimation && !parsedNodes[b1].HasAnimation)
+                                            {
+                                                diffuseTextureSlot = u0;
+                                                diffuse2TextureSlot = u1;
+                                                diffuse2UvChannel = c1;
+                                            }
+                                            else if (parsedNodes[b1].HasAnimation && !parsedNodes[b0].HasAnimation)
+                                            {
+                                                diffuseTextureSlot = u1;
+                                                diffuse2TextureSlot = u0;
+                                                diffuse2UvChannel = c0;
+                                            }
+                                            else if (diffuseTextureSlot == u0)
                                             {
                                                 diffuse2TextureSlot = u1;
                                                 diffuse2UvChannel = c1;
@@ -1582,6 +1599,9 @@ namespace LbpArchiveToolkit.Utils
                                                 diffuse2TextureSlot = u0;
                                                 diffuse2UvChannel = c0;
                                             }
+
+                                            if (selfIlluminationOutputBox == diffuseOutputBox)
+                                                selfIlluminationTextureSlot = diffuseTextureSlot;
                                         }
                                     }
                                 }
