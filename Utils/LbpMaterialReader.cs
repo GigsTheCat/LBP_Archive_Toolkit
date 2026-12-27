@@ -1522,22 +1522,53 @@ namespace LbpArchiveToolkit.Utils
                                 diffuseTextureSlots = [.. texSlotSet];
                                 hasComplexDiffuseGraph = complexOp || texSlotSet.Count > 1;
 
-                                // Detect direct MULTIPLY(texA[ch0], texB[ch1]) so the shader evaluates both UV
-                                // channels accurately instead of baking both textures with a single UV coordinate.
-                                if (boxTypes[diffuseOutputBox] == BoxTypeMultiply && incomingByBox[diffuseOutputBox] is { Count: 2 } mulInc)
+                                // Detect MULTIPLY(texA, texB) on distinct UV channels (e.g. Christmas card / bell)
+                                // or two distinct TEXTURE_SAMPLE nodes inside a MULTIPLY chain with THING_COLOR
+                                // (e.g. proc_garage_liquid_moving_glassy.gmat's b1 * b2 * THING_COLOR).
+                                if (boxTypes[diffuseOutputBox] == BoxTypeMultiply)
                                 {
-                                    int b0 = mulInc[0].BoxFrom;
-                                    int b1 = mulInc[1].BoxFrom;
-                                    if (boxTypes[b0] == BoxTypeTextureSample && boxTypes[b1] == BoxTypeTextureSample)
+                                    var diffTexBoxes = new List<int>(2);
+                                    var qStack = new Stack<int>();
+                                    var qVis = new HashSet<int>();
+                                    bool onlyMulAndColor = true;
+                                    qStack.Push(diffuseOutputBox);
+                                    qVis.Add(diffuseOutputBox);
+                                    while (qStack.Count > 0)
                                     {
+                                        int cur = qStack.Pop();
+                                        int cbt = boxTypes[cur];
+                                        if (cbt == BoxTypeTextureSample)
+                                        {
+                                            int cu = boxTexUnits[cur];
+                                            if (cu >= 0 && cu < 8 && textures[cu].HasValue)
+                                                diffTexBoxes.Add(cur);
+                                            continue;
+                                        }
+                                        if (cbt is BoxTypeThingColor or BoxTypeColor)
+                                            continue;
+                                        if (cbt == BoxTypeMultiply && incomingByBox[cur] is { } mulPrev)
+                                        {
+                                            foreach (var (prev, _) in mulPrev)
+                                            {
+                                                if (qVis.Add(prev)) qStack.Push(prev);
+                                            }
+                                            continue;
+                                        }
+                                        onlyMulAndColor = false;
+                                        break;
+                                    }
+
+                                    if (onlyMulAndColor && diffTexBoxes.Count == 2)
+                                    {
+                                        int b0 = diffTexBoxes[0];
+                                        int b1 = diffTexBoxes[1];
                                         int u0 = boxTexUnits[b0];
                                         int u1 = boxTexUnits[b1];
                                         int c0 = parsedNodes[b0].Params.Length > 4 ? parsedNodes[b0].Params[4] : 0;
                                         int c1 = parsedNodes[b1].Params.Length > 4 ? parsedNodes[b1].Params[4] : 0;
-                                        if (u0 >= 0 && u0 < 8 && textures[u0].HasValue &&
-                                            u1 >= 0 && u1 < 8 && textures[u1].HasValue &&
-                                            c0 != c1 &&
-                                            !parsedNodes[b0].HasAnimation && !parsedNodes[b1].HasAnimation)
+                                        bool distinctUvStatic = c0 != c1 && !parsedNodes[b0].HasAnimation && !parsedNodes[b1].HasAnimation;
+                                        bool dualSampleSameTex = u0 == u1 && c0 == c1;
+                                        if (distinctUvStatic || dualSampleSameTex)
                                         {
                                             hasDualUvDiffuseMultiply = true;
                                             if (diffuseTextureSlot == u0)

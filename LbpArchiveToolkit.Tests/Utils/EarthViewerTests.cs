@@ -1495,6 +1495,37 @@ public sealed class EarthViewerTests : IDisposable
     }
 
     [Fact]
+    public void PlanetLevelParser_PreservesNullStitchingOverrides_OnImaTakaAndAbsenceOnCh7my()
+    {
+        string? workspaceDir = FindSamplePlanetsDirectory();
+        if (workspaceDir == null) return;
+
+        uint[] stitchRegions = [0xD9E6B274u, 0xD9E6B278u, 0xD9E6B27Cu, 0xD9E6B280u];
+
+        string imaPath = Path.Combine(workspaceDir, "ima_taka_planet_20ebf65d.bin");
+        if (File.Exists(imaPath))
+        {
+            var ima = PlanetLevelParser.Parse(File.ReadAllBytes(imaPath));
+            Assert.NotNull(ima?.Earth);
+            foreach (uint rid in stitchRegions)
+            {
+                Assert.True(ima!.Earth!.OverridesByRegion.TryGetValue(rid, out var ov), $"Expected stitching override 0x{rid:X8} on ima_taka.");
+                Assert.Null(ov.MaterialRef);
+                Assert.Null(ov.MaterialPlanRef);
+            }
+        }
+
+        string chPath = Path.Combine(workspaceDir, "CH7MY_planet_784ffee0.bin");
+        if (File.Exists(chPath))
+        {
+            var ch = PlanetLevelParser.Parse(File.ReadAllBytes(chPath));
+            Assert.NotNull(ch?.Earth);
+            foreach (uint rid in stitchRegions)
+                Assert.False(ch!.Earth!.OverridesByRegion.ContainsKey(rid));
+        }
+    }
+
+    [Fact]
     public void PlanetLevelParser_ExtractsBoneLocalPosesAndUniformDecorationScales_FromSamplePlanets()
     {
         string? workspaceDir = FindSamplePlanetsDirectory();

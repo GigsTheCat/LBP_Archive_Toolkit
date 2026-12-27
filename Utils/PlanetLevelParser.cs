@@ -34,7 +34,9 @@ namespace LbpArchiveToolkit.Utils
             var map = new Dictionary<uint, PlanetRegionOverride>();
             foreach (var ov in list)
             {
-                if (ov.MaterialRef.HasValue)
+                // Preserve explicit null material/plan overrides (e.g. hidden continent stitching)
+                // without letting a null entry clobber an earlier real override for the same region.
+                if (ov.MaterialRef.HasValue || !map.ContainsKey(ov.RegionId))
                     map[ov.RegionId] = ov;
             }
             return map;

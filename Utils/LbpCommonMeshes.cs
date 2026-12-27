@@ -247,6 +247,11 @@ namespace LbpArchiveToolkit.Utils
 
                 if (regionOverrides != null && regionKey != 0 && regionOverrides.TryGetValue(regionKey, out var ov))
                 {
+                    // An explicit null material & plan override hides the region (e.g. continent stitching
+                    // regions 0xD9E6B274..0xD9E6B280 on non-fabric/glossy planet layers).
+                    if (!ov.MaterialRef.HasValue && !ov.MaterialPlanRef.HasValue)
+                        continue;
+
                     if (ov.MaterialRef.HasValue)
                         effectiveMatRef = ov.MaterialRef;
                     if (float.IsFinite(ov.UvScaleX) && Math.Abs(ov.UvScaleX) > 0.01f)

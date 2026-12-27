@@ -41,7 +41,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gSpecularColor;  // rgb = constant specular tint (linear), a = reflectMixWeight (0..1)
                 float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), z = hasDiffuse2 (0..1), w = diffuse2UvChannel (0 or 1)
                 float4 gDiffuse2UvTransform; // xy = scale, zw = offset
-                float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = unused
+                float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = multiply by gDiffuse2Tex (0..1)
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -154,13 +154,14 @@ namespace LbpArchiveToolkit.Rendering
                 float isGlass = gExtraParams.z;
                 float additiveMode = gExtraParams.w;
 
-                // Sample diffuse albedo (plus optional second UV-channel multiply texture)
+                // Sample diffuse albedo (plus optional second multiply texture, e.g. dual-UV or b1*b2)
                 float4 texCol = gMatFlags.x > 0.5
                     ? SampleTex(gDiffuseTex, gSamplerWrap, input.Uv0, seamless)
                     : float4(1.0, 1.0, 1.0, 1.0);
+                float4 texCol2 = float4(1.0, 1.0, 1.0, 1.0);
                 if (gExtraParams3.z > 0.5)
                 {
-                    float4 texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvDiff2, seamless);
+                    texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvDiff2, seamless);
                     texCol *= texCol2;
                 }
 
@@ -352,6 +353,10 @@ namespace LbpArchiveToolkit.Rendering
                 if (gMatFlags2.y > 0.5)
                 {
                     float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
+                    if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
+                    {
+                        emTex *= SrgbToLinear(texCol2.rgb);
+                    }
                     emissive += emTex * gEmissiveTexTint.rgb * 0.85;
                 }
 

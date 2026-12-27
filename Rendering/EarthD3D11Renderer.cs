@@ -119,6 +119,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 BaseColor { get; set; } = Vector4.One;
             public Vector4 EmissiveColor { get; set; } = Vector4.Zero;
             public Vector3 EmissiveTexTint { get; init; } = Vector3.One;
+            public bool EmissiveMultiplyDiffuse2 { get; init; }
             public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
             public float BumpLevel { get; init; }
@@ -1400,7 +1401,7 @@ namespace LbpArchiveToolkit.Rendering
                         item.Diffuse2Tex != null ? 1f : 0f,
                         (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
                     Diffuse2UvTransform = item.Diffuse2UvTransform,
-                    EmissiveTexTint = new Vector4(item.EmissiveTexTint, 1f)
+                    EmissiveTexTint = new Vector4(item.EmissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -1562,25 +1563,43 @@ namespace LbpArchiveToolkit.Rendering
                 var opAddrV = md != null ? MapWrapMode(md.OpacityWrapT) : addrV;
                 bool useSeamless = false;
 
+                float uvSx = float.IsFinite(prim.UvScaleX) && Math.Abs(prim.UvScaleX) > 0.01f ? prim.UvScaleX : 1f;
+                float uvSy = float.IsFinite(prim.UvScaleY) && Math.Abs(prim.UvScaleY) > 0.01f ? prim.UvScaleY : 1f;
                 GpuTexture? diffTex = null;
                 GpuTexture? diff2Tex = null;
-                var diff2UvTransform = new Vector4(1f, 1f, 0f, 0f);
+                var diff2UvTransform = new Vector4(uvSx, uvSy, 0f, 0f);
                 bool usedBakedDiffuse = false;
                 DecodedStickerImage? effectiveDiffuse = prim.DiffuseTexture;
-                if (md?.HasDualUvDiffuseMultiply == true && prim.DiffuseGraphTextures != null)
+                if (md?.HasDualUvDiffuseMultiply == true)
                 {
-                    if (prim.DiffuseGraphTextures.TryGetValue(md.DiffuseTextureSlot, out var d1))
-                        effectiveDiffuse = d1;
-                    if (prim.DiffuseGraphTextures.TryGetValue(md.Diffuse2TextureSlot, out var d2) && d2.Width > 0 && d2.Height > 0)
+                    DecodedStickerImage? d2Img = null;
+                    if (prim.DiffuseGraphTextures != null)
                     {
-                        diff2Tex = CreateTextureFromBgra(d2.BgraPixels, d2.Width, d2.Height);
+                        if (prim.DiffuseGraphTextures.TryGetValue(md.DiffuseTextureSlot, out var d1))
+                            effectiveDiffuse = d1;
+                        if (prim.DiffuseGraphTextures.TryGetValue(md.Diffuse2TextureSlot, out var d2))
+                            d2Img = d2;
+                    }
+                    if (!d2Img.HasValue && md.Diffuse2TextureSlot == md.DiffuseTextureSlot && effectiveDiffuse.HasValue)
+                    {
+                        // Same texture used twice (e.g. b1 * b2 animated bubble multiply)
+                        d2Img = effectiveDiffuse;
+                    }
+
+                    if (d2Img.HasValue && d2Img.Value.Width > 0 && d2Img.Value.Height > 0)
+                    {
+                        diff2Tex = CreateTextureFromBgra(d2Img.Value.BgraPixels, d2Img.Value.Width, d2Img.Value.Height);
                         ownedTextures.Add(diff2Tex);
-                        if (md.Diffuse2TextureBox is { } b2)
+                        // Pick the second box when both samples share the same texture slot (e.g. b2 at 2x scale).
+                        var b2 = md.Diffuse2TextureSlot == md.DiffuseTextureSlot
+                            ? md.TextureBoxes.LastOrDefault(b => b.TextureUnit == md.Diffuse2TextureSlot)
+                            : md.Diffuse2TextureBox;
+                        if (b2 != null)
                         {
-                            float sx2 = float.IsFinite(b2.ScaleX) && Math.Abs(b2.ScaleX) > 0.01f ? b2.ScaleX : 1f;
-                            float sy2 = float.IsFinite(b2.ScaleY) && Math.Abs(b2.ScaleY) > 0.01f ? b2.ScaleY : 1f;
-                            float ox2 = float.IsFinite(b2.OffsetX) ? -b2.OffsetX * sx2 : 0f;
-                            float oy2 = float.IsFinite(b2.OffsetY) ? -b2.OffsetY * sy2 : 0f;
+                            float sx2 = float.IsFinite(b2.ScaleX) && Math.Abs(b2.ScaleX) > 0.01f ? b2.ScaleX * uvSx : uvSx;
+                            float sy2 = float.IsFinite(b2.ScaleY) && Math.Abs(b2.ScaleY) > 0.01f ? b2.ScaleY * uvSy : uvSy;
+                            float ox2 = float.IsFinite(b2.OffsetX) ? -b2.OffsetX * (sx2 / uvSx) : 0f;
+                            float oy2 = float.IsFinite(b2.OffsetY) ? -b2.OffsetY * (sy2 / uvSy) : 0f;
                             diff2UvTransform = new Vector4(sx2, sy2, ox2, oy2);
                         }
                     }
@@ -1641,8 +1660,7 @@ namespace LbpArchiveToolkit.Rendering
                     ownedTextures.Add(refTex);
                 }
 
-                float uvSx = float.IsFinite(prim.UvScaleX) && Math.Abs(prim.UvScaleX) > 0.01f ? prim.UvScaleX : 1f;
-                float uvSy = float.IsFinite(prim.UvScaleY) && Math.Abs(prim.UvScaleY) > 0.01f ? prim.UvScaleY : 1f;
+                // (uvSx, uvSy already computed above for diff2UvTransform)
                 float staticSx = uvSx;
                 float staticSy = uvSy;
                 float staticOx = 0f;
@@ -1749,6 +1767,7 @@ namespace LbpArchiveToolkit.Rendering
                     ReflectTex = refTex,
                     BaseColor = baseColor,
                     EmissiveTexTint = emissiveTexTint,
+                    EmissiveMultiplyDiffuse2 = diff2Tex != null && md != null && md.SelfIlluminationTextureSlot == md.DiffuseTextureSlot && md.Diffuse2TextureSlot == md.DiffuseTextureSlot,
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     BumpLevel = bump,
