@@ -1464,9 +1464,10 @@ public sealed class EarthViewerTests : IDisposable
     {
         Assert.Equal(PlanetLevelParser.EarthLayer0OceanRegion, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15758u));
         Assert.Equal(PlanetLevelParser.EarthLayer1Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15760u));
-        Assert.Equal(PlanetLevelParser.EarthLayer2Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15762u));
-        Assert.Equal(PlanetLevelParser.EarthLayer3Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15764u));
-        Assert.Equal(PlanetLevelParser.EarthLayer4Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15766u));
+        Assert.Equal(0u, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15762u)); // cloth_earth_stitching.gmat
+        Assert.Equal(PlanetLevelParser.EarthLayer2Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15764u));
+        Assert.Equal(PlanetLevelParser.EarthLayer3Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15766u));
+        Assert.Equal(PlanetLevelParser.EarthLayer4Region, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(15768u));
         Assert.Equal(0u, LbpCommonMeshes.MapDefaultPlanetMaterialToRegion(99999u));
     }
 

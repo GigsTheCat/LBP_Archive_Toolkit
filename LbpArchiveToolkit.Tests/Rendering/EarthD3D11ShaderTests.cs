@@ -336,6 +336,37 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_ColorOnlyDiffuseGraph_DoesNotFallBackToSpecularOrBumpTexture()
+    {
+        var specRef = new LbpResourceRef(12241, string.Empty, 1); // moss_specular.tex
+        var bumpRef = new LbpResourceRef(31651, string.Empty, 1); // stone05_bump.tex
+        var mat = new LbpMaterialData
+        {
+            DiffuseOutputBox = 1,
+            DiffuseTextureSlot = -1,
+            SpecularTextureSlot = 0,
+            NormalTextureSlot = 1,
+            Textures = [specRef, bumpRef],
+            DiffuseColorTint = new PlanetColorRgba(0.141f, 0.0f, 0.506f, 1.0f),
+            TextureBoxes = [new MaterialTextureBoxInfo(0, 1, 1f, 1f, 0f, 0f, null, null)]
+        };
+
+        Assert.Null(mat.PrimaryTextureRef);
+        Assert.Equal(-1, mat.PrimaryTextureSlot);
+        Assert.Null(mat.PrimaryTextureBox);
+
+        // Legacy/unparsed materials (DiffuseOutputBox == -1) still keep the first texture fallback.
+        var legacy = new LbpMaterialData
+        {
+            DiffuseOutputBox = -1,
+            DiffuseTextureSlot = -1,
+            Textures = [specRef]
+        };
+        Assert.Equal(specRef, legacy.PrimaryTextureRef);
+        Assert.Equal(0, legacy.PrimaryTextureSlot);
+    }
+
+    [Fact]
     public void LbpMeshData_BuildWpfMesh_KeepsUv1SeparateFromDecalChannelOnThreeChannelMesh()
     {
         var mesh = new LbpMeshData

@@ -1680,7 +1680,11 @@ namespace LbpArchiveToolkit.Rendering
                 bool isGlass = md?.IsGlass == true;
                 bool isReflectiveGlass = isGlass && refTex != null && opTex == null && md?.HasOpacityPort != true && !isAdditive;
                 bool isAlphaClip = md?.IsAlphaClip == true && !isAdditive && !isAlphaClippedAdditive;
-                bool isTransparent = isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isReflectiveGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true)));
+                // Keep earth2 globe layers (ocean/continents with no opacity texture) in the depth-writing
+                // opaque pass so lower layers (e.g. sea / land_1 drawn later in the mesh) cannot paint over
+                // raised continents in Pass 2.
+                bool isOpaqueGlobeLayer = allowStickerOverlay && !isAdditive && !isAlphaClippedAdditive && opTex == null;
+                bool isTransparent = !isOpaqueGlobeLayer && (isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isReflectiveGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true))));
                 // Match LBP's brdf.cg/GfxAssembler: diffuse.a is only used when PROPERTIES & ALPHA is active
                 // (alpha-clip flag or separate opacity port), or for additive/unparsed materials.
                 // (Note: AlphaMode 1/4 alone does not read diffuse.a without ALPHA_CLIP.)
@@ -1691,10 +1695,15 @@ namespace LbpArchiveToolkit.Rendering
                 {
                     if (md?.DiffuseColorTint is { } ct)
                     {
+                        // MaterialBox COLOR nodes are stored in linear RGB, while PS_Main applies
+                        // SrgbToLinear(texCol * gBaseColor). Encode to sRGB so the shader recovers
+                        // the exact original linear color (prevents dark purple/orange flowers).
+                        static float LinearToSrgb(float c) =>
+                            MathF.Pow(Math.Clamp(float.IsFinite(c) ? c : 1f, 0f, 1f), 1f / 2.2f);
                         baseColor = new Vector4(
-                            baseColor.X * ct.R,
-                            baseColor.Y * ct.G,
-                            baseColor.Z * ct.B,
+                            baseColor.X * LinearToSrgb(ct.R),
+                            baseColor.Y * LinearToSrgb(ct.G),
+                            baseColor.Z * LinearToSrgb(ct.B),
                             baseColor.W * Math.Clamp(ct.A <= 0.001f ? 1f : ct.A, 0.05f, 1f));
                     }
                     if (md?.UsesThingColor == true && editorColorArgb != -1)

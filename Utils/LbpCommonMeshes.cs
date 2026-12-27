@@ -73,12 +73,12 @@ namespace LbpArchiveToolkit.Utils
         /// </summary>
         public static uint MapDefaultPlanetMaterialToRegion(uint matGuid) => matGuid switch
         {
-            15758u => PlanetLevelParser.EarthLayer0OceanRegion,
-            15760u => PlanetLevelParser.EarthLayer1Region,
-            15762u => PlanetLevelParser.EarthLayer2Region,
-            15764u => PlanetLevelParser.EarthLayer3Region,
-            15766u => PlanetLevelParser.EarthLayer4Region,
-            _ => 0u
+            15758u => PlanetLevelParser.EarthLayer0OceanRegion, // cloth_earth_sea.gmat
+            15760u => PlanetLevelParser.EarthLayer1Region,      // cloth_earth_land_1.gmat
+            15764u => PlanetLevelParser.EarthLayer2Region,      // cloth_earth_land_2.gmat
+            15766u => PlanetLevelParser.EarthLayer3Region,      // cloth_earth_land_3.gmat
+            15768u => PlanetLevelParser.EarthLayer4Region,      // cloth_earth_land_4.gmat
+            _ => 0u                                             // 15762 = cloth_earth_stitching.gmat (do not override)
         };
 
         private static async Task<DecodedStickerImage?> FetchDecodedTextureAsync(
@@ -628,11 +628,17 @@ namespace LbpArchiveToolkit.Utils
                         HasRimLightPort = mat.HasRimLightPort,
                         HasReflectPort = mat.HasReflectPort,
                         DiffuseTextureSlot = mat.DiffuseTextureSlot,
+                        HasDualUvDiffuseMultiply = mat.HasDualUvDiffuseMultiply,
+                        Diffuse2TextureSlot = mat.Diffuse2TextureSlot,
+                        Diffuse2UvChannel = mat.Diffuse2UvChannel,
                         OpacityTextureSlot = mat.OpacityTextureSlot,
                         SpecularTextureSlot = mat.SpecularTextureSlot,
                         NormalTextureSlot = mat.NormalTextureSlot,
                         SelfIlluminationTextureSlot = mat.SelfIlluminationTextureSlot,
                         ReflectTextureSlot = mat.ReflectTextureSlot,
+                        OpacityChannel = mat.OpacityChannel,
+                        SpecularColorTint = mat.SpecularColorTint,
+                        ReflectMixWeight = mat.ReflectMixWeight,
                         DiffuseColorTint = mat.DiffuseColorTint,
                         UsesThingColor = mat.UsesThingColor,
                         GraphNodes = mat.GraphNodes,

@@ -219,7 +219,7 @@ namespace LbpArchiveToolkit.Utils
                     var match = TextureBoxes.FirstOrDefault(b => b.TextureUnit == slot);
                     if (match != null) return match;
                 }
-                return TextureBoxes.FirstOrDefault();
+                return DiffuseOutputBox >= 0 ? null : TextureBoxes.FirstOrDefault();
             }
         }
 
@@ -237,7 +237,7 @@ namespace LbpArchiveToolkit.Utils
         public LbpResourceRef? PrimaryTextureRef =>
             DiffuseTextureSlot >= 0 && DiffuseTextureSlot < Textures.Length && Textures[DiffuseTextureSlot].HasValue
                 ? Textures[DiffuseTextureSlot]
-                : Textures.FirstOrDefault(t => t.HasValue);
+                : (DiffuseOutputBox >= 0 ? null : Textures.FirstOrDefault(t => t.HasValue));
 
         public LbpResourceRef? SpecularTextureRef =>
             SpecularTextureSlot >= 0 && SpecularTextureSlot < Textures.Length
@@ -311,7 +311,7 @@ namespace LbpArchiveToolkit.Utils
         public int PrimaryTextureSlot =>
             DiffuseTextureSlot >= 0 && DiffuseTextureSlot < Textures.Length && Textures[DiffuseTextureSlot].HasValue
                 ? DiffuseTextureSlot
-                : Array.FindIndex(Textures, t => t.HasValue);
+                : (DiffuseOutputBox >= 0 ? -1 : Array.FindIndex(Textures, t => t.HasValue));
 
         public MaterialTextureBoxInfo? PrimaryAnimatedTextureBox
         {
