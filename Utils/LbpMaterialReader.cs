@@ -211,6 +211,17 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasOpacityUvAnimation => OpacityAnimatedTextureBox != null;
 
+        public MaterialTextureBoxInfo? NormalTextureBox =>
+            NormalTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == NormalTextureSlot) : null;
+
+        public MaterialTextureBoxInfo? NormalAnimatedTextureBox =>
+            NormalTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == NormalTextureSlot && b.HasUvAnimation) : null;
+
+        public bool HasNormalUvAnimation => NormalAnimatedTextureBox != null;
+
+        public LbpTextureWrap NormalWrapS => NormalTextureSlot >= 0 ? GetWrapS(NormalTextureSlot) : PrimaryWrapS;
+        public LbpTextureWrap NormalWrapT => NormalTextureSlot >= 0 ? GetWrapT(NormalTextureSlot) : PrimaryWrapT;
+
         public MaterialTextureBoxInfo? PrimaryTextureBox
         {
             get
@@ -331,7 +342,7 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasColorAnimation;
+        public bool HasAnimation => HasUvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -424,6 +435,17 @@ namespace LbpArchiveToolkit.Utils
             var opBox = OpacityAnimatedTextureBox ?? OpacityTextureBox;
             if (opBox != null)
                 return SampleBoxUvTransform(opBox, OpacityWrapS, OpacityWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
+            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+        }
+
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleNormalUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var normBox = NormalAnimatedTextureBox ?? NormalTextureBox;
+            if (normBox != null)
+                return SampleBoxUvTransform(normBox, NormalWrapS, NormalWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
             return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);

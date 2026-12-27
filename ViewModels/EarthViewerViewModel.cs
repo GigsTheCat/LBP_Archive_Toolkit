@@ -52,6 +52,7 @@ namespace LbpArchiveToolkit.ViewModels
         private BitmapSource? _stickerOverlayBitmap;
         private PlanetLevelData? _planetLevelData;
 
+        private string? _decorStatusNote;
         public IReadOnlyList<LoadedEarthDecoration> LoadedDecorations => _loadedDecorations;
         public LbpCommonMeshes.LoadedLbpMeshAsset? LevelBadgeAsset => _levelBadgeAsset;
         public LbpCommonMeshes.LoadedLbpMeshAsset? AdventureBadgeAsset => _adventureBadgeAsset;
@@ -767,6 +768,7 @@ namespace LbpArchiveToolkit.ViewModels
                 var parsedDecals = earthBody?.Stickers ?? [];
                 var parsedDecors = earthBody?.Decorations ?? [];
                 var earthOverrides = earthBody?.OverridesByRegion;
+                _decorStatusNote = null;
 
                 // Load real earth2 & moon2 meshes with PMaterialOverride layers + decoration meshes in parallel.
                 var sharedMatMemo = new ConcurrentDictionary<string, LbpMaterialData?>(StringComparer.OrdinalIgnoreCase);
@@ -889,11 +891,16 @@ namespace LbpArchiveToolkit.ViewModels
                 if (parsedDecals.Count == 0)
                 {
                     await _viewService.InvokeOnUIThreadAsync(() =>
-                        PlanetsArchiveStatusText = parsedDecors.Count > 0
-                            ? $"0 stickers{layerNote}{moonNote}{bgNote} · loading {parsedDecors.Count} decor(s)..."
-                            : (levelData.TotalMeshDependencies > 0
-                                ? $"0 stickers{layerNote}{moonNote}{bgNote} · {levelData.TotalMeshDependencies} mesh(es)"
-                                : $"Planet loaded (0 stickers{layerNote}{moonNote}{bgNote})")).ConfigureAwait(false);
+                    {
+                        string decorPart = _decorStatusNote != null
+                            ? $" · {_decorStatusNote}"
+                            : (parsedDecors.Count > 0
+                                ? $" · loading {parsedDecors.Count} decor(s)..."
+                                : (levelData.TotalMeshDependencies > 0 ? $" · {levelData.TotalMeshDependencies} mesh(es)" : string.Empty));
+                        PlanetsArchiveStatusText = decorPart.Length > 0
+                            ? $"0 stickers{layerNote}{moonNote}{bgNote}{decorPart}"
+                            : $"Planet loaded (0 stickers{layerNote}{moonNote}{bgNote})";
+                    }).ConfigureAwait(false);
                     return;
                 }
 
@@ -991,6 +998,8 @@ namespace LbpArchiveToolkit.ViewModels
                     summary += layerNote + moonNote + bgNote;
                     if (levelData.TotalMeshDependencies > 0)
                         summary += $" · {levelData.TotalMeshDependencies} mesh(es)";
+                    if (_decorStatusNote != null)
+                        summary += $" · {_decorStatusNote}";
                     PlanetsArchiveStatusText = summary;
                 }).ConfigureAwait(false);
             }
@@ -1240,8 +1249,15 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (_isCleanedUp || token.IsCancellationRequested) return;
                 _loadedDecorations = loaded;
+                _decorStatusNote = $"Decors: {loaded.Count}/{decorInfos.Count}";
                 DecorationsUpdated?.Invoke();
-                PlanetsArchiveStatusText = $"{PlanetsArchiveStatusText} · Decors: {loaded.Count}/{decorInfos.Count}";
+                string current = PlanetsArchiveStatusText ?? string.Empty;
+                int loadingIdx = current.IndexOf(" · loading ", StringComparison.OrdinalIgnoreCase);
+                if (loadingIdx >= 0 && current.EndsWith("decor(s)...", StringComparison.OrdinalIgnoreCase))
+                    current = current[..loadingIdx];
+                PlanetsArchiveStatusText = current.Length > 0
+                    ? $"{current} · {_decorStatusNote}"
+                    : _decorStatusNote;
             }).ConfigureAwait(false);
         }
 

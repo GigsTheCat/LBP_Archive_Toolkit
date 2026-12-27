@@ -42,6 +42,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), z = hasDiffuse2 (0..1), w = diffuse2UvChannel (0 or 1)
                 float4 gDiffuse2UvTransform; // xy = scale, zw = offset
                 float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = multiply by gDiffuse2Tex (0..1)
+                float4 gNormalUvTransform;   // xy = scale, zw = offset (independent from diffuse UV for flowing normal maps)
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -78,6 +79,7 @@ namespace LbpArchiveToolkit.Rendering
                 float2 UvDecal  : TEXCOORD4;
                 float2 UvOp     : TEXCOORD5;
                 float2 UvDiff2  : TEXCOORD6;
+                float2 UvNormal : TEXCOORD7;
             };
 
             PSInput VS_Main(VSInput input)
@@ -99,6 +101,7 @@ namespace LbpArchiveToolkit.Rendering
                 o.UvDecal = input.UvDecal;
                 o.UvOp = baseUv * gOpacityUvTransform.xy + gOpacityUvTransform.zw;
                 o.UvDiff2 = baseUv2 * gDiffuse2UvTransform.xy + gDiffuse2UvTransform.zw;
+                o.UvNormal = baseUv * gNormalUvTransform.xy + gNormalUvTransform.zw;
                 return o;
             }
 
@@ -256,7 +259,7 @@ namespace LbpArchiveToolkit.Rendering
                     T = normalize(T - N * dot(N, T));
                     float3 B = cross(N, T) * (input.WorldTan.w >= 0.0 ? 1.0 : -1.0);
 
-                    float4 nSample = SampleTex(gNormalTex, gSamplerWrap, input.Uv0, seamless);
+                    float4 nSample = SampleTex(gNormalTex, gSamplerWrap, input.UvNormal, seamless);
                     // Match cwlib brdf.cg / brdf.fs / GfxAssembler / SceneExporter:
                     // LBP normal maps pack inverted tangent X in Alpha (.a) and tangent Y in Green (.g).
                     float2 nXY = float2(0.501953 - nSample.a, nSample.g - 0.501953) * 2.0;

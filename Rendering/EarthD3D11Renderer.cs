@@ -75,6 +75,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 ExtraParams3;
             public Vector4 Diffuse2UvTransform;
             public Vector4 EmissiveTexTint;
+            public Vector4 NormalUvTransform;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -122,6 +123,7 @@ namespace LbpArchiveToolkit.Rendering
             public bool EmissiveMultiplyDiffuse2 { get; init; }
             public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
+            public Vector4 NormalUvTransform { get; set; } = new(1, 1, 0, 0);
             public float BumpLevel { get; init; }
             public float SpecPower { get; init; } = 18f;
             public float SpecIntensity { get; init; }
@@ -1337,6 +1339,7 @@ namespace LbpArchiveToolkit.Rendering
                 var baseCol = item.BaseColor;
                 var uvXform = item.UvTransform;
                 var opUvXform = item.OpacityUvTransform;
+                var normUvXform = item.NormalUvTransform;
                 var emissive = item.EmissiveColor;
 
                 if (item.MaterialData != null && item.MaterialData.HasAnimation)
@@ -1350,6 +1353,11 @@ namespace LbpArchiveToolkit.Rendering
                     if (opSample.HasUv)
                     {
                         opUvXform = new Vector4(opSample.ScaleX, opSample.ScaleY, opSample.OffsetX, opSample.OffsetY);
+                    }
+                    var normSample = item.MaterialData.SampleNormalUvTransform(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                    if (normSample.HasUv)
+                    {
+                        normUvXform = new Vector4(normSample.ScaleX, normSample.ScaleY, normSample.OffsetX, normSample.OffsetY);
                     }
                     if (sample.HasColor)
                     {
@@ -1401,7 +1409,8 @@ namespace LbpArchiveToolkit.Rendering
                         item.Diffuse2Tex != null ? 1f : 0f,
                         (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
                     Diffuse2UvTransform = item.Diffuse2UvTransform,
-                    EmissiveTexTint = new Vector4(item.EmissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f)
+                    EmissiveTexTint = new Vector4(item.EmissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f),
+                    NormalUvTransform = normUvXform
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -1672,6 +1681,7 @@ namespace LbpArchiveToolkit.Rendering
                 float staticOx = 0f;
                 float staticOy = 0f;
                 float opSx = uvSx, opSy = uvSy, opOx = 0f, opOy = 0f;
+                float normSx = uvSx, normSy = uvSy, normOx = 0f, normOy = 0f;
                 if (md != null && !usedBakedDiffuse)
                 {
                     var uvSample = md.SampleUvTransform(0.0, uvSx, uvSy);
@@ -1689,6 +1699,14 @@ namespace LbpArchiveToolkit.Rendering
                         opSy = opSample.ScaleY;
                         opOx = opSample.OffsetX;
                         opOy = opSample.OffsetY;
+                    }
+                    var normSample = md.SampleNormalUvTransform(0.0, uvSx, uvSy);
+                    if (normSample.HasUv)
+                    {
+                        normSx = normSample.ScaleX;
+                        normSy = normSample.ScaleY;
+                        normOx = normSample.OffsetX;
+                        normOy = normSample.OffsetY;
                     }
                 }
 
@@ -1769,6 +1787,15 @@ namespace LbpArchiveToolkit.Rendering
                     emissiveTexTint = new Vector3(emissiveTexTint.X * er, emissiveTexTint.Y * eg, emissiveTexTint.Z * eb);
                 }
 
+                // Handle untextured SELF_ILLUM materials (e.g. proc_da_vinci_glow.gmat wiring THING_COLOR
+                // or a constant COLOR straight into SELF_ILLUM) so glowing tube cores do not render black.
+                var emissiveColor = Vector4.Zero;
+                if (md?.HasSelfIlluminationPort == true && emTex == null && !md.IsEmissiveColorAnimated &&
+                    (md.EmissiveUsesThingColor || md.EmissiveColorTint.HasValue))
+                {
+                    emissiveColor = new Vector4(emissiveTexTint, 1.5f);
+                }
+
                 targetDraws.Add(new DrawItem
                 {
                     Mesh = gpuMesh,
@@ -1781,11 +1808,13 @@ namespace LbpArchiveToolkit.Rendering
                     EmissiveTex = emTex,
                     ReflectTex = refTex,
                     BaseColor = baseColor,
+                    EmissiveColor = emissiveColor,
                     EmissiveTexTint = emissiveTexTint,
                     EmissiveMultiplyDiffuse2 = diff2Tex != null && md != null && md.HasDualUvDiffuseMultiply &&
                         (md.SelfIlluminationTextureSlot == md.DiffuseTextureSlot || md.SelfIlluminationTextureSlot == md.Diffuse2TextureSlot),
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
+                    NormalUvTransform = new Vector4(normSx, normSy, normOx, normOy),
                     BumpLevel = bump,
                     SpecPower = specPower,
                     SpecIntensity = specIntensity,

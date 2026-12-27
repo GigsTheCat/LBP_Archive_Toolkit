@@ -386,6 +386,53 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_SampleNormalUvTransform_UsesIndependentNormalBoxFlow()
+    {
+        // Mimic proc_cosmos_popov_white_glassy.gmat: diffuse box 0 pulses scale 1.6->1.0->1.6,
+        // while normal box 1 keeps constant scale 1.6 and scrolls monotonically -1.66 -> +0.34.
+        var diffAnim = new MaterialParamAnim(
+            "b1",
+            7,
+            new MaterialAnimKey(0f, 1.6f, -1.66f, 0f),
+            [
+                new MaterialAnimKey(0f, 1.6f, -1.66f, 0f),
+                new MaterialAnimKey(0f, 1.0f, -0.225f, 0f),
+                new MaterialAnimKey(0f, 1.6f, 0.34f, 0f)
+            ]);
+        var normAnim = new MaterialParamAnim(
+            "b11",
+            4,
+            new MaterialAnimKey(0f, 1.6f, -1.66f, 0f),
+            [
+                new MaterialAnimKey(0f, 1.6f, -1.66f, 0f),
+                new MaterialAnimKey(0f, 1.6f, -0.66f, 0f),
+                new MaterialAnimKey(0f, 1.6f, 0.34f, 0f)
+            ]);
+
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            NormalTextureSlot = 1,
+            Textures = [new LbpResourceRef(1, "", 1), new LbpResourceRef(2, "", 1)],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(0, 0, 1.6f, 1.6f, -1.66f, -1.6f, diffAnim, null, SubType: 1),
+                new MaterialTextureBoxInfo(1, 0, 1.6f, 1.6f, -1.66f, -1.6f, normAnim, null, SubType: 1)
+            ]
+        };
+
+        Assert.True(mat.HasNormalUvAnimation);
+        Assert.True(mat.HasAnimation);
+
+        var n0 = mat.SampleNormalUvTransform(0.0, 10f, 10f);
+        var n1 = mat.SampleNormalUvTransform(0.4, 10f, 10f);
+        Assert.True(n0.HasUv && n1.HasUv);
+        Assert.Equal(16.0f, n0.ScaleX, 2);
+        Assert.Equal(16.0f, n1.ScaleX, 2);
+        Assert.NotEqual(n0.OffsetX, n1.OffsetX);
+    }
+
+    [Fact]
     public void PlanetTextureCompositor_AppliesRgb565TintInLinearSpace()
     {
         // Half-gray sticker (sRGB ~128/255) on dark gray background, tinted to ~50% of neutral 0xAD55.
