@@ -40,6 +40,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 Tangent;
             public Vector2 Uv0;
             public Vector2 UvDecal;
+            public Vector2 Uv1;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -72,6 +73,7 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 ExtraParams2;
             public Vector4 SpecularColor;
             public Vector4 ExtraParams3;
+            public Vector4 Diffuse2UvTransform;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -134,6 +136,8 @@ namespace LbpArchiveToolkit.Rendering
             public bool IsGlass { get; init; }
             public byte AlphaMode { get; init; }
             public int DiffuseUvChannel { get; init; }
+            public int Diffuse2UvChannel { get; init; }
+            public Vector4 Diffuse2UvTransform { get; set; } = new(1, 1, 0, 0);
             public int OpacityChannel { get; init; } = 3;
             public bool HasConstSpecular { get; init; }
             public Vector3 SpecularColor { get; init; } = Vector3.One;
@@ -147,6 +151,7 @@ namespace LbpArchiveToolkit.Rendering
             public TextureAddressMode OpacityAddressU { get; init; } = TextureAddressMode.Wrap;
             public TextureAddressMode OpacityAddressV { get; init; } = TextureAddressMode.Wrap;
             public GpuTexture? DiffuseTex { get; set; }
+            public GpuTexture? Diffuse2Tex { get; init; }
             public GpuTexture? NormalTex { get; init; }
             public GpuTexture? SpecularTex { get; init; }
             public GpuTexture? OpacityTex { get; init; }
@@ -319,6 +324,7 @@ namespace LbpArchiveToolkit.Rendering
                 new InputElementDescription("TANGENT",  0, Format.R32G32B32A32_Float, 24, 0),
                 new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float,       40, 0),
                 new InputElementDescription("TEXCOORD", 1, Format.R32G32_Float,       48, 0),
+                new InputElementDescription("TEXCOORD", 2, Format.R32G32_Float,       56, 0),
             };
             _mainLayout = _device.CreateInputLayout(mainElements, mainVsBytecode.Span);
 
@@ -1275,6 +1281,7 @@ namespace LbpArchiveToolkit.Rendering
             _context.PSSetShaderResource(4, null!);
             _context.PSSetShaderResource(5, null!);
             _context.PSSetShaderResource(6, null!);
+            _context.PSSetShaderResource(7, null!);
 
             if (_msaaSamples > 1)
                 _context.ResolveSubresource(_sharedResolveTex, 0, _msaaColorTex, 0, Format.B8G8R8A8_UNorm);
@@ -1385,7 +1392,12 @@ namespace LbpArchiveToolkit.Rendering
                         item.AlphaMode,
                         (!item.AllowStickerOverlay && item.DiffuseUvChannel == 1) ? 1f : 0f),
                     SpecularColor = new Vector4(item.SpecularColor, item.ReflectMixWeight),
-                    ExtraParams3 = new Vector4(item.OpacityChannel, item.HasConstSpecular ? 1f : 0f, 0f, 0f)
+                    ExtraParams3 = new Vector4(
+                        item.OpacityChannel,
+                        item.HasConstSpecular ? 1f : 0f,
+                        item.Diffuse2Tex != null ? 1f : 0f,
+                        (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
+                    Diffuse2UvTransform = item.Diffuse2UvTransform
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -1402,6 +1414,7 @@ namespace LbpArchiveToolkit.Rendering
                 _context.PSSetShaderResource(4, item.OpacityTex?.Srv!);
                 _context.PSSetShaderResource(5, item.EmissiveTex?.Srv!);
                 _context.PSSetShaderResource(6, item.ReflectTex?.Srv!);
+                _context.PSSetShaderResource(7, item.Diffuse2Tex?.Srv!);
 
                 _context.IASetVertexBuffer(0, item.Mesh.VertexBuffer, stride);
                 _context.IASetIndexBuffer(item.Mesh.IndexBuffer, Format.R32_UInt, 0);
@@ -1537,7 +1550,7 @@ namespace LbpArchiveToolkit.Rendering
             {
                 var prim = asset.Primitives[primIdx];
                 System.Windows.Rect? decalBounds = allowStickerOverlay ? LbpCommonMeshes.GetEffectiveDecalUvBounds(asset) : null;
-                var gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds);
+                var gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry);
                 var md = prim.MaterialData;
 
                 var addrU = md != null ? MapWrapMode(md.PrimaryWrapS) : TextureAddressMode.Wrap;
@@ -1547,9 +1560,29 @@ namespace LbpArchiveToolkit.Rendering
                 bool useSeamless = false;
 
                 GpuTexture? diffTex = null;
+                GpuTexture? diff2Tex = null;
+                var diff2UvTransform = new Vector4(1f, 1f, 0f, 0f);
                 bool usedBakedDiffuse = false;
                 DecodedStickerImage? effectiveDiffuse = prim.DiffuseTexture;
-                if (preBakedDiffuses != null && primIdx < preBakedDiffuses.Count && preBakedDiffuses[primIdx].HasValue)
+                if (md?.HasDualUvDiffuseMultiply == true && prim.DiffuseGraphTextures != null)
+                {
+                    if (prim.DiffuseGraphTextures.TryGetValue(md.DiffuseTextureSlot, out var d1))
+                        effectiveDiffuse = d1;
+                    if (prim.DiffuseGraphTextures.TryGetValue(md.Diffuse2TextureSlot, out var d2) && d2.Width > 0 && d2.Height > 0)
+                    {
+                        diff2Tex = CreateTextureFromBgra(d2.BgraPixels, d2.Width, d2.Height);
+                        ownedTextures.Add(diff2Tex);
+                        if (md.Diffuse2TextureBox is { } b2)
+                        {
+                            float sx2 = float.IsFinite(b2.ScaleX) && Math.Abs(b2.ScaleX) > 0.01f ? b2.ScaleX : 1f;
+                            float sy2 = float.IsFinite(b2.ScaleY) && Math.Abs(b2.ScaleY) > 0.01f ? b2.ScaleY : 1f;
+                            float ox2 = float.IsFinite(b2.OffsetX) ? -b2.OffsetX * sx2 : 0f;
+                            float oy2 = float.IsFinite(b2.OffsetY) ? -b2.OffsetY * sy2 : 0f;
+                            diff2UvTransform = new Vector4(sx2, sy2, ox2, oy2);
+                        }
+                    }
+                }
+                else if (preBakedDiffuses != null && primIdx < preBakedDiffuses.Count && preBakedDiffuses[primIdx].HasValue)
                 {
                     effectiveDiffuse = preBakedDiffuses[primIdx];
                     usedBakedDiffuse = true;
@@ -1683,6 +1716,7 @@ namespace LbpArchiveToolkit.Rendering
                     Mesh = gpuMesh,
                     LocalWorld = localWorld,
                     DiffuseTex = diffTex,
+                    Diffuse2Tex = diff2Tex,
                     NormalTex = normTex,
                     SpecularTex = specTex,
                     OpacityTex = opTex,
@@ -1707,6 +1741,8 @@ namespace LbpArchiveToolkit.Rendering
                     IsGlass = isGlass,
                     AlphaMode = md?.AlphaMode ?? 0,
                     DiffuseUvChannel = md?.PrimaryTextureBox?.Channel ?? 0,
+                    Diffuse2UvChannel = md?.Diffuse2UvChannel ?? 0,
+                    Diffuse2UvTransform = diff2UvTransform,
                     OpacityChannel = ResolveOpacityChannel(md, prim.OpacityTexture),
                     HasConstSpecular = md?.SpecularColorTint.HasValue == true,
                     SpecularColor = md?.SpecularColorTint is { } sc
@@ -1728,10 +1764,11 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private GpuMesh CreateGpuMeshFromWpf(MeshGeometry3D geom, MeshGeometry3D? decalGeom = null, System.Windows.Rect? decalUvBounds = null)
+        private GpuMesh CreateGpuMeshFromWpf(MeshGeometry3D geom, MeshGeometry3D? decalGeom = null, System.Windows.Rect? decalUvBounds = null, MeshGeometry3D? uv1Geom = null)
         {
             int vCount = geom.Positions.Count;
             bool hasDecalUvs = decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
+            bool hasUv1s = uv1Geom != null && uv1Geom.TextureCoordinates.Count == vCount;
             bool remapDecal = decalUvBounds is { IsEmpty: false } db && db.Width > 1e-4 && db.Height > 1e-4;
             double dbLeft = remapDecal ? decalUvBounds!.Value.Left : 0.0;
             double dbTop = remapDecal ? decalUvBounds!.Value.Top : 0.0;
@@ -1748,6 +1785,7 @@ namespace LbpArchiveToolkit.Rendering
                 var n = i < geom.Normals.Count ? geom.Normals[i] : new Vector3D(0, 1, 0);
                 var uv = i < geom.TextureCoordinates.Count ? geom.TextureCoordinates[i] : new System.Windows.Point(0, 0);
                 var duv = hasDecalUvs ? decalGeom!.TextureCoordinates[i] : uv;
+                var uv1 = hasUv1s ? uv1Geom!.TextureCoordinates[i] : duv;
                 if (remapDecal)
                 {
                     duv = new System.Windows.Point((duv.X - dbLeft) * dbInvW, (duv.Y - dbTop) * dbInvH);
@@ -1759,7 +1797,8 @@ namespace LbpArchiveToolkit.Rendering
                     Normal = n.LengthSquared > 1e-10 ? Vector3.Normalize(ToVec3(n)) : Vector3.UnitY,
                     Tangent = new Vector4(1, 0, 0, 1),
                     Uv0 = new Vector2((float)uv.X, (float)uv.Y),
-                    UvDecal = new Vector2((float)duv.X, (float)duv.Y)
+                    UvDecal = new Vector2((float)duv.X, (float)duv.Y),
+                    Uv1 = new Vector2((float)uv1.X, (float)uv1.Y)
                 };
             }
 

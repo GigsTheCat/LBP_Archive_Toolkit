@@ -1199,7 +1199,7 @@ namespace LbpArchiveToolkit.ViewModels
                     {
                         var prim = asset.Primitives[pi];
                         var md = prim.MaterialData;
-                        if (md?.HasComplexDiffuseGraph == true && !md.HasUvAnimation &&
+                        if (md?.HasComplexDiffuseGraph == true && !md.HasUvAnimation && !md.HasDualUvDiffuseMultiply &&
                             prim.DiffuseGraphTextures != null && prim.DiffuseGraphTextures.Count > 0)
                         {
                             var baked = bakedCache.GetOrAdd(

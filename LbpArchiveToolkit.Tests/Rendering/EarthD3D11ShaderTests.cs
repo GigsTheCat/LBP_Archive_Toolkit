@@ -331,6 +331,36 @@ public sealed class EarthD3D11ShaderTests
         Assert.Equal(-1, def.OpacityChannel);
         Assert.Equal(1.0f, def.ReflectMixWeight);
         Assert.Null(def.SpecularColorTint);
+        Assert.False(def.HasDualUvDiffuseMultiply);
+        Assert.Equal(-1, def.Diffuse2TextureSlot);
+    }
+
+    [Fact]
+    public void LbpMeshData_BuildWpfMesh_KeepsUv1SeparateFromDecalChannelOnThreeChannelMesh()
+    {
+        var mesh = new LbpMeshData
+        {
+            NumVerts = 3,
+            NumIndices = 3,
+            AttributeCount = 3,
+            PrimitiveType = LbpMeshData.PrimitiveTriangles,
+            Positions = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+            Normals = [new(0, 0, 1), new(0, 0, 1), new(0, 0, 1)],
+            Uv0 = [new(0.1, 0.2), new(0.2, 0.2), new(0.1, 0.3)],
+            Uv1 = [new(0.5, 0.0), new(1.0, 0.0), new(0.5, 1.0)],
+            UvDecal = [new(0.0, 0.0), new(0.45, 0.0), new(0.0, 0.44)],
+            RawIndices = [0, 1, 2],
+            Primitives = [new LbpMeshPrimitive(null, 0, 2, 0, 3, 0)]
+        };
+
+        var uv0Mesh = mesh.BuildWpfMesh(mesh.Primitives[0], uvChannel: 0)!;
+        var uv1Mesh = mesh.BuildWpfMesh(mesh.Primitives[0], uvChannel: 1)!;
+        var decalMesh = mesh.BuildWpfMesh(mesh.Primitives[0], uvChannel: -1)!;
+
+        Assert.Equal(0.1, uv0Mesh.TextureCoordinates[0].X, 4);
+        Assert.Equal(0.5, uv1Mesh.TextureCoordinates[0].X, 4);
+        Assert.Equal(0.0, decalMesh.TextureCoordinates[0].X, 4);
+        Assert.Equal(0.45, decalMesh.TextureCoordinates[1].X, 4);
     }
 
     [Theory]

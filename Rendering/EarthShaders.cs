@@ -39,7 +39,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gOpacityUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated opacity masks)
                 float4 gExtraParams2;   // x = hasReflect (0..1), y = useDiffuseAlpha (0..1), z = alphaMode (0..4), w = diffuseUvChannel (0 or 1)
                 float4 gSpecularColor;  // rgb = constant specular tint (linear), a = reflectMixWeight (0..1)
-                float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), zw = unused
+                float4 gExtraParams3;   // x = opacityChannel (0=r, 1=g, 2=b, 3=a), y = hasConstSpecular (0..1), z = hasDiffuse2 (0..1), w = diffuse2UvChannel (0 or 1)
+                float4 gDiffuse2UvTransform; // xy = scale, zw = offset
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -49,6 +50,7 @@ namespace LbpArchiveToolkit.Rendering
             Texture2D gOpacityTex  : register(t4);
             Texture2D gEmissiveTex : register(t5);
             Texture2D gReflectTex  : register(t6);
+            Texture2D gDiffuse2Tex : register(t7);
 
             SamplerState gSamplerWrap    : register(s0);
             SamplerState gSamplerClamp   : register(s1);
@@ -62,6 +64,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 Tangent  : TANGENT;
                 float2 Uv0      : TEXCOORD0;
                 float2 UvDecal  : TEXCOORD1;
+                float2 Uv1      : TEXCOORD2;
             };
 
             struct PSInput
@@ -73,6 +76,7 @@ namespace LbpArchiveToolkit.Rendering
                 float2 Uv0      : TEXCOORD3;
                 float2 UvDecal  : TEXCOORD4;
                 float2 UvOp     : TEXCOORD5;
+                float2 UvDiff2  : TEXCOORD6;
             };
 
             PSInput VS_Main(VSInput input)
@@ -88,10 +92,12 @@ namespace LbpArchiveToolkit.Rendering
                 float3 t = mul(float4(input.Tangent.xyz, 0.0), gNormalMatrix).xyz;
                 o.WorldTan = float4(length(t) > 1e-6 ? normalize(t) : float3(1.0, 0.0, 0.0), input.Tangent.w);
 
-                float2 baseUv = gExtraParams2.w > 0.5 ? input.UvDecal : input.Uv0;
+                float2 baseUv = gExtraParams2.w > 0.5 ? input.Uv1 : input.Uv0;
+                float2 baseUv2 = gExtraParams3.w > 0.5 ? input.Uv1 : input.Uv0;
                 o.Uv0 = baseUv * gUvTransform.xy + gUvTransform.zw;
                 o.UvDecal = input.UvDecal;
                 o.UvOp = baseUv * gOpacityUvTransform.xy + gOpacityUvTransform.zw;
+                o.UvDiff2 = baseUv2 * gDiffuse2UvTransform.xy + gDiffuse2UvTransform.zw;
                 return o;
             }
 
@@ -147,10 +153,15 @@ namespace LbpArchiveToolkit.Rendering
                 float isGlass = gExtraParams.z;
                 float additiveMode = gExtraParams.w;
 
-                // Sample diffuse albedo
+                // Sample diffuse albedo (plus optional second UV-channel multiply texture)
                 float4 texCol = gMatFlags.x > 0.5
                     ? SampleTex(gDiffuseTex, gSamplerWrap, input.Uv0, seamless)
                     : float4(1.0, 1.0, 1.0, 1.0);
+                if (gExtraParams3.z > 0.5)
+                {
+                    float4 texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvDiff2, seamless);
+                    texCol *= texCol2;
+                }
 
                 // Optional separate opacity mask (uses its own UV transform and sampler wrap mode)
                 float alphaMode = gExtraParams2.z;

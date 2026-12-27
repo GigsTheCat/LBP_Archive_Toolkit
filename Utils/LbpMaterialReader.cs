@@ -153,6 +153,10 @@ namespace LbpArchiveToolkit.Utils
         public bool HasRimLightPort { get; init; }
         public bool HasReflectPort { get; init; }
         public int DiffuseTextureSlot { get; init; } = -1;
+        /// <summary>True when DIFFUSE is a direct MULTIPLY of two textures sampled on distinct UV channels (0 and 1).</summary>
+        public bool HasDualUvDiffuseMultiply { get; init; }
+        public int Diffuse2TextureSlot { get; init; } = -1;
+        public int Diffuse2UvChannel { get; init; }
         public int OpacityTextureSlot { get; init; } = -1;
         public int SpecularTextureSlot { get; init; } = -1;
         public int NormalTextureSlot { get; init; } = -1;
@@ -218,6 +222,9 @@ namespace LbpArchiveToolkit.Utils
                 return TextureBoxes.FirstOrDefault();
             }
         }
+
+        public MaterialTextureBoxInfo? Diffuse2TextureBox =>
+            Diffuse2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Diffuse2TextureSlot) : null;
 
         public bool IsTwoSided => (Flags & GfxFlagTwoSided) != 0;
         public bool IsAlphaClip => (Flags & GfxFlagAlphaClip) != 0;
@@ -1029,6 +1036,9 @@ namespace LbpArchiveToolkit.Utils
                 MaterialGraphWire[] graphWires = [];
                 int diffuseOutputBox = -1;
                 bool hasComplexDiffuseGraph = false;
+                bool hasDualUvDiffuseMultiply = false;
+                int diffuse2TextureSlot = -1;
+                int diffuse2UvChannel = 0;
                 bool isDiffuseColorAnimated = false;
                 bool isEmissiveColorAnimated = false;
                 int[] diffuseTextureSlots = [];
@@ -1467,6 +1477,39 @@ namespace LbpArchiveToolkit.Utils
                                 }
                                 diffuseTextureSlots = [.. texSlotSet];
                                 hasComplexDiffuseGraph = complexOp || texSlotSet.Count > 1;
+
+                                // Detect direct MULTIPLY(texA[ch0], texB[ch1]) so the shader evaluates both UV
+                                // channels accurately instead of baking both textures with a single UV coordinate.
+                                if (boxTypes[diffuseOutputBox] == BoxTypeMultiply && incomingByBox[diffuseOutputBox] is { Count: 2 } mulInc)
+                                {
+                                    int b0 = mulInc[0].BoxFrom;
+                                    int b1 = mulInc[1].BoxFrom;
+                                    if (boxTypes[b0] == BoxTypeTextureSample && boxTypes[b1] == BoxTypeTextureSample)
+                                    {
+                                        int u0 = boxTexUnits[b0];
+                                        int u1 = boxTexUnits[b1];
+                                        int c0 = parsedNodes[b0].Params.Length > 4 ? parsedNodes[b0].Params[4] : 0;
+                                        int c1 = parsedNodes[b1].Params.Length > 4 ? parsedNodes[b1].Params[4] : 0;
+                                        if (u0 >= 0 && u0 < 8 && textures[u0].HasValue &&
+                                            u1 >= 0 && u1 < 8 && textures[u1].HasValue &&
+                                            c0 != c1 &&
+                                            !parsedNodes[b0].HasAnimation && !parsedNodes[b1].HasAnimation)
+                                        {
+                                            hasDualUvDiffuseMultiply = true;
+                                            if (diffuseTextureSlot == u0)
+                                            {
+                                                diffuse2TextureSlot = u1;
+                                                diffuse2UvChannel = c1;
+                                            }
+                                            else
+                                            {
+                                                diffuseTextureSlot = u1;
+                                                diffuse2TextureSlot = u0;
+                                                diffuse2UvChannel = c0;
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             if (version >= 0x15b)
@@ -1513,6 +1556,9 @@ namespace LbpArchiveToolkit.Utils
                     HasRimLightPort = hasRimLightPort,
                     HasReflectPort = hasReflectPort,
                     DiffuseTextureSlot = diffuseTextureSlot,
+                    HasDualUvDiffuseMultiply = hasDualUvDiffuseMultiply,
+                    Diffuse2TextureSlot = diffuse2TextureSlot,
+                    Diffuse2UvChannel = diffuse2UvChannel,
                     OpacityTextureSlot = opacityTextureSlot,
                     SpecularTextureSlot = specularTextureSlot,
                     NormalTextureSlot = normalTextureSlot,

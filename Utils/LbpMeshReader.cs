@@ -36,6 +36,7 @@ namespace LbpArchiveToolkit.Utils
         public Point3D[] Positions { get; init; } = [];
         public Vector3D[] Normals { get; init; } = [];
         public Point[] Uv0 { get; init; } = [];
+        public Point[] Uv1 { get; init; } = [];
         public Point[] UvDecal { get; init; } = [];
         public Rect DecalUvBounds { get; init; } = new(0, 0, 1, 1);
         public ushort[] RawIndices { get; init; } = [];
@@ -174,8 +175,9 @@ namespace LbpArchiveToolkit.Utils
                     for (int i = 0; i < numVerts; i++) normals[i] = new Vector3D(0, 1, 0);
                 }
 
-                // Decode UV channel 0 and the decal UV channel (last channel, attributeCount - 1, per cwlib-gl).
+                // Decode UV channel 0, channel 1 (when present), and the decal UV channel (last channel, attributeCount - 1, per cwlib-gl).
                 var uvs = new Point[numVerts];
+                var uv1s = new Point[numVerts];
                 var decalUvs = new Point[numVerts];
                 int uvStride = attributeCount * 8;
                 int decalChannelOffset = Math.Max(0, attributeCount - 1) * 8;
@@ -188,9 +190,22 @@ namespace LbpArchiveToolkit.Utils
                         float v = ReadFloatBE(attributes, o + 4);
                         uvs[i] = new Point(u, v);
 
+                        if (attributeCount >= 2)
+                        {
+                            uv1s[i] = new Point(ReadFloatBE(attributes, o + 8), ReadFloatBE(attributes, o + 12));
+                        }
+                        else
+                        {
+                            uv1s[i] = uvs[i];
+                        }
+
                         if (decalChannelOffset == 0)
                         {
                             decalUvs[i] = uvs[i];
+                        }
+                        else if (attributeCount == 2)
+                        {
+                            decalUvs[i] = uv1s[i];
                         }
                         else
                         {
@@ -223,6 +238,7 @@ namespace LbpArchiveToolkit.Utils
                     Positions = positions,
                     Normals = normals,
                     Uv0 = uvs,
+                    Uv1 = uv1s,
                     UvDecal = decalUvs,
                     DecalUvBounds = decalUvBounds,
                     RawIndices = rawIndices,
@@ -460,6 +476,7 @@ namespace LbpArchiveToolkit.Utils
                 Positions = skinnedPositions,
                 Normals = skinnedNormals,
                 Uv0 = Uv0,
+                Uv1 = Uv1,
                 UvDecal = UvDecal,
                 DecalUvBounds = DecalUvBounds,
                 RawIndices = RawIndices,
@@ -659,12 +676,20 @@ namespace LbpArchiveToolkit.Utils
             return list.ToArray();
         }
 
-        public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, bool useDecalUv = false)
+        public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, bool useDecalUv = false) =>
+            BuildWpfMesh(prim, useDecalUv ? -1 : 0);
+
+        public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, int uvChannel)
         {
             int[] tris = ExpandTriangles(prim);
             if (tris.Length < 3) return null;
 
-            var uvSource = useDecalUv && UvDecal.Length == NumVerts ? UvDecal : Uv0;
+            var uvSource = uvChannel switch
+            {
+                -1 when UvDecal.Length == NumVerts => UvDecal,
+                1 when Uv1.Length == NumVerts => Uv1,
+                _ => Uv0
+            };
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 

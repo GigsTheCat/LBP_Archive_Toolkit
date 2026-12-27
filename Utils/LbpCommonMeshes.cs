@@ -49,7 +49,8 @@ namespace LbpArchiveToolkit.Utils
             DecodedStickerImage? EmissiveTexture = null,
             IReadOnlyDictionary<int, DecodedStickerImage>? DiffuseGraphTextures = null,
             DecodedStickerImage? PreBakedDiffuse = null,
-            DecodedStickerImage? ReflectTexture = null);
+            DecodedStickerImage? ReflectTexture = null,
+            MeshGeometry3D? Uv1Geometry = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -219,8 +220,11 @@ namespace LbpArchiveToolkit.Utils
                 var wpfGeom = meshData.BuildWpfMesh(prim, useDecalUv: false);
                 if (wpfGeom == null) continue;
                 var decalGeom = meshData.AttributeCount > 1
-                    ? meshData.BuildWpfMesh(prim, useDecalUv: true)
+                    ? meshData.BuildWpfMesh(prim, uvChannel: -1)
                     : wpfGeom;
+                var uv1Geom = meshData.AttributeCount >= 3
+                    ? meshData.BuildWpfMesh(prim, uvChannel: 1)
+                    : decalGeom;
 
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
@@ -284,14 +288,14 @@ namespace LbpArchiveToolkit.Utils
                             if (slotTex.HasValue)
                                 diffuseGraphTextures[slot] = slotTex.Value;
                         }
-                        if (preBakeDiffuse && !matData.HasUvAnimation && diffuseGraphTextures.Count > 0)
+                        if (preBakeDiffuse && !matData.HasUvAnimation && !matData.HasDualUvDiffuseMultiply && diffuseGraphTextures.Count > 0)
                         {
                             preBakedDiffuse = matData.TryBakeDiffuse(diffuseGraphTextures, editorColorArgb: -1, maxBakeDim: 512);
                         }
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom));
             }
 
             if (loadedPrimitives.Count == 0) return null;
