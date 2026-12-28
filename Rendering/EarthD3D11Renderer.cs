@@ -94,6 +94,8 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 ExtraBrdf;
             public Vector4 EmissiveUvTransform;
             public Vector4 EmissiveParams;
+            public Vector4 EmissiveMaskUvTransform;
+            public Vector4 EmissiveMaskParams;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -143,12 +145,15 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 NormalUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 EmissiveUvTransform { get; set; } = new(1, 1, 0, 0);
+            public Vector4 EmissiveMaskUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector2 UvShear { get; set; }
             public Vector2 Diffuse2UvShear { get; set; }
             public Vector2 OpacityUvShear { get; set; }
             public Vector2 NormalUvShear { get; set; }
             public Vector2 EmissiveUvShear { get; set; }
+            public Vector2 EmissiveMaskUvShear { get; set; }
             public int EmissiveUvChannel { get; init; }
+            public int EmissiveMaskUvChannel { get; init; }
             public Vector4 St7Params { get; init; } = Vector4.Zero;
             public float BumpLevel { get; init; }
             public float SpecPower { get; init; } = 18f;
@@ -184,12 +189,15 @@ namespace LbpArchiveToolkit.Rendering
             public TextureAddressMode OpacityAddressV { get; init; } = TextureAddressMode.Wrap;
             public TextureAddressMode EmissiveAddressU { get; init; } = TextureAddressMode.Wrap;
             public TextureAddressMode EmissiveAddressV { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode EmissiveMaskAddressU { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode EmissiveMaskAddressV { get; init; } = TextureAddressMode.Wrap;
             public GpuTexture? DiffuseTex { get; set; }
             public GpuTexture? Diffuse2Tex { get; init; }
             public GpuTexture? NormalTex { get; init; }
             public GpuTexture? SpecularTex { get; init; }
             public GpuTexture? OpacityTex { get; init; }
             public GpuTexture? EmissiveTex { get; init; }
+            public GpuTexture? EmissiveMaskTex { get; init; }
             public GpuTexture? ReflectTex { get; init; }
             public GpuTexture? LightmapTex { get; init; }
             public GpuTexture? ToonRampTex { get; init; }
@@ -1487,6 +1495,7 @@ namespace LbpArchiveToolkit.Rendering
             _context.PSSetShaderResource(10, null!);
             _context.PSSetShaderResource(11, null!);
             _context.PSSetShaderResource(12, null!);
+            _context.PSSetShaderResource(13, null!);
 
             if (_msaaSamples > 1)
                 _context.ResolveSubresource(_sharedResolveTex, 0, _msaaColorTex, 0, Format.B8G8R8A8_UNorm);
@@ -1572,17 +1581,20 @@ namespace LbpArchiveToolkit.Rendering
                 var opUvXform = item.OpacityUvTransform;
                 var normUvXform = item.NormalUvTransform;
                 var emUvXform = item.EmissiveUvTransform;
+                var emMaskUvXform = item.EmissiveMaskUvTransform;
                 var diff2UvXform = item.Diffuse2UvTransform;
                 var uvShear = item.UvShear;
                 var diff2UvShear = item.Diffuse2UvShear;
                 var opUvShear = item.OpacityUvShear;
                 var normUvShear = item.NormalUvShear;
                 var emUvShear = item.EmissiveUvShear;
+                var emMaskUvShear = item.EmissiveMaskUvShear;
                 var emissive = item.EmissiveColor;
                 var emissiveTexTint = item.EmissiveTexTint;
 
                 if (item.MaterialData != null && item.MaterialData.HasAnimation)
                 {
+                    bool hasRealEmissiveAnim = false;
                     if (item.MaterialData.HasEmissiveUvAnimation && item.EmissiveTex != null)
                     {
                         var emSample = item.MaterialData.SampleEmissiveUvAffine(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
@@ -1590,9 +1602,20 @@ namespace LbpArchiveToolkit.Rendering
                         {
                             emUvXform = new Vector4(emSample.M00, emSample.M11, emSample.OffsetX, emSample.OffsetY);
                             emUvShear = new Vector2(emSample.M01, emSample.M10);
+                            hasRealEmissiveAnim = true;
                         }
                     }
-                    else if (item.MaterialData.HasEmissiveMaskAnimation && item.EmissiveTex != null)
+                    if (item.MaterialData.HasEmissiveMaskUvAnimation && item.EmissiveMaskTex != null)
+                    {
+                        var emMaskSample = item.MaterialData.SampleEmissiveMaskUvAffine(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                        if (emMaskSample.HasUv)
+                        {
+                            emMaskUvXform = new Vector4(emMaskSample.M00, emMaskSample.M11, emMaskSample.OffsetX, emMaskSample.OffsetY);
+                            emMaskUvShear = new Vector2(emMaskSample.M01, emMaskSample.M10);
+                            hasRealEmissiveAnim = true;
+                        }
+                    }
+                    if (!hasRealEmissiveAnim && item.MaterialData.HasEmissiveMaskAnimation && item.EmissiveTex != null && item.EmissiveMaskTex == null)
                     {
                         float pulse = 0.20f + 0.80f * (0.5f + 0.5f * MathF.Sin((float)(timeSeconds * 2.2)));
                         emissiveTexTint *= pulse;
@@ -1703,6 +1726,12 @@ namespace LbpArchiveToolkit.Rendering
                         emUvShear.X,
                         emUvShear.Y,
                         (!item.AllowStickerOverlay && item.EmissiveUvChannel == 1) ? 1f : 0f,
+                        item.EmissiveMaskTex != null ? 1f : 0f),
+                    EmissiveMaskUvTransform = emMaskUvXform,
+                    EmissiveMaskParams = new Vector4(
+                        emMaskUvShear.X,
+                        emMaskUvShear.Y,
+                        (!item.AllowStickerOverlay && item.EmissiveMaskUvChannel == 1) ? 1f : 0f,
                         0f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
@@ -1713,6 +1742,7 @@ namespace LbpArchiveToolkit.Rendering
                 _context.PSSetSampler(0, GetOrCreateSampler(item.AddressU, item.AddressV, item.SurfaceSoftness > 0.3f));
                 _context.PSSetSampler(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, item.SurfaceSoftness > 0.3f));
                 _context.PSSetSampler(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, item.SurfaceSoftness > 0.3f));
+                _context.PSSetSampler(6, GetOrCreateSampler(item.EmissiveMaskAddressU, item.EmissiveMaskAddressV, item.SurfaceSoftness > 0.3f));
                 _context.RSSetState(item.IsTwoSided ? _rsNoCull : _rsBackCull);
                 _context.PSSetShaderResource(0, item.DiffuseTex?.Srv!);
                 _context.PSSetShaderResource(1, item.NormalTex?.Srv!);
@@ -1725,6 +1755,7 @@ namespace LbpArchiveToolkit.Rendering
                 _context.PSSetShaderResource(9, item.LightmapTex?.Srv!);
                 _context.PSSetShaderResource(10, item.ToonRampTex?.Srv!);
                 _context.PSSetShaderResource(11, item.AnisoTex?.Srv!);
+                _context.PSSetShaderResource(13, item.EmissiveMaskTex?.Srv!);
 
                 _context.IASetVertexBuffer(0, item.Mesh.VertexBuffer, stride);
                 _context.IASetIndexBuffer(item.Mesh.IndexBuffer, Format.R32_UInt, 0);
@@ -1888,6 +1919,8 @@ namespace LbpArchiveToolkit.Rendering
                 var opAddrV = md != null ? MapWrapMode(md.OpacityWrapT) : addrV;
                 var emAddrU = md != null ? MapWrapMode(md.EmissiveWrapS) : addrU;
                 var emAddrV = md != null ? MapWrapMode(md.EmissiveWrapT) : addrV;
+                var emMaskAddrU = md != null ? MapWrapMode(md.EmissiveMaskWrapS) : emAddrU;
+                var emMaskAddrV = md != null ? MapWrapMode(md.EmissiveMaskWrapT) : emAddrV;
                 bool useSeamless = false;
 
                 float uvSx = float.IsFinite(prim.UvScaleX) && Math.Abs(prim.UvScaleX) > 0.01f ? prim.UvScaleX : 1f;
@@ -1975,6 +2008,13 @@ namespace LbpArchiveToolkit.Rendering
                     ownedTextures.Add(emTex);
                 }
 
+                GpuTexture? emMaskTex = null;
+                if (prim.EmissiveMaskTexture.HasValue && prim.EmissiveMaskTexture.Value.Width > 0 && prim.EmissiveMaskTexture.Value.Height > 0)
+                {
+                    emMaskTex = CreateTextureFromBgra(prim.EmissiveMaskTexture.Value.BgraPixels, prim.EmissiveMaskTexture.Value.Width, prim.EmissiveMaskTexture.Value.Height);
+                    ownedTextures.Add(emMaskTex);
+                }
+
                 GpuTexture? refTex = null;
                 if (prim.ReflectTexture.HasValue && prim.ReflectTexture.Value.Width > 0 && prim.ReflectTexture.Value.Height > 0)
                 {
@@ -2004,10 +2044,12 @@ namespace LbpArchiveToolkit.Rendering
                 float opSx = uvSx, opSy = uvSy, opOx = 0f, opOy = 0f;
                 float normSx = uvSx, normSy = uvSy, normOx = 0f, normOy = 0f;
                 float emSx = uvSx, emSy = uvSy, emOx = 0f, emOy = 0f;
+                float emMaskSx = uvSx, emMaskSy = uvSy, emMaskOx = 0f, emMaskOy = 0f;
                 var uvShear = Vector2.Zero;
                 var opUvShear = Vector2.Zero;
                 var normUvShear = Vector2.Zero;
                 var emUvShear = Vector2.Zero;
+                var emMaskUvShear = Vector2.Zero;
                 if (md != null && !usedBakedDiffuse)
                 {
                     var uvSample = md.SampleUvTransform(0.0, uvSx, uvSy);
@@ -2057,6 +2099,15 @@ namespace LbpArchiveToolkit.Rendering
                         emOx = emSample.OffsetX;
                         emOy = emSample.OffsetY;
                         emUvShear = new Vector2(emSample.M01, emSample.M10);
+                    }
+                    var emMaskSample = md.SampleEmissiveMaskUvAffine(0.0, uvSx, uvSy);
+                    if (emMaskSample.HasUv)
+                    {
+                        emMaskSx = emMaskSample.M00;
+                        emMaskSy = emMaskSample.M11;
+                        emMaskOx = emMaskSample.OffsetX;
+                        emMaskOy = emMaskSample.OffsetY;
+                        emMaskUvShear = new Vector2(emMaskSample.M01, emMaskSample.M10);
                     }
                 }
 
@@ -2170,6 +2221,7 @@ namespace LbpArchiveToolkit.Rendering
                     SpecularTex = specTex,
                     OpacityTex = opTex,
                     EmissiveTex = emTex,
+                    EmissiveMaskTex = emMaskTex,
                     ReflectTex = refTex,
                     LightmapTex = lightmapTex,
                     ToonRampTex = toonRampTex,
@@ -2187,12 +2239,15 @@ namespace LbpArchiveToolkit.Rendering
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     NormalUvTransform = new Vector4(normSx, normSy, normOx, normOy),
                     EmissiveUvTransform = new Vector4(emSx, emSy, emOx, emOy),
+                    EmissiveMaskUvTransform = new Vector4(emMaskSx, emMaskSy, emMaskOx, emMaskOy),
                     UvShear = uvShear,
                     Diffuse2UvShear = diff2UvShear,
                     OpacityUvShear = opUvShear,
                     NormalUvShear = normUvShear,
                     EmissiveUvShear = emUvShear,
+                    EmissiveMaskUvShear = emMaskUvShear,
                     EmissiveUvChannel = md?.EmissiveTextureBox?.Channel ?? 0,
+                    EmissiveMaskUvChannel = md?.EmissiveMaskTextureBox?.Channel ?? 0,
                     St7Params = st7Params,
                     BumpLevel = bump,
                     SpecPower = specPower,
@@ -2229,6 +2284,8 @@ namespace LbpArchiveToolkit.Rendering
                     OpacityAddressV = opAddrV,
                     EmissiveAddressU = emAddrU,
                     EmissiveAddressV = emAddrV,
+                    EmissiveMaskAddressU = emMaskAddrU,
+                    EmissiveMaskAddressV = emMaskAddrV,
                     MaterialData = md,
                     OverrideUvScaleX = uvSx,
                     OverrideUvScaleY = uvSy

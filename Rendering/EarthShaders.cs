@@ -55,7 +55,9 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gRefractLightmap;     // x = refractiveIndex, y = reflectionBlurBias, z = hasLightmap, w = hasRefractBuffer
                 float4 gExtraBrdf;           // x = hasToonRamp, y = hasAniso, z = unused, w = unused
                 float4 gEmissiveUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated LED/emissive masks)
-                float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = unused
+                float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = hasEmissiveMask (0..1)
+                float4 gEmissiveMaskUvTransform; // xy = scale, zw = offset (secondary SELF_ILLUM mask, e.g. cp_greenredstrip01 gradient_mask)
+                float4 gEmissiveMaskParams;      // xy = shear (m01, m10), z = emissiveMaskUvChannel (0 or 1), w = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -71,6 +73,7 @@ namespace LbpArchiveToolkit.Rendering
             Texture2D gToonRampTex : register(t10);
             Texture2D gAnisoTex    : register(t11);
             Texture2D gShadowTex   : register(t12);
+            Texture2D gEmissiveMaskTex : register(t13);
 
             SamplerState gSamplerWrap    : register(s0);
             SamplerState gSamplerClamp   : register(s1);
@@ -78,6 +81,7 @@ namespace LbpArchiveToolkit.Rendering
             SamplerState gSamplerOpacity : register(s3);
             SamplerComparisonState gSamplerShadow : register(s4);
             SamplerState gSamplerEmissive : register(s5);
+            SamplerState gSamplerEmissiveMask : register(s6);
 
             struct VSInput
             {
@@ -100,6 +104,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 UvOpDiff2  : TEXCOORD5; // xy = UvOp, zw = UvDiff2
                 float4 UvNormLm   : TEXCOORD6; // xy = UvNormal, zw = Uv1 (lightmap)
                 float2 UvEmissive : TEXCOORD7;
+                float2 RawUv0     : TEXCOORD8;
             };
 
             PSInput VS_Main(VSInput input)
@@ -135,6 +140,7 @@ namespace LbpArchiveToolkit.Rendering
                 o.UvEmissive = float2(
                     baseUvEm.x * gEmissiveUvTransform.x + baseUvEm.y * gEmissiveParams.x + gEmissiveUvTransform.z,
                     baseUvEm.x * gEmissiveParams.y + baseUvEm.y * gEmissiveUvTransform.y + gEmissiveUvTransform.w);
+                o.RawUv0 = gEmissiveMaskParams.z > 0.5 ? input.Uv1 : input.Uv0;
                 return o;
             }
 
@@ -265,7 +271,14 @@ namespace LbpArchiveToolkit.Rendering
                     if (gMatFlags2.y > 0.5)
                     {
                         float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerEmissive, input.UvEmissive, seamless).rgb);
-                        if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
+                        if (gEmissiveParams.w > 0.5)
+                        {
+                            float2 emMaskUv = float2(
+                                input.RawUv0.x * gEmissiveMaskUvTransform.x + input.RawUv0.y * gEmissiveMaskParams.x + gEmissiveMaskUvTransform.z,
+                                input.RawUv0.x * gEmissiveMaskParams.y + input.RawUv0.y * gEmissiveMaskUvTransform.y + gEmissiveMaskUvTransform.w);
+                            emTex *= SrgbToLinear(SampleTex(gEmissiveMaskTex, gSamplerEmissiveMask, emMaskUv, seamless).rgb);
+                        }
+                        else if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
                         {
                             emTex *= SrgbToLinear(texCol2.rgb);
                         }
@@ -461,7 +474,14 @@ namespace LbpArchiveToolkit.Rendering
                 if (gMatFlags2.y > 0.5)
                 {
                     float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerEmissive, input.UvEmissive, seamless).rgb);
-                    if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
+                    if (gEmissiveParams.w > 0.5)
+                    {
+                        float2 emMaskUv = float2(
+                            input.RawUv0.x * gEmissiveMaskUvTransform.x + input.RawUv0.y * gEmissiveMaskParams.x + gEmissiveMaskUvTransform.z,
+                            input.RawUv0.x * gEmissiveMaskParams.y + input.RawUv0.y * gEmissiveMaskUvTransform.y + gEmissiveMaskUvTransform.w);
+                        emTex *= SrgbToLinear(SampleTex(gEmissiveMaskTex, gSamplerEmissiveMask, emMaskUv, seamless).rgb);
+                    }
+                    else if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
                     {
                         emTex *= SrgbToLinear(texCol2.rgb);
                     }

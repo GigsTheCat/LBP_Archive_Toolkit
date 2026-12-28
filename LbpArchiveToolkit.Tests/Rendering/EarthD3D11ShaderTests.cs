@@ -1190,6 +1190,37 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void MaterialParamAnim_SleepyScreen33KeyLoop_WrapsWithoutBackwardHitch()
+    {
+        // Exact match to factory_screen_zzz.gmat (102086): 33 keys from 0.0 to -1.0 (32 intervals).
+        var keys = new MaterialAnimKey[33];
+        for (int i = 0; i < 33; i++)
+            keys[i] = new MaterialAnimKey(1f, 1f, -i / 32f, 0f);
+
+        var anim = new MaterialParamAnim("b1", 4, keys[0], keys);
+
+        // At frame 31.5, offset is -31.5/32 = -0.984375.
+        Assert.Equal(-31.5f / 32f, anim.SampleSteppedAware(31.5).Z, 4);
+        // At frame 32.0 (loop seam), wraps cleanly to 0.0 (equivalent to -1.0 mod 1.0) — NO rewind lerp!
+        Assert.Equal(0.0f, anim.SampleSteppedAware(32.0).Z, 4);
+        // At frame 32.5, seamlessly continues to -0.5/32 = -0.015625.
+        Assert.Equal(-0.5f / 32f, anim.SampleSteppedAware(32.5).Z, 4);
+    }
+
+    [Fact]
+    public void MaterialParamAnim_LedStripSmallStep011_SnapsCleanlyWithoutSliding()
+    {
+        // Exact match to cp_greenredstrip01.gmat (241972): held plateaus + -0.11 offsetY steps.
+        var keys = new MaterialAnimKey[8];
+        keys[0] = keys[1] = keys[2] = keys[3] = new MaterialAnimKey(1f, 1f, 0f, 0.00f);
+        keys[4] = keys[5] = keys[6] = keys[7] = new MaterialAnimKey(1f, 1f, 0f, -0.11f);
+        var anim = new MaterialParamAnim("b3", 8, keys[0], keys);
+
+        Assert.Equal(0.00f, anim.SampleSteppedAware(3.9).W, 4);
+        Assert.Equal(-0.11f, anim.SampleSteppedAware(4.0).W, 4);
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
     {
         Exception? threadError = null;

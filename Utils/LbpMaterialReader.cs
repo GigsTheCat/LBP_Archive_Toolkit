@@ -36,21 +36,55 @@ namespace LbpArchiveToolkit.Utils
         /// <summary>
         /// Samples a keyframe curve using stepped frame-hold when the track looks like a discrete
         /// sprite-sheet / LED flipbook (held plateaus combined with abrupt tile jumps), and smooth
-        /// linear interpolation otherwise.
+        /// linear interpolation otherwise. Also handles closed-loop UV scrolls where the final key
+        /// repeats the first key modulo 1.0 (e.g. 33 keys from 0.0 to -1.0 in factory_screen_zzz.gmat)
+        /// by wrapping modulo (Keys.Length - 1) so there is zero backward hitch at the loop seam.
         /// </summary>
         public MaterialAnimKey SampleSteppedAware(double frameIndex)
         {
             if (Keys.Length == 0) return BaseValue;
             if (Keys.Length == 1) return Keys[0];
 
+            int period = HasClosedLoopEndpoint() ? Keys.Length - 1 : Keys.Length;
+            double wrapped = frameIndex % period;
+            if (wrapped < 0) wrapped += period;
+
             if (IsSteppedFlipbookTrack())
+                return Keys[Math.Clamp((int)wrapped, 0, Keys.Length - 1)];
+
+            int i0 = (int)wrapped;
+            int i1 = (i0 + 1) % Keys.Length;
+            float t = (float)(wrapped - i0);
+            var a = Keys[i0];
+            var b = Keys[i1];
+            return new MaterialAnimKey(
+                a.X + (b.X - a.X) * t,
+                a.Y + (b.Y - a.Y) * t,
+                a.Z + (b.Z - a.Z) * t,
+                a.W + (b.W - a.W) * t);
+        }
+
+        private bool HasClosedLoopEndpoint()
+        {
+            if (Keys.Length < 3) return false;
+            var first = Keys[0];
+            var last = Keys[^1];
+            bool isUvOffset = (ComponentsAnimated & 0x0C) != 0;
+
+            static bool CloseOrIntWrap(float a, float b, bool allowIntWrap)
             {
-                double wrapped = frameIndex % Keys.Length;
-                if (wrapped < 0) wrapped += Keys.Length;
-                return Keys[(int)wrapped];
+                float diff = Math.Abs(b - a);
+                if (diff < 1e-3f) return true;
+                if (allowIntWrap && diff >= 0.99f && Math.Abs(diff - MathF.Round(diff)) < 1e-2f)
+                    return true;
+                return false;
             }
 
-            return Sample(frameIndex);
+            if ((ComponentsAnimated & 1) != 0 && !CloseOrIntWrap(first.X, last.X, false)) return false;
+            if ((ComponentsAnimated & 2) != 0 && !CloseOrIntWrap(first.Y, last.Y, false)) return false;
+            if ((ComponentsAnimated & 4) != 0 && !CloseOrIntWrap(first.Z, last.Z, isUvOffset)) return false;
+            if ((ComponentsAnimated & 8) != 0 && !CloseOrIntWrap(first.W, last.W, isUvOffset)) return false;
+            return (ComponentsAnimated & 0x0F) != 0;
         }
 
         private bool IsSteppedFlipbookTrack()
@@ -71,7 +105,7 @@ namespace LbpArchiveToolkit.Utils
 
                 if (maxDelta < 1e-4f)
                     hasFlatStep = true;
-                else if (maxDelta >= 0.2f)
+                else if (maxDelta >= 0.05f)
                     hasLargeJump = true;
 
                 if (hasFlatStep && hasLargeJump)
@@ -250,6 +284,7 @@ namespace LbpArchiveToolkit.Utils
         public int SpecularTextureSlot { get; init; } = -1;
         public int NormalTextureSlot { get; init; } = -1;
         public int SelfIlluminationTextureSlot { get; init; } = -1;
+        public int SelfIlluminationMaskTextureSlot { get; init; } = -1;
         public int ReflectTextureSlot { get; init; } = -1;
         /// <summary>Explicit channel swizzle on the OPACITY wire (0=R, 1=G, 2=B, 3=A), or -1 when unswizzled.</summary>
         public int OpacityChannel { get; init; } = -1;
@@ -301,6 +336,22 @@ namespace LbpArchiveToolkit.Utils
             SelfIlluminationTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationTextureSlot && b.HasUvAnimation) : null;
 
         public bool HasEmissiveUvAnimation => EmissiveAnimatedTextureBox != null;
+
+        public LbpTextureWrap EmissiveMaskWrapS => SelfIlluminationMaskTextureSlot >= 0 ? GetWrapS(SelfIlluminationMaskTextureSlot) : EmissiveWrapS;
+        public LbpTextureWrap EmissiveMaskWrapT => SelfIlluminationMaskTextureSlot >= 0 ? GetWrapT(SelfIlluminationMaskTextureSlot) : EmissiveWrapT;
+
+        public MaterialTextureBoxInfo? EmissiveMaskTextureBox =>
+            SelfIlluminationMaskTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot) : null;
+
+        public MaterialTextureBoxInfo? EmissiveMaskAnimatedTextureBox =>
+            SelfIlluminationMaskTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot && b.HasUvAnimation) : null;
+
+        public bool HasEmissiveMaskUvAnimation => EmissiveMaskAnimatedTextureBox != null;
+
+        public LbpResourceRef? EmissiveMaskTextureRef =>
+            SelfIlluminationMaskTextureSlot >= 0 && SelfIlluminationMaskTextureSlot < Textures.Length
+                ? Textures[SelfIlluminationMaskTextureSlot]
+                : null;
 
         public MaterialTextureBoxInfo? OpacityTextureBox =>
             OpacityTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == OpacityTextureSlot) : null;
@@ -460,7 +511,7 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasEmissiveUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
+        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasEmissiveUvAnimation || HasEmissiveMaskUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -559,6 +610,16 @@ namespace LbpArchiveToolkit.Utils
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
             return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
+        }
+
+        public MaterialUvAffine SampleEmissiveMaskUvAffine(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var maskBox = EmissiveMaskAnimatedTextureBox ?? EmissiveMaskTextureBox;
+            if (maskBox != null)
+                return SampleBoxUvAffine(maskBox, EmissiveMaskWrapS, EmissiveMaskWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            return new MaterialUvAffine(false, overrideUvScaleX, 0f, 0f, 0f, overrideUvScaleY, 0f);
         }
 
         private static (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) ToScaleOffsetTuple(in MaterialUvAffine a)
@@ -1276,6 +1337,7 @@ namespace LbpArchiveToolkit.Utils
                 int specularTextureSlot = -1;
                 int normalTextureSlot = -1;
                 int selfIlluminationTextureSlot = -1;
+                int selfIlluminationMaskTextureSlot = -1;
                 int reflectTextureSlot = -1;
                 int opacityChannel = -1;
                 PlanetColorRgba? specularColorTint = null;
@@ -1473,6 +1535,32 @@ namespace LbpArchiveToolkit.Utils
                                     }
                                 }
                                 return -1;
+                            }
+
+                            void CollectUpstreamTextureUnits(int startBox, List<int> units)
+                            {
+                                var queue = new Queue<int>();
+                                var visited = new HashSet<int>();
+                                queue.Enqueue(startBox);
+                                visited.Add(startBox);
+                                while (queue.Count > 0)
+                                {
+                                    int cur = queue.Dequeue();
+                                    if (boxTexUnits[cur] >= 0 && boxTexUnits[cur] < 8 && textures[boxTexUnits[cur]].HasValue)
+                                    {
+                                        if (!units.Contains(boxTexUnits[cur]))
+                                            units.Add(boxTexUnits[cur]);
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] != BoxTypeMultiply) continue;
+                                    var inc = incomingByBox[cur];
+                                    if (inc == null) continue;
+                                    foreach (var (prev, _) in inc)
+                                    {
+                                        if (visited.Add(prev))
+                                            queue.Enqueue(prev);
+                                    }
+                                }
                             }
 
                             void InspectDiffuseTint(int startBox)
@@ -1753,8 +1841,23 @@ namespace LbpArchiveToolkit.Utils
                                             selfIlluminationOutputBox = boxFrom;
                                         if (selfIlluminationTextureSlot < 0)
                                             selfIlluminationTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (selfIlluminationMaskTextureSlot < 0 && selfIlluminationTextureSlot >= 0)
+                                        {
+                                            var emUnits = new List<int>();
+                                            CollectUpstreamTextureUnits(boxFrom, emUnits);
+                                            foreach (int u in emUnits)
+                                            {
+                                                if (u != selfIlluminationTextureSlot)
+                                                {
+                                                    selfIlluminationMaskTextureSlot = u;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
                                             isEmissiveColorAnimated = true;
+                                        // Detect animated emissive masks (e.g. fade_scroll.tex on unit 3 in launchshirt_to.gmat)
+                                        // separately so they don't hijack the static diffuse UV scroll.
                                         if (!hasEmissiveMaskAnimation && HasUpstreamAnimatedTexture(boxFrom, diffuseTextureSlot))
                                             hasEmissiveMaskAnimation = true;
                                         InspectEmissiveTint(boxFrom);
@@ -2056,6 +2159,7 @@ namespace LbpArchiveToolkit.Utils
                     SpecularTextureSlot = specularTextureSlot,
                     NormalTextureSlot = normalTextureSlot,
                     SelfIlluminationTextureSlot = selfIlluminationTextureSlot,
+                    SelfIlluminationMaskTextureSlot = selfIlluminationMaskTextureSlot,
                     ReflectTextureSlot = reflectTextureSlot,
                     OpacityChannel = opacityChannel,
                     SpecularColorTint = specularColorTint,

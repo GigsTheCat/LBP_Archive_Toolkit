@@ -53,7 +53,8 @@ namespace LbpArchiveToolkit.Utils
             MeshGeometry3D? Uv1Geometry = null,
             Vector3D[]? PackedTangents = null,
             DecodedStickerImage? ToonRampTexture = null,
-            DecodedStickerImage? AnisoTexture = null);
+            DecodedStickerImage? AnisoTexture = null,
+            DecodedStickerImage? EmissiveMaskTexture = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -152,6 +153,7 @@ namespace LbpArchiveToolkit.Utils
                 DecodedStickerImage? reflectTex = null;
                 DecodedStickerImage? toonRampTex = null;
                 DecodedStickerImage? anisoTex = null;
+                DecodedStickerImage? emissiveMaskTex = null;
                 Dictionary<int, DecodedStickerImage>? diffuseGraphTextures = null;
                 DecodedStickerImage? preBakedDiffuse = null;
                 LbpMaterialData? matData = null;
@@ -182,6 +184,7 @@ namespace LbpArchiveToolkit.Utils
                     reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     toonRampTex = await FetchDecodedTextureAsync(matData?.ToonRampTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     anisoTex = await FetchDecodedTextureAsync(matData?.AnisoTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    emissiveMaskTex = await FetchDecodedTextureAsync(matData?.EmissiveMaskTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     if (matData?.HasComplexDiffuseGraph == true && matData.DiffuseTextureSlots.Length > 0)
                     {
                         diffuseGraphTextures = new Dictionary<int, DecodedStickerImage>();
@@ -253,6 +256,7 @@ namespace LbpArchiveToolkit.Utils
                 DecodedStickerImage? reflectTex = null;
                 DecodedStickerImage? toonRampTex = null;
                 DecodedStickerImage? anisoTex = null;
+                DecodedStickerImage? emissiveMaskTex = null;
                 Dictionary<int, DecodedStickerImage>? diffuseGraphTextures = null;
                 DecodedStickerImage? preBakedDiffuse = null;
                 LbpMaterialData? matData = null;
@@ -307,6 +311,7 @@ namespace LbpArchiveToolkit.Utils
                     reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     toonRampTex = await FetchDecodedTextureAsync(matData?.ToonRampTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     anisoTex = await FetchDecodedTextureAsync(matData?.AnisoTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    emissiveMaskTex = await FetchDecodedTextureAsync(matData?.EmissiveMaskTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     if (matData?.HasComplexDiffuseGraph == true && matData.DiffuseTextureSlots.Length > 0)
                     {
                         diffuseGraphTextures = new Dictionary<int, DecodedStickerImage>();
@@ -323,7 +328,7 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex));
             }
 
             if (loadedPrimitives.Count == 0) return null;
