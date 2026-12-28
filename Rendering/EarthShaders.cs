@@ -53,7 +53,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gUvShear;             // xy = diffuse (m01, m10), zw = diffuse2 (m01, m10) for 2x3 affine rotation/shear
                 float4 gOpNormShear;         // xy = opacity (m01, m10), zw = normal (m01, m10) for 2x3 affine rotation/shear
                 float4 gRefractLightmap;     // x = refractiveIndex, y = reflectionBlurBias, z = hasLightmap, w = hasRefractBuffer
-                float4 gExtraBrdf;           // x = hasToonRamp, y = hasAniso, z = unused, w = unused
+                float4 gExtraBrdf;           // x = hasToonRamp, y = hasAniso, z = receiveShadows, w = receiveSun
                 float4 gEmissiveUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated LED/emissive masks)
                 float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = hasEmissiveMask (0..1)
                 float4 gEmissiveMaskUvTransform; // xy = scale, zw = offset (secondary SELF_ILLUM mask, e.g. cp_greenredstrip01 gradient_mask)
@@ -398,8 +398,8 @@ namespace LbpArchiveToolkit.Rendering
                 //   prod    = light * light
                 float3 ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb * lmAo;
                 float3 sunCol = gSunColor.rgb * gSunColor.a;
-                float shadowFactor = SampleDirectionalShadow(input.WorldPos, NdotL);
-                float3 directSun = saturate(NdotL) * lmShadow * shadowFactor * sunCol;
+                float shadowFactor = gExtraBrdf.z > 0.5 ? SampleDirectionalShadow(input.WorldPos, NdotL) : 1.0;
+                float3 directSun = gExtraBrdf.w > 0.5 ? (saturate(NdotL) * lmShadow * shadowFactor * sunCol) : float3(0.0, 0.0, 0.0);
 
                 float rimBase = pow(saturate(0.9 - NdotV), 2.0);
                 float3 rimCol = lerp(gRimColor.rgb, gRimColor2.rgb, (N.y + 1.0) * 0.5);

@@ -54,7 +54,8 @@ namespace LbpArchiveToolkit.Utils
             Vector3D[]? PackedTangents = null,
             DecodedStickerImage? ToonRampTexture = null,
             DecodedStickerImage? AnisoTexture = null,
-            DecodedStickerImage? EmissiveMaskTexture = null);
+            DecodedStickerImage? EmissiveMaskTexture = null,
+            int[]? SourceVertexIndices = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -66,7 +67,8 @@ namespace LbpArchiveToolkit.Utils
             DecodedStickerImage? LightmapTexture = null,
             DecodedStickerImage? RisemapTexture = null,
             DecodedStickerImage? FallmapTexture = null,
-            Matrix3D? WorldTransform = null);
+            Matrix3D? WorldTransform = null,
+            LbpSoftbodyData? SoftbodyData = null);
 
         public static System.Windows.Rect GetEffectiveDecalUvBounds(LoadedLbpMeshAsset asset)
         {
@@ -239,7 +241,7 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (token.IsCancellationRequested) return null;
 
-                var wpfGeom = meshData.BuildWpfMeshWithTangents(prim, out var packedTangents, uvChannel: 0);
+                var wpfGeom = meshData.BuildWpfMeshWithTangents(prim, out var packedTangents, out var sourceVertexIndices, uvChannel: 0);
                 if (wpfGeom == null) continue;
                 var decalGeom = meshData.AttributeCount > 1
                     ? meshData.BuildWpfMesh(prim, uvChannel: -1)
@@ -328,11 +330,11 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex, sourceVertexIndices));
             }
 
             if (loadedPrimitives.Count == 0) return null;
-            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds);
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds, SoftbodyData: meshData.SoftbodyData);
         }
 
         /// <summary>

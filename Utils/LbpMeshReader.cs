@@ -20,6 +20,31 @@ namespace LbpArchiveToolkit.Utils
         Matrix3D SkinPoseMatrix,
         Matrix3D InvSkinPoseMatrix);
 
+    public readonly record struct LbpSoftbodySpring(short A, short B, float RestLength);
+
+    public sealed record LbpSoftbodyData(
+        Point3D[] RestPositions,
+        LbpSoftbodySpring[] Springs,
+        float[] Mass)
+    {
+        public bool HasActiveSimulation
+        {
+            get
+            {
+                if (Springs.Length == 0 || Mass.Length == 0 || Mass.Length != RestPositions.Length)
+                    return false;
+                bool hasFree = false, hasPinned = false;
+                for (int i = 0; i < Mass.Length; i++)
+                {
+                    if (Mass[i] > 0.0001f) hasFree = true;
+                    else hasPinned = true;
+                    if (hasFree && hasPinned) return true;
+                }
+                return false;
+            }
+        }
+    }
+
     /// <summary>
     /// Minimal read-only parser for LittleBigPlanet RMesh (.mol / MSH) resources,
     /// ported directly from cwlib's RMesh.java and Primitive.java.
@@ -44,6 +69,7 @@ namespace LbpArchiveToolkit.Utils
         public byte[] SkinStream { get; init; } = [];
         public List<LbpMeshPrimitive> Primitives { get; init; } = [];
         public LbpMeshBone[] Bones { get; init; } = [];
+        public LbpSoftbodyData? SoftbodyData { get; init; }
         public Point3D BoundsMin { get; init; }
         public Point3D BoundsMax { get; init; }
         public double MaxVertexRadius { get; init; }
@@ -137,12 +163,15 @@ namespace LbpArchiveToolkit.Utils
                     primitives.Add(new LbpMeshPrimitive(mat, minVert, maxVert, firstIndex, primNumIndices, region));
                 }
 
-                // Parse bones & mirror arrays to reach exact primitiveType byte.
+                // Parse bones & mirror arrays to reach exact primitiveType byte (and optional softbody section).
                 byte primitiveType = PrimitiveTriangles;
                 LbpMeshBone[] bones = [];
+                LbpSoftbodySpring[] softbodySprings = [];
+                float[] softbodyMass = [];
                 if (TryReadBonesAndPrimitiveType(r, version, morphCount, out byte parsedPrimType, out var parsedBones))
                 {
                     primitiveType = parsedPrimType;
+                    TryReadSoftbodyData(r, numVerts, out softbodySprings, out softbodyMass);
                 }
                 if (parsedBones.Length > 0)
                 {
@@ -236,6 +265,14 @@ namespace LbpArchiveToolkit.Utils
                 ComputeReferencedBounds(positions, primitives, rawIndices, out var boundsMin, out var boundsMax, out double maxVertexRadius);
                 Rect decalUvBounds = ComputeDecalUvBounds(minUv, maxUv, decalUvs);
 
+                LbpSoftbodyData? softbodyData = null;
+                if (softbodySprings.Length > 0 && softbodyMass.Length == numVerts)
+                {
+                    var sb = new LbpSoftbodyData(positions, softbodySprings, softbodyMass);
+                    if (sb.HasActiveSimulation)
+                        softbodyData = sb;
+                }
+
                 return new LbpMeshData
                 {
                     NumVerts = numVerts,
@@ -253,6 +290,7 @@ namespace LbpArchiveToolkit.Utils
                     SkinStream = skinStream,
                     Primitives = primitives,
                     Bones = bones,
+                    SoftbodyData = softbodyData,
                     BoundsMin = boundsMin,
                     BoundsMax = boundsMax,
                     MaxVertexRadius = maxVertexRadius
@@ -651,6 +689,85 @@ namespace LbpArchiveToolkit.Utils
             }
         }
 
+        private static void TryReadSoftbodyData(
+            LbpBinaryReader r,
+            int numVerts,
+            out LbpSoftbodySpring[] springs,
+            out float[] mass)
+        {
+            springs = [];
+            mass = [];
+            try
+            {
+                // Match cwlib RMesh.java + SoftbodyClusterData.java:
+                //   clusterCount, restCOM[v4], restDyadicSum[m44], restQuadraticDyadicSum[f32], names[32 bytes]
+                int clusterCount = r.ReadI32();
+                if (clusterCount < 0 || clusterCount > 1024) return;
+
+                int comCount = r.ReadI32();
+                if (comCount < 0 || comCount > 1024) return;
+                for (int i = 0; i < comCount; i++) _ = r.ReadV4();
+
+                int dyadicCount = r.ReadI32();
+                if (dyadicCount < 0 || dyadicCount > 1024) return;
+                for (int i = 0; i < dyadicCount; i++) _ = r.ReadM44();
+
+                int quadCount = r.ReadI32();
+                if (quadCount < 0 || quadCount > 1024 * 81 || (long)quadCount * 4 > r.Remaining) return;
+                r.Position += quadCount * 4;
+
+                int nameCount = r.ReadI32();
+                if (nameCount < 0 || nameCount > 1024 || (long)nameCount * 32 > r.Remaining) return;
+                r.Position += nameCount * 32;
+
+                // SoftbodySpring[]: (i16 A, i16 B, f32 restLengthSq)
+                int springCount = r.ReadI32();
+                if (springCount < 0 || springCount > 50_000) return;
+
+                var parsedSprings = new List<LbpSoftbodySpring>(springCount);
+                for (int i = 0; i < springCount; i++)
+                {
+                    short a = r.ReadI16();
+                    short b = r.ReadI16();
+                    float restLenSq = r.ReadF32();
+                    if ((uint)a < (uint)numVerts && (uint)b < (uint)numVerts && a != b &&
+                        float.IsFinite(restLenSq) && restLenSq >= 0f)
+                    {
+                        parsedSprings.Add(new LbpSoftbodySpring(a, b, MathF.Sqrt(restLenSq)));
+                    }
+                }
+
+                // SoftbodyVertEquivalence[]: (i16 first, i16 count)
+                int equivCount = r.ReadI32();
+                if (equivCount < 0 || equivCount > 50_000) return;
+                for (int i = 0; i < equivCount; i++)
+                {
+                    _ = r.ReadI16();
+                    _ = r.ReadI16();
+                }
+
+                // mass: float[]
+                int massCount = r.ReadI32();
+                if (massCount < 0 || massCount > 250_000 || (long)massCount * 4 > r.Remaining) return;
+                if (massCount != numVerts) return;
+
+                var parsedMass = new float[massCount];
+                for (int i = 0; i < massCount; i++)
+                {
+                    float m = r.ReadF32();
+                    parsedMass[i] = float.IsFinite(m) && m >= 0f ? m : 0f;
+                }
+
+                springs = [.. parsedSprings];
+                mass = parsedMass;
+            }
+            catch
+            {
+                springs = [];
+                mass = [];
+            }
+        }
+
         public int[] ExpandTriangles(LbpMeshPrimitive prim)
         {
             int start = Math.Clamp(prim.FirstIndex, 0, RawIndices.Length);
@@ -726,9 +843,17 @@ namespace LbpArchiveToolkit.Utils
         public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, int uvChannel) =>
             BuildWpfMeshWithTangents(prim, out _, uvChannel);
 
-        public MeshGeometry3D? BuildWpfMeshWithTangents(LbpMeshPrimitive prim, out Vector3D[]? packedTangents, int uvChannel = 0)
+        public MeshGeometry3D? BuildWpfMeshWithTangents(LbpMeshPrimitive prim, out Vector3D[]? packedTangents, int uvChannel = 0) =>
+            BuildWpfMeshWithTangents(prim, out packedTangents, out _, uvChannel);
+
+        public MeshGeometry3D? BuildWpfMeshWithTangents(
+            LbpMeshPrimitive prim,
+            out Vector3D[]? packedTangents,
+            out int[]? sourceVertexIndices,
+            int uvChannel = 0)
         {
             packedTangents = null;
+            sourceVertexIndices = null;
             int[] tris = ExpandTriangles(prim);
             if (tris.Length < 3) return null;
 
@@ -740,6 +865,7 @@ namespace LbpArchiveToolkit.Utils
             };
             bool hasTangents = Tangents.Length == NumVerts;
             var tanList = hasTangents ? new List<Vector3D>() : null;
+            var srcList = new List<int>();
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -752,6 +878,7 @@ namespace LbpArchiveToolkit.Utils
                 {
                     dstIdx = mesh.Positions.Count;
                     remap[srcIdx] = dstIdx;
+                    srcList.Add(srcIdx);
                     mesh.Positions.Add(Positions[srcIdx]);
                     mesh.Normals.Add(Normals[srcIdx]);
                     mesh.TextureCoordinates.Add(uvSource[srcIdx]);
@@ -765,6 +892,7 @@ namespace LbpArchiveToolkit.Utils
             mesh.Freeze();
             if (tanList != null)
                 packedTangents = [.. tanList];
+            sourceVertexIndices = [.. srcList];
             return mesh;
         }
 

@@ -235,6 +235,8 @@ namespace LbpArchiveToolkit.Utils
         private const int GfxFlagTwoSided = 0x1;
         private const int GfxFlagSpecular = 0x40;
         private const int GfxFlagNormalMap = 0x80;
+        private const int GfxFlagReceiveShadows = 0x100;
+        private const int GfxFlagReceiveSun = 0x200;
         private const int GfxFlagAlphaClip = 0x800;
         private const double DefaultFramesPerSecond = 24.0;
 
@@ -242,6 +244,12 @@ namespace LbpArchiveToolkit.Utils
         public float AlphaTestLevel { get; init; } = 0.5f;
         public byte AlphaLayer { get; init; }
         public byte AlphaMode { get; init; }
+        /// <summary>ShadowCastMode from RGfxMaterial (0 = OFF, 1 = ON, 2 = ALPHA).</summary>
+        public byte ShadowCastMode { get; init; } = 1;
+        /// <summary>Matches cwlib GfxMaterialFlags.RECEIVE_SHADOWS (0x100). Unset default Flags=0 keeps shadows on for synthetic tests.</summary>
+        public bool ReceiveShadows => Flags == 0 || (Flags & GfxFlagReceiveShadows) != 0;
+        /// <summary>Matches cwlib GfxMaterialFlags.RECEIVE_SUN (0x200). Unset default Flags=0 keeps sun on for synthetic tests.</summary>
+        public bool ReceiveSun => Flags == 0 || (Flags & GfxFlagReceiveSun) != 0;
         public float BumpLevel { get; init; } = 0.2f;
         public float CosinePower { get; init; } = 1.0f;
         public float ReflectionBlur { get; init; } = 1.0f;
@@ -1277,7 +1285,7 @@ namespace LbpArchiveToolkit.Utils
                 float alphaTestLevel = r.ReadF32();
                 byte alphaLayer = r.ReadByte();
                 byte alphaMode = version >= 0x2fa ? r.ReadByte() : (byte)0;
-                _ = r.ReadByte(); // shadowCastMode
+                byte shadowCastMode = r.ReadByte(); // ShadowCastMode: 0 = OFF, 1 = ON, 2 = ALPHA
                 float bumpLevel = r.ReadF32();
                 float cosinePower = r.ReadF32();
                 float reflectionBlur = r.ReadF32();
@@ -2126,6 +2134,7 @@ namespace LbpArchiveToolkit.Utils
                     AlphaTestLevel = alphaTestLevel,
                     AlphaLayer = alphaLayer,
                     AlphaMode = alphaMode,
+                    ShadowCastMode = shadowCastMode,
                     BumpLevel = bumpLevel,
                     CosinePower = cosinePower,
                     ReflectionBlur = reflectionBlur,

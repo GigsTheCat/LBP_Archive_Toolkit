@@ -1221,6 +1221,58 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_ShadowReceiveAndCastFlags_MatchCwlib()
+    {
+        var full = new LbpMaterialData { Flags = 0x708, ShadowCastMode = 1 };
+        Assert.True(full.ReceiveShadows);
+        Assert.True(full.ReceiveSun);
+        Assert.Equal((byte)1, full.ShadowCastMode);
+
+        var noShadow = new LbpMaterialData { Flags = 0x608, ShadowCastMode = 0 }; // missing 0x100 RECEIVE_SHADOWS, OFF cast
+        Assert.False(noShadow.ReceiveShadows);
+        Assert.True(noShadow.ReceiveSun);
+        Assert.Equal((byte)0, noShadow.ShadowCastMode);
+
+        var noSun = new LbpMaterialData { Flags = 0x108 }; // missing 0x200 RECEIVE_SUN
+        Assert.True(noSun.ReceiveShadows);
+        Assert.False(noSun.ReceiveSun);
+
+        var unsetDefault = new LbpMaterialData();
+        Assert.True(unsetDefault.ReceiveShadows);
+        Assert.True(unsetDefault.ReceiveSun);
+    }
+
+    [Fact]
+    public void EarthSoftbodySolver_MovesFreeVertexAndPinsAnchor()
+    {
+        // Include a duplicate UV-seam vertex (index 2 shares position with index 1) to verify
+        // rigid cluster rotation never tears/crumples disconnected duplicate vertices.
+        var data = new LbpSoftbodyData(
+            RestPositions: [new(0, 0, 0), new(1, 0, 0), new(1, 0, 0)],
+            Springs: [new LbpSoftbodySpring(0, 1, 1.0f)],
+            Mass: [0.0f, 1.0f, 1.0f]);
+        Assert.True(data.HasActiveSimulation);
+
+        var solver = new EarthSoftbodySolver(data, phaseSeed: 0f);
+        var identity = System.Numerics.Matrix4x4.Identity;
+        solver.Step(0.0, identity);
+        for (int i = 1; i <= 45; i++)
+            solver.Step(i / 60.0, identity);
+
+        // Anchor vertex 0 stays pinned at origin.
+        Assert.Equal(0f, solver.Positions[0].X, 4);
+        Assert.Equal(0f, solver.Positions[0].Y, 4);
+        Assert.Equal(0f, solver.Positions[0].Z, 4);
+
+        // Free vertex 1 swings gently downward under -Y gravity with exact rigid length 1.0.
+        Assert.True(solver.Positions[1].Y < -0.02f && solver.Positions[1].Y > -0.55f, $"Expected gentle dangle under gravity, got Y={solver.Positions[1].Y}");
+        Assert.InRange(solver.Positions[1].Length(), 0.999f, 1.001f);
+
+        // UV-seam duplicate vertex 2 stays locked to vertex 1 (zero tearing/crumpling).
+        Assert.Equal(0f, System.Numerics.Vector3.Distance(solver.Positions[1], solver.Positions[2]), 5);
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
     {
         Exception? threadError = null;

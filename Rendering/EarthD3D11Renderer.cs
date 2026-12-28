@@ -33,7 +33,7 @@ namespace LbpArchiveToolkit.Rendering
         private static extern IntPtr GetDesktopWindow();
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct Vertex
+        internal struct Vertex
         {
             public Vector3 Position;
             public Vector3 Normal;
@@ -125,12 +125,21 @@ namespace LbpArchiveToolkit.Rendering
             public required int IndexCount { get; init; }
             public required Vector3[] CpuPositions { get; init; }
             public required int[] CpuIndices { get; init; }
+            public Vertex[]? CpuVertices { get; init; }
+            public bool IsDynamic { get; init; }
 
             public void Dispose()
             {
                 VertexBuffer.Dispose();
                 IndexBuffer.Dispose();
             }
+        }
+
+        private sealed class SoftbodyBinding
+        {
+            public required EarthSoftbodySolver Solver { get; init; }
+            public required Matrix4x4 LocalWorld { get; init; }
+            public required List<(GpuMesh Mesh, int[] SrcIndices)> Targets { get; init; }
         }
 
         internal sealed class DrawItem : IDisposable
@@ -206,6 +215,9 @@ namespace LbpArchiveToolkit.Rendering
             public float ReflectionBlurBias { get; init; }
             public bool HasShadow { get; init; } = true;
             public byte CastShadows { get; init; }
+            public bool ReceiveShadows { get; init; } = true;
+            public bool ReceiveSun { get; init; } = true;
+            public byte MaterialShadowCastMode { get; init; } = 1;
             public LbpMaterialData? MaterialData { get; init; }
             public float OverrideUvScaleX { get; init; } = 1f;
             public float OverrideUvScaleY { get; init; } = 1f;
@@ -288,6 +300,7 @@ namespace LbpArchiveToolkit.Rendering
         private readonly List<DrawItem> _globeDraws = [];
         private readonly List<DrawItem> _moonDraws = [];
         private readonly List<DrawItem> _decorDraws = [];
+        private readonly List<SoftbodyBinding> _softbodyBindings = [];
         private readonly List<DrawItem> _backdropDraws = [];
         private readonly List<DrawItem> _polaroidDraws = [];
         private readonly List<DrawItem> _badgeDraws = [];
@@ -838,6 +851,7 @@ namespace LbpArchiveToolkit.Rendering
             double globeRadius)
         {
             ClearList(_decorDraws, _ownedDecorTextures);
+            _softbodyBindings.Clear();
             if (decors.Count == 0) return;
 
             if (earthAsset != null && showLayers)
@@ -846,11 +860,16 @@ namespace LbpArchiveToolkit.Rendering
                 var earthXform = Matrix4x4.CreateTranslation(-(float)earthAsset.BoundsCenter.X, -(float)earthAsset.BoundsCenter.Y, -(float)earthAsset.BoundsCenter.Z)
                                * Matrix4x4.CreateScale((float)earthScale);
 
-                foreach (var d in decors)
+                for (int i = 0; i < decors.Count; i++)
                 {
+                    var d = decors[i];
                     var parentBonePose = LbpCommonMeshes.GetBoneLocalPose(earthAsset, d.Info.ParentBone);
                     var decorMatrix = ToMat4(LbpCommonMeshes.BuildDecorationMatrix(d.Asset, d.Info.Offset, parentBonePose));
-                    AddAssetDraws(d.Asset, decorMatrix * earthXform, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows);
+                    var world = decorMatrix * earthXform;
+                    List<(GpuMesh, int[])>? sbTargets = d.Asset.SoftbodyData?.HasActiveSimulation == true ? [] : null;
+                    AddAssetDraws(d.Asset, world, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets);
+                    if (sbTargets is { Count: > 0 } && d.Asset.SoftbodyData != null)
+                        _softbodyBindings.Add(new SoftbodyBinding { Solver = new EarthSoftbodySolver(d.Asset.SoftbodyData, i * 1.37f), LocalWorld = world, Targets = sbTargets });
                 }
             }
             else
@@ -873,7 +892,10 @@ namespace LbpArchiveToolkit.Rendering
                     var placement = LbpCommonMeshes.BuildSurfacePlacementTransform(
                         surfacePt, dir, right, up, d.Info.DecorationAngle, uniformScale: 1.0, reversed: d.Info.Reversed, localNegYOutward: true);
                     var localWorld = Matrix4x4.CreateScale((float)scale) * ToMat4(placement.Value);
-                    AddAssetDraws(d.Asset, localWorld, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows);
+                    List<(GpuMesh, int[])>? sbTargets = d.Asset.SoftbodyData?.HasActiveSimulation == true ? [] : null;
+                    AddAssetDraws(d.Asset, localWorld, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets);
+                    if (sbTargets is { Count: > 0 } && d.Asset.SoftbodyData != null)
+                        _softbodyBindings.Add(new SoftbodyBinding { Solver = new EarthSoftbodySolver(d.Asset.SoftbodyData, i * 1.37f), LocalWorld = localWorld, Targets = sbTargets });
                 }
             }
         }
@@ -1364,6 +1386,10 @@ namespace LbpArchiveToolkit.Rendering
             // Keep lighting anchored to the camera basis so orbiting rotates the globe under fixed lights.
             var sunWorld = Vector3.Normalize(Vector3.TransformNormal(_sunDirWorld, _cameraLockedBasis));
 
+            // Step softbody decorations (e.g. garage_furry_dice.mol) before Pass 0 so both meshes and shadows animate live.
+            if (_softbodyBindings.Count > 0)
+                UpdateSoftbodyMeshes(timeSeconds);
+
             // Pass 0: Directional shadow map (globe + shadow-casting decorations)
             bool hasShadowMap = _globeDraws.Count > 0;
             Matrix4x4 shadowViewProj = Matrix4x4.Identity;
@@ -1532,14 +1558,59 @@ namespace LbpArchiveToolkit.Rendering
             _context.DrawIndexed((uint)_atmoSphereMesh.IndexCount, 0, 0);
         }
 
+        private unsafe void UpdateSoftbodyMeshes(double timeSeconds)
+        {
+            for (int b = 0; b < _softbodyBindings.Count; b++)
+            {
+                var binding = _softbodyBindings[b];
+                binding.Solver.Step(timeSeconds, binding.LocalWorld);
+                var simPos = binding.Solver.Positions;
+
+                for (int t = 0; t < binding.Targets.Count; t++)
+                {
+                    var (mesh, srcIndices) = binding.Targets[t];
+                    if (!mesh.IsDynamic || mesh.CpuVertices == null) continue;
+
+                    var verts = mesh.CpuVertices;
+                    int count = Math.Min(verts.Length, srcIndices.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        int si = srcIndices[i];
+                        if ((uint)si < (uint)simPos.Length)
+                        {
+                            var p = simPos[si];
+                            verts[i].Position = p;
+                            mesh.CpuPositions[i] = p;
+                        }
+                    }
+
+                    ComputeFallbackNormals(verts, mesh.CpuIndices);
+
+                    var mapped = _context.Map(mesh.VertexBuffer, MapMode.WriteDiscard);
+                    try
+                    {
+                        fixed (Vertex* src = verts)
+                        {
+                            long bytes = (long)verts.Length * Marshal.SizeOf<Vertex>();
+                            Buffer.MemoryCopy(src, (void*)mapped.DataPointer, bytes, bytes);
+                        }
+                    }
+                    finally
+                    {
+                        _context.Unmap(mesh.VertexBuffer);
+                    }
+                }
+            }
+        }
+
         private void DrawShadowList(List<DrawItem> items, Matrix4x4 shadowViewProj)
         {
             uint stride = (uint)Marshal.SizeOf<Vertex>();
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
-                // Skip explicit ShadowType.NEVER (1), hasShadow == false, and additive/transparent rays.
-                if (!item.HasShadow || item.CastShadows == 1 || item.IsAdditive || item.IsTransparent)
+                // Skip explicit ShadowType.NEVER (1), hasShadow == false, ShadowCastMode.OFF (0), and additive/transparent rays.
+                if (!item.HasShadow || item.CastShadows == 1 || item.MaterialShadowCastMode == 0 || item.IsAdditive || item.IsTransparent)
                     continue;
 
                 var cb = new ShadowConstants
@@ -1719,8 +1790,8 @@ namespace LbpArchiveToolkit.Rendering
                     ExtraBrdf = new Vector4(
                         item.ToonRampTex != null ? 1f : 0f,
                         item.AnisoTex != null ? 1f : 0f,
-                        0f,
-                        0f),
+                        item.ReceiveShadows ? 1f : 0f,
+                        item.ReceiveSun ? 1f : 0f),
                     EmissiveUvTransform = emUvXform,
                     EmissiveParams = new Vector4(
                         emUvShear.X,
@@ -1896,7 +1967,8 @@ namespace LbpArchiveToolkit.Rendering
             int editorColorArgb = -1,
             IReadOnlyList<DecodedStickerImage?>? preBakedDiffuses = null,
             bool hasShadow = true,
-            byte castShadows = 0)
+            byte castShadows = 0,
+            List<(GpuMesh Mesh, int[] SrcIndices)>? softbodyTargets = null)
         {
             GpuTexture? lightmapTex = null;
             if (asset.LightmapTexture.HasValue && asset.LightmapTexture.Value.Width > 0 && asset.LightmapTexture.Value.Height > 0)
@@ -1910,7 +1982,10 @@ namespace LbpArchiveToolkit.Rendering
             {
                 var prim = asset.Primitives[primIdx];
                 System.Windows.Rect? decalBounds = allowStickerOverlay ? LbpCommonMeshes.GetEffectiveDecalUvBounds(asset) : null;
-                var gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents);
+                bool isDynamicSoftbody = softbodyTargets != null && prim.SourceVertexIndices != null && prim.SourceVertexIndices.Length > 0;
+                var gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamicSoftbody);
+                if (isDynamicSoftbody)
+                    softbodyTargets!.Add((gpuMesh, prim.SourceVertexIndices!));
                 var md = prim.MaterialData;
 
                 var addrU = md != null ? MapWrapMode(md.PrimaryWrapS) : TextureAddressMode.Wrap;
@@ -2230,6 +2305,9 @@ namespace LbpArchiveToolkit.Rendering
                     ReflectionBlurBias = md != null && float.IsFinite(md.ReflectionBlur) ? Math.Clamp(md.ReflectionBlur - 1.0f, 0.0f, 6.0f) : 0.0f,
                     HasShadow = hasShadow,
                     CastShadows = castShadows,
+                    ReceiveShadows = md?.ReceiveShadows ?? true,
+                    ReceiveSun = md?.ReceiveSun ?? true,
+                    MaterialShadowCastMode = md?.ShadowCastMode ?? 1,
                     BaseColor = baseColor,
                     EmissiveColor = emissiveColor,
                     EmissiveTexTint = emissiveTexTint,
@@ -2298,7 +2376,8 @@ namespace LbpArchiveToolkit.Rendering
             MeshGeometry3D? decalGeom = null,
             System.Windows.Rect? decalUvBounds = null,
             MeshGeometry3D? uv1Geom = null,
-            Vector3D[]? packedTangents = null)
+            Vector3D[]? packedTangents = null,
+            bool isDynamic = false)
         {
             int vCount = geom.Positions.Count;
             bool hasDecalUvs = decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
@@ -2361,7 +2440,7 @@ namespace LbpArchiveToolkit.Rendering
             // Prefer RMesh packed tangents when present; fall back to UV-derived tangents otherwise.
             if (!hasPackedTangents || validPackedCount < vCount / 2)
                 ComputeTangents(verts, indices);
-            return CreateGpuMesh(verts, indices);
+            return CreateGpuMesh(verts, indices, isDynamic);
         }
 
         private static void ComputeFallbackNormals(Vertex[] verts, int[] indices)
@@ -2422,9 +2501,11 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private GpuMesh CreateGpuMesh(Vertex[] verts, int[] indices)
+        private GpuMesh CreateGpuMesh(Vertex[] verts, int[] indices, bool isDynamic = false)
         {
-            var vb = _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer);
+            var vb = isDynamic
+                ? _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write)
+                : _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer);
             var ib = _device.CreateBuffer(indices.AsSpan(), BindFlags.IndexBuffer);
             var cpuPos = new Vector3[verts.Length];
             for (int i = 0; i < verts.Length; i++) cpuPos[i] = verts[i].Position;
@@ -2434,7 +2515,9 @@ namespace LbpArchiveToolkit.Rendering
                 IndexBuffer = ib,
                 IndexCount = indices.Length,
                 CpuPositions = cpuPos,
-                CpuIndices = indices
+                CpuIndices = indices,
+                CpuVertices = isDynamic ? verts : null,
+                IsDynamic = isDynamic
             };
         }
 
@@ -2530,6 +2613,7 @@ namespace LbpArchiveToolkit.Rendering
             ClearList(_globeDraws, _ownedGlobeTextures);
             ClearList(_moonDraws, _ownedMoonTextures);
             ClearList(_decorDraws, _ownedDecorTextures);
+            _softbodyBindings.Clear();
             ClearList(_backdropDraws, _ownedBackdropTextures);
             ClearList(_polaroidDraws, _ownedPolaroidTextures);
             ClearList(_badgeDraws, _ownedBadgeTextures);
