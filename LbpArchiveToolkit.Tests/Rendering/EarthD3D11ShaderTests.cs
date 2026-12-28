@@ -1,7 +1,11 @@
+using LbpArchiveToolkit.Models;
 using LbpArchiveToolkit.Rendering;
 using LbpArchiveToolkit.Utils;
+using LbpArchiveToolkit.ViewModels;
 using System;
 using System.Collections.Generic;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using Vortice.D3DCompiler;
 using Xunit;
 
@@ -1432,6 +1436,101 @@ public sealed class EarthD3D11ShaderTests
         thread.Join();
 
         Assert.True(threadError == null, $"EarthD3D11Renderer failed: {threadError}");
+        _ = skipReason;
+    }
+
+    [Fact]
+    public void EarthD3D11Renderer_SharesGpuMeshesAndTexturesAcrossInstances()
+    {
+        Exception? threadError = null;
+        string? skipReason = null;
+
+        var thread = new System.Threading.Thread(() =>
+        {
+            EarthD3D11Renderer? renderer = null;
+            try
+            {
+                renderer = new EarthD3D11Renderer();
+                renderer.EnsureSize(320, 240);
+
+                static MeshGeometry3D MakeQuad()
+                {
+                    var geom = new MeshGeometry3D
+                    {
+                        Positions = [new Point3D(-0.5, -0.5, 0), new Point3D(0.5, -0.5, 0), new Point3D(0.5, 0.5, 0), new Point3D(-0.5, 0.5, 0)],
+                        Normals = [new Vector3D(0, 0, 1), new Vector3D(0, 0, 1), new Vector3D(0, 0, 1), new Vector3D(0, 0, 1)],
+                        TextureCoordinates = [new System.Windows.Point(0, 0), new System.Windows.Point(1, 0), new System.Windows.Point(1, 1), new System.Windows.Point(0, 1)],
+                        TriangleIndices = [0, 1, 2, 0, 2, 3]
+                    };
+                    geom.Freeze();
+                    return geom;
+                }
+
+                var diffusePixels = new byte[] { 255, 255, 255, 255 };
+                var diffuse = new DecodedStickerImage(diffusePixels, 1, 1);
+
+                var decorAsset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+                    [new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse),
+                     new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse),
+                     new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse)],
+                    new Point3D(0, 0, 0), 1.0, []);
+
+                var decors = new List<EarthViewerViewModel.LoadedEarthDecoration>();
+                for (int i = 0; i < 10; i++)
+                {
+                    decors.Add(new EarthViewerViewModel.LoadedEarthDecoration(
+                        new PlanetDecorationInfo(new LbpResourceRef(1, string.Empty, 1), Matrix3D.Identity, -1, i, 0, 0, 0, 0, 1.0f, false, 1),
+                        decorAsset));
+                }
+                renderer.SetDecorations(decors, null, showLayers: false, globeRadius: 1.65);
+                Assert.Equal((decorAsset.Primitives.Count, 1), renderer.DecorResourceCounts);
+
+                var badgeAsset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+                    [new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse)],
+                    new Point3D(0, 0, 0), 1.0, []);
+
+                var slots = new List<EarthSlotItem>();
+                for (int i = 0; i < 10; i++)
+                {
+                    slots.Add(new EarthSlotItem
+                    {
+                        Level = new LevelItem { Id = i + 1, LevelName = $"Level {i + 1}" },
+                        LocationX = (ushort)(1000 + i * 4000),
+                        LocationY = (ushort)(1000 + i * 3000),
+                        HasLocation = true
+                    });
+                }
+                var resolved = EarthGeometryHelper.ResolveSlotPositions(slots, EarthProjectionMode.SphericalUInt16, globeRadius: 1.65);
+                Assert.Equal(10, resolved.Count);
+                renderer.SetBadges(resolved, showPins: false, useAuthenticBadges: true, badgeAsset, null, _ => Colors.White, null);
+                // 10 frames + 10 icons + 1 shared backing mesh; only 1 shared backing texture (no icon textures).
+                Assert.Equal((21, 1), renderer.BadgeResourceCounts);
+
+                renderer.SetDecorations([], null, showLayers: false, globeRadius: 1.65);
+                renderer.SetBadges([], showPins: false, useAuthenticBadges: true, badgeAsset, null, _ => Colors.White, null);
+                Assert.Equal((0, 0), renderer.DecorResourceCounts);
+                Assert.Equal((0, 0), renderer.BadgeResourceCounts);
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (
+                ex.ResultCode == unchecked((int)0x887A0004) || // DXGI_ERROR_UNSUPPORTED
+                ex.ResultCode == unchecked((int)0x8876086A))   // D3DERR_NOTAVAILABLE
+            {
+                skipReason = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                renderer?.Dispose();
+            }
+        });
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.True(threadError == null, $"EarthD3D11Renderer sharing test failed: {threadError}");
         _ = skipReason;
     }
 }
