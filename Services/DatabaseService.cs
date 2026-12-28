@@ -37,9 +37,46 @@ namespace LbpArchiveToolkit.Services
             get { _connManager.EnsureSchemaResolved(); return Schema.ColCompletion != "NULL"; }
         }
 
+        public string DbPath => _connManager.DbPath;
+
         public bool HasExtendedSlotProperties
         {
             get { _connManager.EnsureSchemaResolved(); return Schema.ColInitiallyLocked != "NULL" && Schema.ColIsSubLevel != "NULL" && Schema.ColShareable != "NULL"; }
+        }
+
+        public bool HasEarthViewerData
+        {
+            get
+            {
+                _connManager.EnsureSchemaResolved();
+                return !Schema.HasIncompleteEarthPatch
+                    && Schema.ColLocationX != "NULL"
+                    && Schema.ColLocationY != "NULL"
+                    && Schema.HasUserTable
+                    && Schema.UserColLocationX != "NULL"
+                    && Schema.UserColLocationY != "NULL"
+                    && Schema.UserColPlanets != "NULL"
+                    && Schema.UserColCommentsEnabled != "NULL";
+            }
+        }
+
+        public bool CanApplyEarthViewerPatch
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(_connManager.DbPath) || !File.Exists(_connManager.DbPath))
+                    return false;
+                _connManager.EnsureSchemaResolved();
+                return Schema.HasSlotTable && Schema.HasUserTable && !HasEarthViewerData;
+            }
+        }
+
+        public void ReleaseConnectionsForPatch() => _connManager.InvalidateSchemaAndRamCache();
+
+        public void RefreshSchema()
+        {
+            _connManager.InvalidateSchemaAndRamCache();
+            _connManager.EnsureSchemaResolved();
         }
 
         public readonly struct AutoCompleteResult

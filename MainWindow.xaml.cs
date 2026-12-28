@@ -22,6 +22,7 @@ namespace LbpArchiveToolkit
         private MainWindowViewModel _viewModel;
         private CancellationTokenSource? _toastCts;
         private CancellationTokenSource? _updateCheckCts;
+        private bool _isEarthPatchRunning;
 
         // --- IViewService & Passthroughs ---
         public HttpClient HttpClient => Services.SharedHttpClientProvider.Instance;
@@ -403,8 +404,39 @@ namespace LbpArchiveToolkit
         public void OpenHeartedCreators() => new HeartedCreatorsWindow(this) { Owner = this }.ShowDialog();
         public void OpenCreatorEarth(string npHandle)
         {
-            if (string.IsNullOrWhiteSpace(npHandle)) return;
+            if (string.IsNullOrWhiteSpace(npHandle) || _isEarthPatchRunning) return;
+
+            if (!ConfigManager.SuppressEarthPatchPrompt && DatabaseService.CanApplyEarthViewerPatch)
+            {
+                _ = OpenCreatorEarthWithPatchPromptAsync(npHandle);
+                return;
+            }
+
             new EarthViewerWindow(npHandle, this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
+        }
+
+        private async Task OpenCreatorEarthWithPatchPromptAsync(string npHandle)
+        {
+            _isEarthPatchRunning = true;
+            bool shouldOpen = false;
+            try
+            {
+                shouldOpen = await Services.EarthPatchUpdateService.PromptDownloadAndInstallAsync(this);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("MainWindow.OpenCreatorEarthWithPatchPromptAsync", ex);
+                shouldOpen = true;
+            }
+            finally
+            {
+                _isEarthPatchRunning = false;
+            }
+
+            if (shouldOpen && IsLoaded)
+            {
+                new EarthViewerWindow(npHandle, this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
+            }
         }
         public void OpenPlaylists() => new PlaylistsWindow(this) { Owner = this }.ShowDialog();
         public void ShowAddToPlaylistDialog(LevelItem level) => new AddToPlaylistDialog(level, this) { Owner = this }.ShowDialog();

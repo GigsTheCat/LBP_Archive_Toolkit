@@ -324,6 +324,43 @@ namespace LbpArchiveToolkit.Services
             }
         }
 
+        public void InvalidateSchemaAndRamCache()
+        {
+            lock (_schemaLock)
+            {
+                _isSchemaResolved = false;
+            }
+
+            SqliteConnection? connToDispose;
+            lock (_memConnLock)
+            {
+                connToDispose = _keepAliveMemConn;
+                _keepAliveMemConn = null;
+            }
+
+            if (connToDispose != null)
+            {
+                try
+                {
+                    connToDispose.Close();
+                    connToDispose.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log("DatabaseConnectionManager.InvalidateSchemaAndRamCache", ex);
+                }
+            }
+
+            try
+            {
+                SqliteConnection.ClearAllPools();
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("DatabaseConnectionManager.ClearPools", ex);
+            }
+        }
+
         private void TryDisposeRamLoadResources()
         {
             if (Interlocked.Exchange(ref _locksDisposed, 1) == 0)

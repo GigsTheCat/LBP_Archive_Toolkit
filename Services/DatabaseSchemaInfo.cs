@@ -14,6 +14,7 @@ namespace LbpArchiveToolkit.Services
         public bool HasObjectContribFtsTable { get; private set; }
         public bool HasObjectOriginsTable { get; private set; }
         public bool HasHashIndex { get; set; }
+        public bool HasIncompleteEarthPatch { get; private set; }
 
         public string ColGame { get; private set; } = "NULL";
         public string ColDate { get; private set; } = "NULL";
@@ -41,6 +42,7 @@ namespace LbpArchiveToolkit.Services
         public string ColLocationY { get; private set; } = "NULL";
 
         public bool HasUserTable { get; private set; }
+        public bool HasSlotTable { get; private set; }
         public string UserColIcon { get; private set; } = "NULL";
         public string UserColHeartCount { get; private set; } = "NULL";
         public string UserColLbp1UsedSlots { get; private set; } = "NULL";
@@ -59,9 +61,10 @@ namespace LbpArchiveToolkit.Services
             {
                 while (readerInfo.Read()) columns.Add(readerInfo.GetString(1));
             }
+            HasSlotTable = columns.Count > 0;
 
             using (var cmdTables = new SqliteCommand(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('slot_fts', 'slot_tags_fts', 'level_contributors', 'level_contributors_fts', 'object_contributors', 'object_contributors_fts', 'object_origins')",
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('slot_fts', 'slot_tags_fts', 'level_contributors', 'level_contributors_fts', 'object_contributors', 'object_contributors_fts', 'object_origins', '_earth_patch_state')",
                 conn))
             using (var reader = cmdTables.ExecuteReader())
             {
@@ -75,6 +78,7 @@ namespace LbpArchiveToolkit.Services
                 HasObjectContribsTable = tables.Contains("object_contributors");
                 HasObjectContribFtsTable = tables.Contains("object_contributors_fts");
                 HasObjectOriginsTable = tables.Contains("object_origins");
+                HasIncompleteEarthPatch = tables.Contains("_earth_patch_state");
             }
 
             ColGame = GetDbColumn(columns, "gameVersion", "game");
