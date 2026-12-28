@@ -4,6 +4,7 @@ using LbpArchiveToolkit.Utils;
 using LbpArchiveToolkit.ViewModels;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -55,6 +56,8 @@ namespace LbpArchiveToolkit
         private double _targetPitch;
         private double _lastRenderTime;
         private readonly Stopwatch _renderClock = Stopwatch.StartNew();
+        private bool _isRenderLoopAttached;
+        private bool _needsRender = true;
 
         private BadgeVisualRefs? _hoveredBadge;
         private BadgeVisualRefs? _selectedBadge;
@@ -96,6 +99,8 @@ namespace LbpArchiveToolkit
             _viewModel.BackdropModelUpdated += RebuildBackdropModel;
             _viewModel.SelectionChanged += OnViewModelSelectionChanged;
             _viewModel.RequestClose += Close;
+            _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+            StateChanged += OnWindowStateChanged;
             DataContext = _viewModel;
 
             lightsVisual.Transform = _lightsCameraTransform;
@@ -107,7 +112,7 @@ namespace LbpArchiveToolkit
             Loaded += async (_, _) =>
             {
                 EnsureD3D11Size();
-                CompositionTarget.Rendering += OnRendering;
+                RequestRender();
                 await _viewModel.LoadAsync();
             };
         }
@@ -117,6 +122,7 @@ namespace LbpArchiveToolkit
             try
             {
                 _d3dRenderer = new EarthD3D11Renderer();
+                _d3dRenderer.SurfaceImage.IsFrontBufferAvailableChanged += OnD3DFrontBufferAvailableChanged;
                 d3dViewportImage.Source = _d3dRenderer.SurfaceImage;
                 d3dViewportImage.Visibility = Visibility.Visible;
                 earthViewport.Visibility = Visibility.Collapsed;
@@ -126,12 +132,97 @@ namespace LbpArchiveToolkit
             catch (Exception ex)
             {
                 LogManager.Log("EarthViewerWindow.TryInitializeD3D11 (falling back to WPF Viewport3D)", ex);
+                if (_d3dRenderer != null)
+                    _d3dRenderer.SurfaceImage.IsFrontBufferAvailableChanged -= OnD3DFrontBufferAvailableChanged;
                 _d3dRenderer?.Dispose();
                 _d3dRenderer = null;
                 _useD3D11 = false;
                 d3dViewportImage.Visibility = Visibility.Collapsed;
                 earthViewport.Visibility = Visibility.Visible;
                 atmosphereHalo.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void OnD3DFrontBufferAvailableChanged(object? sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (e.NewValue is true)
+                RequestRender();
+            else if (e.NewValue is false)
+                UpdateRenderLoopSubscription();
+        }
+
+        private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(EarthViewerViewModel.AutoRotate))
+                RequestRender();
+        }
+
+        private void OnWindowStateChanged(object? sender, EventArgs e)
+        {
+            if (WindowState != WindowState.Minimized)
+                RequestRender();
+            else
+                UpdateRenderLoopSubscription();
+        }
+
+        internal static bool ShouldRunContinuousRenderLoop(
+            bool isMinimized,
+            bool isFocusingCamera,
+            bool isDragging,
+            bool autoRotate,
+            bool hasHoveredBadge,
+            bool hasActiveD3DAnimations,
+            bool hasActiveWpfAnimations)
+        {
+            if (isMinimized) return false;
+            return (isFocusingCamera && !isDragging) ||
+                   (autoRotate && !isDragging && !hasHoveredBadge) ||
+                   hasActiveD3DAnimations ||
+                   hasActiveWpfAnimations;
+        }
+
+        private bool NeedsContinuousRenderLoop() =>
+            ShouldRunContinuousRenderLoop(
+                WindowState == WindowState.Minimized,
+                _isFocusingCamera,
+                _isDragging,
+                _viewModel.AutoRotate,
+                _hoveredBadge != null || _d3dHoveredBadge != null,
+                _useD3D11 && _d3dRenderer?.HasActiveAnimations == true,
+                !_useD3D11 && (_globeAnimatedMaterials.Count > 0 || _moonAnimatedMaterials.Count > 0 || _decorAnimatedMaterials.Count > 0 || _backdropAnimatedMaterials.Count > 0));
+
+        private void RequestRender()
+        {
+            _needsRender = true;
+            UpdateRenderLoopSubscription();
+        }
+
+        private void UpdateRenderLoopSubscription()
+        {
+            if (WindowState == WindowState.Minimized ||
+                (_useD3D11 && _d3dRenderer != null && !_d3dRenderer.SurfaceImage.IsFrontBufferAvailable))
+            {
+                if (_isRenderLoopAttached)
+                {
+                    CompositionTarget.Rendering -= OnRendering;
+                    _isRenderLoopAttached = false;
+                }
+                return;
+            }
+
+            if (NeedsContinuousRenderLoop() || _needsRender)
+            {
+                if (!_isRenderLoopAttached)
+                {
+                    _lastRenderTime = _renderClock.Elapsed.TotalSeconds;
+                    CompositionTarget.Rendering += OnRendering;
+                    _isRenderLoopAttached = true;
+                }
+            }
+            else if (_isRenderLoopAttached)
+            {
+                CompositionTarget.Rendering -= OnRendering;
+                _isRenderLoopAttached = false;
             }
         }
 
@@ -219,6 +310,7 @@ namespace LbpArchiveToolkit
             {
                 polaroidVisual.Content = null;
                 _d3dRenderer?.SetPolaroid(null, default, default, default, default, 0, 0, 0, 0, 0);
+                RequestRender();
                 return;
             }
 
@@ -274,6 +366,7 @@ namespace LbpArchiveToolkit
                 _d3dRenderer.SetPolaroid(
                     avatarImg, cardCenter, frontNormal, right, up,
                     frameHalfW, frameHalfH, frameHalfThick, photoHalf, photoOffsetY);
+                RequestRender();
                 return;
             }
 
@@ -317,6 +410,7 @@ namespace LbpArchiveToolkit
             group.Children.Add(new GeometryModel3D(photoMesh, photoMat));
 
             polaroidVisual.Content = group;
+            RequestRender();
         }
 
         private static ImageSource CenterCropSquare(ImageSource source)
@@ -354,6 +448,7 @@ namespace LbpArchiveToolkit
                 haloStop1.Color = Color.FromArgb(0x00, 0x38, 0xA8, 0xFF);
                 haloStop2.Color = Color.FromArgb(0x38, 0x5C, 0xC4, 0xFF);
                 haloStop3.Color = Color.FromArgb(0x00, 0x22, 0x66, 0xCC);
+                RequestRender();
                 return;
             }
 
@@ -402,6 +497,7 @@ namespace LbpArchiveToolkit
             haloStop1.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
             haloStop2.Color = Color.FromArgb(0x42, haloTint.R, haloTint.G, haloTint.B);
             haloStop3.Color = Color.FromArgb(0x00, haloTint.R, haloTint.G, haloTint.B);
+            RequestRender();
         }
 
         private static Color BlendColor(Color a, Color b, double t)
@@ -421,6 +517,7 @@ namespace LbpArchiveToolkit
             if (_useD3D11 && _d3dRenderer != null)
             {
                 _d3dRenderer.SetGlobeProcedural(data, GlobeRadius);
+                RequestRender();
                 return;
             }
 
@@ -450,6 +547,7 @@ namespace LbpArchiveToolkit
 
             _proceduralGlobeModel = new GeometryModel3D(mesh, material) { BackMaterial = null };
             globeVisual.Content = _proceduralGlobeModel;
+            RequestRender();
         }
 
         private void RebuildBackdropModel()
@@ -461,6 +559,7 @@ namespace LbpArchiveToolkit
                 backdropVisual.Content = null;
                 _d3dRenderer?.SetBackdropAssets([]);
                 starfieldCanvas.Opacity = 1.0;
+                RequestRender();
                 return;
             }
 
@@ -468,6 +567,7 @@ namespace LbpArchiveToolkit
             {
                 _d3dRenderer.SetBackdropAssets(assets);
                 starfieldCanvas.Opacity = 0.2;
+                RequestRender();
                 return;
             }
 
@@ -518,6 +618,7 @@ namespace LbpArchiveToolkit
             backdropVisual.Content = group;
             starfieldCanvas.Opacity = 0.2;
             UpdateBackdropCameraTransform(earthCamera.Position, earthCamera.LookDirection, earthCamera.UpDirection);
+            RequestRender();
         }
 
         private void UpdateBackdropCameraTransform(Point3D camPos, Vector3D camLook, Vector3D camUpHint)
@@ -569,6 +670,7 @@ namespace LbpArchiveToolkit
                 RebuildDecorations();
                 RebuildPolaroid();
                 RebuildBadges();
+                RequestRender();
                 return;
             }
 
@@ -589,6 +691,7 @@ namespace LbpArchiveToolkit
             RebuildDecorations();
             RebuildPolaroid();
             RebuildBadges();
+            RequestRender();
         }
 
         private void RebuildStickerOverlay()
@@ -600,12 +703,14 @@ namespace LbpArchiveToolkit
             {
                 earthStickersVisual.Content = null;
                 _d3dRenderer?.SetStickerOverlay(null);
+                RequestRender();
                 return;
             }
 
             if (_useD3D11 && _d3dRenderer != null)
             {
                 _d3dRenderer.SetStickerOverlay(_viewModel.StickerOverlayBitmap);
+                RequestRender();
                 return;
             }
 
@@ -614,6 +719,7 @@ namespace LbpArchiveToolkit
                 _viewModel.StickerOverlayBitmap,
                 GlobeRadius,
                 normalLiftWorldUnits: 2.5);
+            RequestRender();
         }
 
         private void RebuildMoonModel()
@@ -623,12 +729,14 @@ namespace LbpArchiveToolkit
             {
                 moonVisual.Content = null;
                 _d3dRenderer?.SetMoonAsset(null);
+                RequestRender();
                 return;
             }
 
             if (_useD3D11 && _d3dRenderer != null)
             {
                 _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50, editorColorArgb: _viewModel.RealMoonEditorColor);
+                RequestRender();
                 return;
             }
 
@@ -645,6 +753,7 @@ namespace LbpArchiveToolkit
             _moonCameraTransform = new MatrixTransform3D(_lightsCameraTransform.Matrix);
             moonVisual.Transform = _moonCameraTransform;
             moonVisual.Content = wrapper;
+            RequestRender();
         }
 
         private void RebuildDecorations()
@@ -654,6 +763,7 @@ namespace LbpArchiveToolkit
             {
                 decorationsVisual.Content = null;
                 _d3dRenderer?.SetDecorations([], null, false, GlobeRadius);
+                RequestRender();
                 return;
             }
 
@@ -664,6 +774,7 @@ namespace LbpArchiveToolkit
                     _viewModel.RealEarthAsset,
                     _viewModel.ShowLayers,
                     GlobeRadius);
+                RequestRender();
                 return;
             }
 
@@ -728,6 +839,7 @@ namespace LbpArchiveToolkit
             }
 
             decorationsVisual.Content = group;
+            RequestRender();
         }
 
         private void OnPlanetTextureUpdated(System.Windows.Media.Imaging.BitmapSource bitmap)
@@ -736,9 +848,14 @@ namespace LbpArchiveToolkit
             if (_useD3D11 && _d3dRenderer != null)
             {
                 _d3dRenderer.UpdateProceduralGlobeTexture(bitmap);
+                RequestRender();
                 return;
             }
-            if (_globeDiffuseMaterial == null) return;
+            if (_globeDiffuseMaterial == null)
+            {
+                RequestRender();
+                return;
+            }
             var brush = new ImageBrush(bitmap)
             {
                 TileMode = TileMode.None,
@@ -747,6 +864,7 @@ namespace LbpArchiveToolkit
             };
             brush.Freeze();
             _globeDiffuseMaterial.Brush = brush;
+            RequestRender();
         }
 
         private void RebuildBadges()
@@ -793,6 +911,7 @@ namespace LbpArchiveToolkit
                     if (_viewModel.SelectedSlot == h.Slot)
                         _d3dSelectedBadge = h;
                 }
+                RequestRender();
                 return;
             }
 
@@ -924,6 +1043,7 @@ namespace LbpArchiveToolkit
             }
 
             badgesVisual.Content = group;
+            RequestRender();
         }
 
         private void OnSlotIconUpdated(EarthSlotItem slot)
@@ -932,14 +1052,20 @@ namespace LbpArchiveToolkit
             {
                 if (_d3dSlotHandles.TryGetValue(slot, out var handle))
                     _d3dRenderer.UpdateBadgeIcon(handle);
+                RequestRender();
                 return;
             }
 
-            if (!_slotVisuals.TryGetValue(slot, out var refs)) return;
+            if (!_slotVisuals.TryGetValue(slot, out var refs))
+            {
+                RequestRender();
+                return;
+            }
 
             var brush = CreateFaceBrush(slot, refs.BaseFrameColor);
             refs.IconDiffuse.Brush = brush;
             refs.IconEmissive.Brush = CreateFaceEmissiveBrush(slot);
+            RequestRender();
         }
 
         private void OnViewModelSelectionChanged(EarthSlotItem? slot)
@@ -962,6 +1088,7 @@ namespace LbpArchiveToolkit
                 }
 
                 _suppressAutoFocusOnce = false;
+                RequestRender();
                 return;
             }
 
@@ -983,6 +1110,7 @@ namespace LbpArchiveToolkit
             }
 
             _suppressAutoFocusOnce = false;
+            RequestRender();
         }
 
         private void FocusOnNormal(Vector3D normal)
@@ -991,6 +1119,7 @@ namespace LbpArchiveToolkit
             _targetYaw = yaw;
             _targetPitch = pitch;
             _isFocusingCamera = true;
+            RequestRender();
         }
 
         private void ApplyBadgeHighlight(BadgeVisualRefs refs, bool isSelected, bool isHovered)
@@ -1085,6 +1214,7 @@ namespace LbpArchiveToolkit
             earthCamera.UpDirection = up;
             UpdateBackdropCameraTransform(pos, look, up);
             UpdateAtmosphereHalo();
+            RequestRender();
         }
 
         private void OnRendering(object? sender, EventArgs e)
@@ -1092,6 +1222,20 @@ namespace LbpArchiveToolkit
             double now = _renderClock.Elapsed.TotalSeconds;
             double dt = Math.Clamp(now - _lastRenderTime, 0.0, 0.05);
             _lastRenderTime = now;
+
+            if (!NeedsContinuousRenderLoop() && !_needsRender)
+            {
+                CompositionTarget.Rendering -= OnRendering;
+                _isRenderLoopAttached = false;
+                return;
+            }
+
+            if (WindowState == WindowState.Minimized)
+            {
+                CompositionTarget.Rendering -= OnRendering;
+                _isRenderLoopAttached = false;
+                return;
+            }
 
             bool dirty = false;
 
@@ -1112,7 +1256,7 @@ namespace LbpArchiveToolkit
                     _isFocusingCamera = false;
                 }
             }
-            else if (_viewModel.AutoRotate && !_isDragging && _hoveredBadge == null)
+            else if (_viewModel.AutoRotate && !_isDragging && _hoveredBadge == null && _d3dHoveredBadge == null)
             {
                 _yaw += dt * 0.14;
                 dirty = true;
@@ -1125,38 +1269,53 @@ namespace LbpArchiveToolkit
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                if (_d3dNeedsResize)
-                    EnsureD3D11Size();
-                try
+                if (_d3dRenderer.SurfaceImage.IsFrontBufferAvailable)
                 {
-                    _d3dRenderer.Render(
-                        earthCamera.Position,
-                        earthCamera.LookDirection,
-                        earthCamera.UpDirection,
-                        earthCamera.FieldOfView,
-                        earthCamera.NearPlaneDistance,
-                        earthCamera.FarPlaneDistance,
-                        now);
-                }
-                catch (Exception ex)
-                {
-                    LogManager.Log("EarthViewerWindow.D3D11Render (falling back to WPF Viewport3D)", ex);
-                    _d3dRenderer.Dispose();
-                    _d3dRenderer = null;
-                    _useD3D11 = false;
-                    d3dViewportImage.Visibility = Visibility.Collapsed;
-                    earthViewport.Visibility = Visibility.Visible;
-                    atmosphereHalo.Visibility = Visibility.Visible;
-                    BuildGlobe(_viewModel.CreatorHandle);
-                    RebuildGlobeModel();
-                    RebuildMoonModel();
-                    RebuildBackdropModel();
-                    ApplyPlanetLighting();
+                    if (_d3dNeedsResize)
+                        EnsureD3D11Size();
+                    try
+                    {
+                        _d3dRenderer.Render(
+                            earthCamera.Position,
+                            earthCamera.LookDirection,
+                            earthCamera.UpDirection,
+                            earthCamera.FieldOfView,
+                            earthCamera.NearPlaneDistance,
+                            earthCamera.FarPlaneDistance,
+                            now);
+                        _needsRender = false;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogManager.Log("EarthViewerWindow.D3D11Render (falling back to WPF Viewport3D)", ex);
+                        _d3dRenderer.SurfaceImage.IsFrontBufferAvailableChanged -= OnD3DFrontBufferAvailableChanged;
+                        _d3dRenderer.Dispose();
+                        _d3dRenderer = null;
+                        _useD3D11 = false;
+                        d3dViewportImage.Visibility = Visibility.Collapsed;
+                        earthViewport.Visibility = Visibility.Visible;
+                        atmosphereHalo.Visibility = Visibility.Visible;
+                        _needsRender = true;
+                        BuildGlobe(_viewModel.CreatorHandle);
+                        RebuildGlobeModel();
+                        RebuildMoonModel();
+                        RebuildBackdropModel();
+                        ApplyPlanetLighting();
+                    }
                 }
             }
             else
             {
                 UpdateAnimatedMaterials(now);
+                _needsRender = false;
+            }
+
+            if ((!NeedsContinuousRenderLoop() && !_needsRender) ||
+                WindowState == WindowState.Minimized ||
+                (_useD3D11 && _d3dRenderer != null && !_d3dRenderer.SurfaceImage.IsFrontBufferAvailable))
+            {
+                CompositionTarget.Rendering -= OnRendering;
+                _isRenderLoopAttached = false;
             }
         }
 
@@ -1230,6 +1389,7 @@ namespace LbpArchiveToolkit
             _lastMousePos = e.GetPosition(viewportHost);
             _mouseDownPos = _lastMousePos;
             ((UIElement)sender).CaptureMouse();
+            UpdateRenderLoopSubscription();
         }
 
         private void Viewport_MouseMove(object sender, MouseEventArgs e)
@@ -1285,6 +1445,8 @@ namespace LbpArchiveToolkit
                     {
                         hoverTooltip.Visibility = Visibility.Collapsed;
                     }
+                    RequestRender();
+                    UpdateRenderLoopSubscription();
                 }
 
                 if (hit != null && hoverTooltip.Visibility == Visibility.Visible)
@@ -1355,6 +1517,7 @@ namespace LbpArchiveToolkit
                         }
                         lstSlots.ScrollIntoView(hit.Slot);
                     }
+                    RequestRender();
                     return;
                 }
 
@@ -1369,6 +1532,7 @@ namespace LbpArchiveToolkit
                     lstSlots.ScrollIntoView(badge.Slot);
                 }
             }
+            RequestRender();
         }
 
         private void Viewport_MouseLeave(object sender, MouseEventArgs e)
@@ -1377,11 +1541,15 @@ namespace LbpArchiveToolkit
             {
                 _d3dRenderer.ApplyBadgeHighlight(_d3dHoveredBadge, isSelected: _d3dSelectedBadge == _d3dHoveredBadge, isHovered: false);
                 _d3dHoveredBadge = null;
+                RequestRender();
+                UpdateRenderLoopSubscription();
             }
             if (_hoveredBadge != null)
             {
                 ApplyBadgeHighlight(_hoveredBadge, isSelected: _selectedBadge == _hoveredBadge, isHovered: false);
                 _hoveredBadge = null;
+                RequestRender();
+                UpdateRenderLoopSubscription();
             }
             hoverTooltip.Visibility = Visibility.Collapsed;
         }
@@ -1397,6 +1565,7 @@ namespace LbpArchiveToolkit
         {
             LayoutStarfield();
             _d3dNeedsResize = true;
+            RequestRender();
         }
 
         private void LstSlots_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -1419,6 +1588,7 @@ namespace LbpArchiveToolkit
         protected override void OnClosed(EventArgs e)
         {
             CompositionTarget.Rendering -= OnRendering;
+            _isRenderLoopAttached = false;
             _viewModel.PositionsInvalidated -= RebuildBadges;
             _viewModel.IconUpdated -= OnSlotIconUpdated;
             _viewModel.PlanetTextureUpdated -= OnPlanetTextureUpdated;
@@ -1430,6 +1600,10 @@ namespace LbpArchiveToolkit
             _viewModel.LightingUpdated -= ApplyPlanetLighting;
             _viewModel.BackdropModelUpdated -= RebuildBackdropModel;
             _viewModel.SelectionChanged -= OnViewModelSelectionChanged;
+            _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            StateChanged -= OnWindowStateChanged;
+            if (_d3dRenderer != null)
+                _d3dRenderer.SurfaceImage.IsFrontBufferAvailableChanged -= OnD3DFrontBufferAvailableChanged;
             _viewModel.Cleanup();
             _d3dRenderer?.Dispose();
             _d3dRenderer = null;

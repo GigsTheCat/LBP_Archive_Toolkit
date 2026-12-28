@@ -400,6 +400,33 @@ namespace LbpArchiveToolkit.Rendering
 
         public D3DImage SurfaceImage => _d3dImage;
 
+        internal bool HasActiveAnimations { get; private set; }
+
+        private void UpdateHasActiveAnimations()
+        {
+            if (_softbodyBindings.Count > 0)
+            {
+                HasActiveAnimations = true;
+                return;
+            }
+
+            static bool AnyAnimated(List<DrawItem> draws)
+            {
+                foreach (var item in draws)
+                {
+                    if (item.MaterialData?.HasAnimation == true) return true;
+                }
+                return false;
+            }
+
+            HasActiveAnimations =
+                AnyAnimated(_globeDraws) ||
+                AnyAnimated(_moonDraws) ||
+                AnyAnimated(_decorDraws) ||
+                AnyAnimated(_backdropDraws) ||
+                AnyAnimated(_badgeDraws);
+        }
+
         public EarthD3D11Renderer()
         {
             _d3dImage = new D3DImage();
@@ -862,6 +889,7 @@ namespace LbpArchiveToolkit.Rendering
                 FresnelPower = 3.2f,
                 FresnelMult = 0.85f
             });
+            UpdateHasActiveAnimations();
         }
 
         public void UpdateProceduralGlobeTexture(BitmapSource texture)
@@ -889,6 +917,7 @@ namespace LbpArchiveToolkit.Rendering
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
             var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
             AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f, editorColorArgb: editorColorArgb, meshCache: meshCache, texCache: texCache);
+            UpdateHasActiveAnimations();
         }
 
         public void SetStickerOverlay(BitmapSource? stickerAtlas)
@@ -902,7 +931,11 @@ namespace LbpArchiveToolkit.Rendering
             ClearList(_moonDraws, _ownedMoonMeshes, _ownedMoonTextures);
             _hasMoon = asset != null;
             _moonRadius = (float)targetRadius;
-            if (asset == null) return;
+            if (asset == null)
+            {
+                UpdateHasActiveAnimations();
+                return;
+            }
 
             double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
             var world = Matrix4x4.CreateTranslation(-(float)asset.BoundsCenter.X, -(float)asset.BoundsCenter.Y, -(float)asset.BoundsCenter.Z)
@@ -912,6 +945,7 @@ namespace LbpArchiveToolkit.Rendering
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
             var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
             AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonMeshes, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb, meshCache: meshCache, texCache: texCache);
+            UpdateHasActiveAnimations();
         }
 
         public void SetDecorations(
@@ -922,7 +956,11 @@ namespace LbpArchiveToolkit.Rendering
         {
             ClearList(_decorDraws, _ownedDecorMeshes, _ownedDecorTextures);
             _softbodyBindings.Clear();
-            if (decors.Count == 0) return;
+            if (decors.Count == 0)
+            {
+                UpdateHasActiveAnimations();
+                return;
+            }
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
             var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
 
@@ -970,12 +1008,17 @@ namespace LbpArchiveToolkit.Rendering
                         _softbodyBindings.Add(new SoftbodyBinding { Solver = new EarthSoftbodySolver(d.Asset.SoftbodyData, i * 1.37f), LocalWorld = localWorld, Targets = sbTargets });
                 }
             }
+            UpdateHasActiveAnimations();
         }
 
         public void SetBackdropAssets(IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> assets)
         {
             ClearList(_backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures);
-            if (assets.Count == 0) return;
+            if (assets.Count == 0)
+            {
+                UpdateHasActiveAnimations();
+                return;
+            }
 
             double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
             double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
@@ -1011,6 +1054,7 @@ namespace LbpArchiveToolkit.Rendering
                 var world = asset.WorldTransform.HasValue ? ToMat4(asset.WorldTransform.Value) * norm : norm;
                 AddAssetDraws(asset, world, new Vector3(0.16f, 0.19f, 0.28f), _backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures, allowStickerOverlay: false, meshCache: meshCache, texCache: texCache);
             }
+            UpdateHasActiveAnimations();
         }
 
         public void SetPolaroid(
@@ -1196,6 +1240,7 @@ namespace LbpArchiveToolkit.Rendering
                     ApplyBadgeHighlight(handle, isSelected: true, isHovered: false);
             }
 
+            UpdateHasActiveAnimations();
             return _badgeHandles;
         }
 
@@ -2800,6 +2845,7 @@ namespace LbpArchiveToolkit.Rendering
             ClearList(_polaroidDraws, _ownedPolaroidMeshes, _ownedPolaroidTextures);
             ClearList(_badgeDraws, _ownedBadgeMeshes, _ownedBadgeTextures);
             _badgeHandles.Clear();
+            UpdateHasActiveAnimations();
 
             _stickerAtlasTex?.Dispose(); _stickerAtlasTex = null;
             _atmoSphereMesh.Dispose();

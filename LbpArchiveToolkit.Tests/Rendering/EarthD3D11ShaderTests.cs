@@ -1533,4 +1533,129 @@ public sealed class EarthD3D11ShaderTests
         Assert.True(threadError == null, $"EarthD3D11Renderer sharing test failed: {threadError}");
         _ = skipReason;
     }
+
+    [Theory]
+    [InlineData(false, false, false, false, false, false, false, false)] // idle
+    [InlineData(true, false, false, true, false, true, false, false)] // minimized despite auto-rotate + D3D animations
+    [InlineData(true, true, false, true, false, true, true, false)] // minimized despite focus + animations
+    [InlineData(false, false, false, true, true, false, false, false)] // auto-rotate paused while hovering a badge
+    [InlineData(false, false, true, true, false, false, false, false)] // auto-rotate paused while dragging
+    [InlineData(false, true, true, false, false, false, false, false)] // focus paused while dragging
+    [InlineData(false, true, false, false, false, false, false, true)] // focusing camera
+    [InlineData(false, false, false, true, false, false, false, true)] // auto-rotating, unhovered
+    [InlineData(false, false, false, false, false, true, false, true)] // D3D animations active
+    [InlineData(false, false, false, false, false, false, true, true)] // WPF animations active
+    public void ShouldRunContinuousRenderLoop_ReflectsIdleVsActiveStates(
+        bool isMinimized, bool isFocusingCamera, bool isDragging, bool autoRotate,
+        bool hasHoveredBadge, bool hasActiveD3DAnimations, bool hasActiveWpfAnimations, bool expected)
+    {
+        Assert.Equal(expected, LbpArchiveToolkit.EarthViewerWindow.ShouldRunContinuousRenderLoop(
+            isMinimized, isFocusingCamera, isDragging, autoRotate,
+            hasHoveredBadge, hasActiveD3DAnimations, hasActiveWpfAnimations));
+    }
+
+    [Fact]
+    public void EarthD3D11Renderer_HasActiveAnimations_TracksMaterialAnimationsAndSoftbodies()
+    {
+        Exception? threadError = null;
+        string? skipReason = null;
+
+        var thread = new System.Threading.Thread(() =>
+        {
+            EarthD3D11Renderer? renderer = null;
+            try
+            {
+                renderer = new EarthD3D11Renderer();
+                Assert.False(renderer.HasActiveAnimations);
+
+                var tex = LbpArchiveToolkit.Utils.EarthTextureGenerator.GeneratePlanetTexture("test_creator", 256, 128);
+                renderer.SetGlobeProcedural(tex, 1.65);
+                Assert.False(renderer.HasActiveAnimations);
+
+                static MeshGeometry3D MakeQuad()
+                {
+                    var geom = new MeshGeometry3D
+                    {
+                        Positions = [new Point3D(-0.5, -0.5, 0), new Point3D(0.5, -0.5, 0), new Point3D(0.5, 0.5, 0), new Point3D(-0.5, 0.5, 0)],
+                        Normals = [new Vector3D(0, 0, 1), new Vector3D(0, 0, 1), new Vector3D(0, 0, 1), new Vector3D(0, 0, 1)],
+                        TextureCoordinates = [new System.Windows.Point(0, 0), new System.Windows.Point(1, 0), new System.Windows.Point(1, 1), new System.Windows.Point(0, 1)],
+                        TriangleIndices = [0, 1, 2, 0, 2, 3]
+                    };
+                    geom.Freeze();
+                    return geom;
+                }
+
+                var diffuse = new DecodedStickerImage(new byte[] { 255, 255, 255, 255 }, 1, 1);
+
+                static EarthViewerViewModel.LoadedEarthDecoration MakeDecor(LbpCommonMeshes.LoadedLbpMeshAsset asset) =>
+                    new(new PlanetDecorationInfo(new LbpResourceRef(1, string.Empty, 1), Matrix3D.Identity, -1, 0, 0, 0, 0, 0, 1.0f, false, 1), asset);
+
+                var animatedMaterial = new LbpMaterialData
+                {
+                    ColorAnimations =
+                    [
+                        new MaterialParamAnim(
+                            "color",
+                            15,
+                            new MaterialAnimKey(1f, 0f, 0f, 1f),
+                            [new MaterialAnimKey(1f, 0f, 0f, 1f), new MaterialAnimKey(0f, 1f, 0f, 1f)])
+                    ]
+                };
+                Assert.True(animatedMaterial.HasAnimation);
+
+                var animatedAsset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+                    Primitives: [new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse, MaterialData: animatedMaterial)],
+                    BoundsCenter: new Point3D(0, 0, 0),
+                    BoundsRadius: 1.0,
+                    Bones: []);
+                renderer.SetDecorations([MakeDecor(animatedAsset)], null, showLayers: false, globeRadius: 1.65);
+                Assert.True(renderer.HasActiveAnimations);
+
+                renderer.SetDecorations([], null, showLayers: false, globeRadius: 1.65);
+                Assert.False(renderer.HasActiveAnimations);
+
+                var softbodyData = new LbpSoftbodyData(
+                    RestPositions: [new Point3D(0, 0, 0), new Point3D(1, 0, 0), new Point3D(1, 0, 0)],
+                    Springs: [new LbpSoftbodySpring(0, 1, 1.0f)],
+                    Mass: [0.0f, 1.0f, 1.0f]);
+                Assert.True(softbodyData.HasActiveSimulation);
+
+                var softbodyAsset = new LbpCommonMeshes.LoadedLbpMeshAsset(
+                    Primitives: [new LbpCommonMeshes.LoadedMeshPrimitive(MakeQuad(), null, diffuse, SourceVertexIndices: [0, 1, 2])],
+                    BoundsCenter: new Point3D(0, 0, 0),
+                    BoundsRadius: 1.0,
+                    Bones: [],
+                    SoftbodyData: softbodyData);
+                renderer.SetDecorations([MakeDecor(softbodyAsset)], null, showLayers: false, globeRadius: 1.65);
+                Assert.True(renderer.HasActiveAnimations);
+
+                renderer.SetDecorations([], null, showLayers: false, globeRadius: 1.65);
+                Assert.False(renderer.HasActiveAnimations);
+
+                renderer.Dispose();
+                Assert.False(renderer.HasActiveAnimations);
+                renderer = null;
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (
+                ex.ResultCode == unchecked((int)0x887A0004) || // DXGI_ERROR_UNSUPPORTED
+                ex.ResultCode == unchecked((int)0x8876086A))   // D3DERR_NOTAVAILABLE
+            {
+                skipReason = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                renderer?.Dispose();
+            }
+        });
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.True(threadError == null, $"EarthD3D11Renderer.HasActiveAnimations test failed: {threadError}");
+        _ = skipReason;
+    }
 }
