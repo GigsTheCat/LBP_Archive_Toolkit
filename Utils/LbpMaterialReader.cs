@@ -32,6 +32,53 @@ namespace LbpArchiveToolkit.Utils
                 a.Z + (b.Z - a.Z) * t,
                 a.W + (b.W - a.W) * t);
         }
+
+        /// <summary>
+        /// Samples a keyframe curve using stepped frame-hold when the track looks like a discrete
+        /// sprite-sheet / LED flipbook (held plateaus combined with abrupt tile jumps), and smooth
+        /// linear interpolation otherwise.
+        /// </summary>
+        public MaterialAnimKey SampleSteppedAware(double frameIndex)
+        {
+            if (Keys.Length == 0) return BaseValue;
+            if (Keys.Length == 1) return Keys[0];
+
+            if (IsSteppedFlipbookTrack())
+            {
+                double wrapped = frameIndex % Keys.Length;
+                if (wrapped < 0) wrapped += Keys.Length;
+                return Keys[(int)wrapped];
+            }
+
+            return Sample(frameIndex);
+        }
+
+        private bool IsSteppedFlipbookTrack()
+        {
+            if (Keys.Length < 4) return false;
+            bool hasFlatStep = false;
+            bool hasLargeJump = false;
+
+            for (int i = 0; i < Keys.Length; i++)
+            {
+                var a = Keys[i];
+                var b = Keys[(i + 1) % Keys.Length];
+                float dx = Math.Abs(b.X - a.X);
+                float dy = Math.Abs(b.Y - a.Y);
+                float dz = Math.Abs(b.Z - a.Z);
+                float dw = Math.Abs(b.W - a.W);
+                float maxDelta = Math.Max(Math.Max(dx, dy), Math.Max(dz, dw));
+
+                if (maxDelta < 1e-4f)
+                    hasFlatStep = true;
+                else if (maxDelta >= 0.2f)
+                    hasLargeJump = true;
+
+                if (hasFlatStep && hasLargeJump)
+                    return true;
+            }
+            return false;
+        }
     }
 
     public enum LbpTextureWrap : byte
@@ -247,6 +294,14 @@ namespace LbpArchiveToolkit.Utils
         public LbpTextureWrap EmissiveWrapS => SelfIlluminationTextureSlot >= 0 ? GetWrapS(SelfIlluminationTextureSlot) : PrimaryWrapS;
         public LbpTextureWrap EmissiveWrapT => SelfIlluminationTextureSlot >= 0 ? GetWrapT(SelfIlluminationTextureSlot) : PrimaryWrapT;
 
+        public MaterialTextureBoxInfo? EmissiveTextureBox =>
+            SelfIlluminationTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationTextureSlot) : null;
+
+        public MaterialTextureBoxInfo? EmissiveAnimatedTextureBox =>
+            SelfIlluminationTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationTextureSlot && b.HasUvAnimation) : null;
+
+        public bool HasEmissiveUvAnimation => EmissiveAnimatedTextureBox != null;
+
         public MaterialTextureBoxInfo? OpacityTextureBox =>
             OpacityTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == OpacityTextureSlot) : null;
 
@@ -405,7 +460,7 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
+        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasEmissiveUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -563,6 +618,17 @@ namespace LbpArchiveToolkit.Utils
             return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
         }
 
+        public MaterialUvAffine SampleEmissiveUvAffine(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var emBox = EmissiveAnimatedTextureBox ?? EmissiveTextureBox;
+            if (emBox != null)
+                return SampleBoxUvAffine(emBox, EmissiveWrapS, EmissiveWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
+            return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
+        }
+
         public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleSpecularUvTransform(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
             ToScaleOffsetTuple(SampleSpecularUvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
@@ -606,8 +672,8 @@ namespace LbpArchiveToolkit.Utils
                     if (hasA1 && hasA2)
                     {
                         isRowMatrix = true;
-                        var r0 = uvBox.Anim1!.Sample(frame);
-                        var r1 = uvBox.Anim2!.Sample(frame);
+                        var r0 = uvBox.Anim1!.SampleSteppedAware(frame);
+                        var r1 = uvBox.Anim2!.SampleSteppedAware(frame);
                         m00 = r0.X;
                         m01 = r0.Y;
                         ox = r0.Z;
@@ -618,7 +684,7 @@ namespace LbpArchiveToolkit.Utils
                     else
                     {
                         isSingleAnimSubType0 = true;
-                        var sampled = primary.Sample(frame);
+                        var sampled = primary.SampleSteppedAware(frame);
                         byte mask = primary.ComponentsAnimated;
                         if ((mask & 1) != 0) m00 = sampled.X;
                         if ((mask & 2) != 0) m11 = sampled.Y;
@@ -631,14 +697,14 @@ namespace LbpArchiveToolkit.Utils
                     isRowMatrix = true;
                     if (hasA1)
                     {
-                        var r0 = uvBox.Anim1!.Sample(frame);
+                        var r0 = uvBox.Anim1!.SampleSteppedAware(frame);
                         m00 = r0.X;
                         m01 = r0.Y;
                         ox = r0.Z;
                     }
                     if (hasA2)
                     {
-                        var r1 = uvBox.Anim2!.Sample(frame);
+                        var r1 = uvBox.Anim2!.SampleSteppedAware(frame);
                         m10 = r1.X;
                         m11 = r1.Y;
                         oy = r1.Z;

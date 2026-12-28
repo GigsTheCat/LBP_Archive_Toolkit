@@ -92,6 +92,8 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 OpNormShear;
             public Vector4 RefractLightmap;
             public Vector4 ExtraBrdf;
+            public Vector4 EmissiveUvTransform;
+            public Vector4 EmissiveParams;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -140,10 +142,13 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 UvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 OpacityUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector4 NormalUvTransform { get; set; } = new(1, 1, 0, 0);
+            public Vector4 EmissiveUvTransform { get; set; } = new(1, 1, 0, 0);
             public Vector2 UvShear { get; set; }
             public Vector2 Diffuse2UvShear { get; set; }
             public Vector2 OpacityUvShear { get; set; }
             public Vector2 NormalUvShear { get; set; }
+            public Vector2 EmissiveUvShear { get; set; }
+            public int EmissiveUvChannel { get; init; }
             public Vector4 St7Params { get; init; } = Vector4.Zero;
             public float BumpLevel { get; init; }
             public float SpecPower { get; init; } = 18f;
@@ -177,6 +182,8 @@ namespace LbpArchiveToolkit.Rendering
             public TextureAddressMode AddressV { get; init; } = TextureAddressMode.Wrap;
             public TextureAddressMode OpacityAddressU { get; init; } = TextureAddressMode.Wrap;
             public TextureAddressMode OpacityAddressV { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode EmissiveAddressU { get; init; } = TextureAddressMode.Wrap;
+            public TextureAddressMode EmissiveAddressV { get; init; } = TextureAddressMode.Wrap;
             public GpuTexture? DiffuseTex { get; set; }
             public GpuTexture? Diffuse2Tex { get; init; }
             public GpuTexture? NormalTex { get; init; }
@@ -1564,17 +1571,28 @@ namespace LbpArchiveToolkit.Rendering
                 var uvXform = item.UvTransform;
                 var opUvXform = item.OpacityUvTransform;
                 var normUvXform = item.NormalUvTransform;
+                var emUvXform = item.EmissiveUvTransform;
                 var diff2UvXform = item.Diffuse2UvTransform;
                 var uvShear = item.UvShear;
                 var diff2UvShear = item.Diffuse2UvShear;
                 var opUvShear = item.OpacityUvShear;
                 var normUvShear = item.NormalUvShear;
+                var emUvShear = item.EmissiveUvShear;
                 var emissive = item.EmissiveColor;
                 var emissiveTexTint = item.EmissiveTexTint;
 
                 if (item.MaterialData != null && item.MaterialData.HasAnimation)
                 {
-                    if (item.MaterialData.HasEmissiveMaskAnimation && item.EmissiveTex != null)
+                    if (item.MaterialData.HasEmissiveUvAnimation && item.EmissiveTex != null)
+                    {
+                        var emSample = item.MaterialData.SampleEmissiveUvAffine(timeSeconds, item.OverrideUvScaleX, item.OverrideUvScaleY);
+                        if (emSample.HasUv)
+                        {
+                            emUvXform = new Vector4(emSample.M00, emSample.M11, emSample.OffsetX, emSample.OffsetY);
+                            emUvShear = new Vector2(emSample.M01, emSample.M10);
+                        }
+                    }
+                    else if (item.MaterialData.HasEmissiveMaskAnimation && item.EmissiveTex != null)
                     {
                         float pulse = 0.20f + 0.80f * (0.5f + 0.5f * MathF.Sin((float)(timeSeconds * 2.2)));
                         emissiveTexTint *= pulse;
@@ -1612,6 +1630,15 @@ namespace LbpArchiveToolkit.Rendering
                         if (item.MaterialData.IsDiffuseColorAnimated && !item.MaterialData.IsEmissiveColorAnimated)
                         {
                             baseCol = new Vector4(baseCol.X * animRgb.X, baseCol.Y * animRgb.Y, baseCol.Z * animRgb.Z, baseCol.W);
+                        }
+                        else if (item.MaterialData.IsEmissiveColorAnimated && item.EmissiveTex != null)
+                        {
+                            // Modulate the emissive texture instead of adding a flat color wash over black LED backgrounds.
+                            var animLin = new Vector3(
+                                MathF.Pow(animRgb.X, 2.2f),
+                                MathF.Pow(animRgb.Y, 2.2f),
+                                MathF.Pow(animRgb.Z, 2.2f));
+                            emissiveTexTint *= animLin;
                         }
                         else
                         {
@@ -1670,6 +1697,12 @@ namespace LbpArchiveToolkit.Rendering
                         item.ToonRampTex != null ? 1f : 0f,
                         item.AnisoTex != null ? 1f : 0f,
                         0f,
+                        0f),
+                    EmissiveUvTransform = emUvXform,
+                    EmissiveParams = new Vector4(
+                        emUvShear.X,
+                        emUvShear.Y,
+                        (!item.AllowStickerOverlay && item.EmissiveUvChannel == 1) ? 1f : 0f,
                         0f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
@@ -1679,6 +1712,7 @@ namespace LbpArchiveToolkit.Rendering
 
                 _context.PSSetSampler(0, GetOrCreateSampler(item.AddressU, item.AddressV, item.SurfaceSoftness > 0.3f));
                 _context.PSSetSampler(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, item.SurfaceSoftness > 0.3f));
+                _context.PSSetSampler(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, item.SurfaceSoftness > 0.3f));
                 _context.RSSetState(item.IsTwoSided ? _rsNoCull : _rsBackCull);
                 _context.PSSetShaderResource(0, item.DiffuseTex?.Srv!);
                 _context.PSSetShaderResource(1, item.NormalTex?.Srv!);
@@ -1852,6 +1886,8 @@ namespace LbpArchiveToolkit.Rendering
                 var addrV = md != null ? MapWrapMode(md.PrimaryWrapT) : TextureAddressMode.Wrap;
                 var opAddrU = md != null ? MapWrapMode(md.OpacityWrapS) : addrU;
                 var opAddrV = md != null ? MapWrapMode(md.OpacityWrapT) : addrV;
+                var emAddrU = md != null ? MapWrapMode(md.EmissiveWrapS) : addrU;
+                var emAddrV = md != null ? MapWrapMode(md.EmissiveWrapT) : addrV;
                 bool useSeamless = false;
 
                 float uvSx = float.IsFinite(prim.UvScaleX) && Math.Abs(prim.UvScaleX) > 0.01f ? prim.UvScaleX : 1f;
@@ -1967,9 +2003,11 @@ namespace LbpArchiveToolkit.Rendering
                 float staticOy = 0f;
                 float opSx = uvSx, opSy = uvSy, opOx = 0f, opOy = 0f;
                 float normSx = uvSx, normSy = uvSy, normOx = 0f, normOy = 0f;
+                float emSx = uvSx, emSy = uvSy, emOx = 0f, emOy = 0f;
                 var uvShear = Vector2.Zero;
                 var opUvShear = Vector2.Zero;
                 var normUvShear = Vector2.Zero;
+                var emUvShear = Vector2.Zero;
                 if (md != null && !usedBakedDiffuse)
                 {
                     var uvSample = md.SampleUvTransform(0.0, uvSx, uvSy);
@@ -2010,6 +2048,15 @@ namespace LbpArchiveToolkit.Rendering
                         normOx = normSample.OffsetX;
                         normOy = normSample.OffsetY;
                         normUvShear = new Vector2(normSample.M01, normSample.M10);
+                    }
+                    var emSample = md.SampleEmissiveUvAffine(0.0, uvSx, uvSy);
+                    if (emSample.HasUv)
+                    {
+                        emSx = emSample.M00;
+                        emSy = emSample.M11;
+                        emOx = emSample.OffsetX;
+                        emOy = emSample.OffsetY;
+                        emUvShear = new Vector2(emSample.M01, emSample.M10);
                     }
                 }
 
@@ -2139,10 +2186,13 @@ namespace LbpArchiveToolkit.Rendering
                     UvTransform = new Vector4(staticSx, staticSy, staticOx, staticOy),
                     OpacityUvTransform = new Vector4(opSx, opSy, opOx, opOy),
                     NormalUvTransform = new Vector4(normSx, normSy, normOx, normOy),
+                    EmissiveUvTransform = new Vector4(emSx, emSy, emOx, emOy),
                     UvShear = uvShear,
                     Diffuse2UvShear = diff2UvShear,
                     OpacityUvShear = opUvShear,
                     NormalUvShear = normUvShear,
+                    EmissiveUvShear = emUvShear,
+                    EmissiveUvChannel = md?.EmissiveTextureBox?.Channel ?? 0,
                     St7Params = st7Params,
                     BumpLevel = bump,
                     SpecPower = specPower,
@@ -2177,6 +2227,8 @@ namespace LbpArchiveToolkit.Rendering
                     AddressV = addrV,
                     OpacityAddressU = opAddrU,
                     OpacityAddressV = opAddrV,
+                    EmissiveAddressU = emAddrU,
+                    EmissiveAddressV = emAddrV,
                     MaterialData = md,
                     OverrideUvScaleX = uvSx,
                     OverrideUvScaleY = uvSy

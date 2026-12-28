@@ -1118,6 +1118,78 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_SampleEmissiveUvAffine_UsesIndependentEmissiveBox()
+    {
+        var emAnim = new MaterialParamAnim(
+            "em0",
+            4, // offset X
+            new MaterialAnimKey(0f, 1f, 0f, 0f),
+            [
+                new MaterialAnimKey(0f, 1f, 0f, 0f),
+                new MaterialAnimKey(0f, 1f, 0f, 0f),
+                new MaterialAnimKey(0f, 1f, 0.5f, 0f),
+                new MaterialAnimKey(0f, 1f, 0.5f, 0f)
+            ]);
+
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            SelfIlluminationTextureSlot = 1,
+            Textures = [new LbpResourceRef(1, "", 1), new LbpResourceRef(2, "", 1)],
+            WrapS = [1, 1],
+            WrapT = [1, 1],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(0, 0, 1f, 1f, 0f, 0f, null, null, SubType: 0),
+                new MaterialTextureBoxInfo(1, 0, 0.5f, 1f, 0f, 0f, emAnim, null, SubType: 0)
+            ]
+        };
+
+        Assert.False(mat.HasUvAnimation);
+        Assert.True(mat.HasEmissiveUvAnimation);
+        Assert.True(mat.HasAnimation);
+
+        // At frame 1.5 (0.05s at 30 fps): flipbook holds key[1] (offsetX = 0.0) instead of sliding to 0.25.
+        var emHold = mat.SampleEmissiveUvAffine(1.5 / 30.0);
+        Assert.True(emHold.HasUv);
+        Assert.Equal(0.5f, emHold.M00, 3);
+        Assert.Equal(0.0f, emHold.OffsetX, 3);
+
+        // At frame 2.5: snaps cleanly to key[2] (offsetX = 0.5 -> shiftX = -0.5 * 0.5 = -0.25, wrapped to 0.75).
+        var emNext = mat.SampleEmissiveUvAffine(2.5 / 30.0);
+        Assert.Equal(0.75f, emNext.OffsetX, 3);
+    }
+
+    [Fact]
+    public void MaterialParamAnim_SampleSteppedAware_LerpsSmoothScrollAndHoldsFlipbook()
+    {
+        var smooth = new MaterialParamAnim(
+            "scr",
+            4,
+            new MaterialAnimKey(0f, 0f, 0f, 0f),
+            [
+                new MaterialAnimKey(0f, 0f, 0.0f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.1f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.2f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.3f, 0f)
+            ]);
+        Assert.Equal(0.05f, smooth.SampleSteppedAware(0.5).Z, 4);
+
+        var flipbook = new MaterialParamAnim(
+            "flp",
+            4,
+            new MaterialAnimKey(0f, 0f, 0f, 0f),
+            [
+                new MaterialAnimKey(0f, 0f, 0.0f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.0f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.5f, 0f),
+                new MaterialAnimKey(0f, 0f, 0.5f, 0f)
+            ]);
+        Assert.Equal(0.0f, flipbook.SampleSteppedAware(1.8).Z, 4);
+        Assert.Equal(0.5f, flipbook.SampleSteppedAware(2.0).Z, 4);
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
     {
         Exception? threadError = null;

@@ -54,6 +54,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gOpNormShear;         // xy = opacity (m01, m10), zw = normal (m01, m10) for 2x3 affine rotation/shear
                 float4 gRefractLightmap;     // x = refractiveIndex, y = reflectionBlurBias, z = hasLightmap, w = hasRefractBuffer
                 float4 gExtraBrdf;           // x = hasToonRamp, y = hasAniso, z = unused, w = unused
+                float4 gEmissiveUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated LED/emissive masks)
+                float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -75,6 +77,7 @@ namespace LbpArchiveToolkit.Rendering
             SamplerState gSamplerSticker : register(s2);
             SamplerState gSamplerOpacity : register(s3);
             SamplerComparisonState gSamplerShadow : register(s4);
+            SamplerState gSamplerEmissive : register(s5);
 
             struct VSInput
             {
@@ -96,6 +99,7 @@ namespace LbpArchiveToolkit.Rendering
                 float2 UvDecal    : TEXCOORD4;
                 float4 UvOpDiff2  : TEXCOORD5; // xy = UvOp, zw = UvDiff2
                 float4 UvNormLm   : TEXCOORD6; // xy = UvNormal, zw = Uv1 (lightmap)
+                float2 UvEmissive : TEXCOORD7;
             };
 
             PSInput VS_Main(VSInput input)
@@ -127,6 +131,10 @@ namespace LbpArchiveToolkit.Rendering
                     baseUv.x * gOpNormShear.w + baseUv.y * gNormalUvTransform.y + gNormalUvTransform.w,
                     input.Uv1.x,
                     input.Uv1.y);
+                float2 baseUvEm = gEmissiveParams.z > 0.5 ? input.Uv1 : input.Uv0;
+                o.UvEmissive = float2(
+                    baseUvEm.x * gEmissiveUvTransform.x + baseUvEm.y * gEmissiveParams.x + gEmissiveUvTransform.z,
+                    baseUvEm.x * gEmissiveParams.y + baseUvEm.y * gEmissiveUvTransform.y + gEmissiveUvTransform.w);
                 return o;
             }
 
@@ -256,7 +264,7 @@ namespace LbpArchiveToolkit.Rendering
                     float3 em = gEmissiveColor.rgb * gEmissiveColor.a;
                     if (gMatFlags2.y > 0.5)
                     {
-                        float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
+                        float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerEmissive, input.UvEmissive, seamless).rgb);
                         if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
                         {
                             emTex *= SrgbToLinear(texCol2.rgb);
@@ -452,7 +460,7 @@ namespace LbpArchiveToolkit.Rendering
                 float3 emissive = gEmissiveColor.rgb * gEmissiveColor.a;
                 if (gMatFlags2.y > 0.5)
                 {
-                    float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerWrap, input.Uv0, seamless).rgb);
+                    float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerEmissive, input.UvEmissive, seamless).rgb);
                     if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
                     {
                         emTex *= SrgbToLinear(texCol2.rgb);
