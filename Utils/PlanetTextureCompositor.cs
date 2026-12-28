@@ -15,6 +15,8 @@ namespace LbpArchiveToolkit.Utils
     public static class PlanetTextureCompositor
     {
         private static readonly double[] SrgbToLinearLut = BuildSrgbToLinearLut();
+        private static readonly byte[] LinearToSrgbLut = BuildLinearToSrgbLut();
+        private const int LinearLutSize = 4096;
 
         private static double[] BuildSrgbToLinearLut()
         {
@@ -27,13 +29,25 @@ namespace LbpArchiveToolkit.Utils
             return lut;
         }
 
+        private static byte[] BuildLinearToSrgbLut()
+        {
+            var lut = new byte[LinearLutSize + 1];
+            for (int i = 0; i <= LinearLutSize; i++)
+            {
+                double linear = (double)i / LinearLutSize;
+                double s = linear <= 0.0031308
+                    ? linear * 12.92
+                    : 1.055 * Math.Pow(linear, 1.0 / 2.4) - 0.055;
+                lut[i] = (byte)Math.Clamp(Math.Round(s * 255.0), 0, 255);
+            }
+            return lut;
+        }
+
         private static byte LinearToSrgbByte(double linear)
         {
             double clamped = Math.Clamp(linear, 0.0, 1.0);
-            double s = clamped <= 0.0031308
-                ? clamped * 12.92
-                : 1.055 * Math.Pow(clamped, 1.0 / 2.4) - 0.055;
-            return (byte)Math.Clamp(Math.Round(s * 255.0), 0, 255);
+            int idx = (int)(clamped * LinearLutSize + 0.5);
+            return LinearToSrgbLut[idx];
         }
 
         public static BitmapSource CompositeToBitmap(

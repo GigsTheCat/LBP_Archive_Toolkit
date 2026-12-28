@@ -221,12 +221,19 @@ namespace LbpArchiveToolkit.Rendering
                 float bv = 1.0 - smoothstep(0.0, 0.28, edge.y);
 
                 float4 c00 = tex.SampleGrad(samp, uv, dx, dy);
-                float4 c10 = tex.SampleGrad(samp, uv + float2(0.5, 0.0), dx, dy);
-                float4 c01 = tex.SampleGrad(samp, uv + float2(0.0, 0.5), dx, dy);
-                float4 c11 = tex.SampleGrad(samp, uv + float2(0.5, 0.5), dx, dy);
+                if (bu <= 0.0 && bv <= 0.0)
+                    return c00;
 
-                float4 cx0 = lerp(c00, c10, bu);
-                float4 cx1 = lerp(c01, c11, bu);
+                float4 cx0 = bu > 0.0
+                    ? lerp(c00, tex.SampleGrad(samp, uv + float2(0.5, 0.0), dx, dy), bu)
+                    : c00;
+                if (bv <= 0.0)
+                    return cx0;
+
+                float4 c01 = tex.SampleGrad(samp, uv + float2(0.0, 0.5), dx, dy);
+                float4 cx1 = bu > 0.0
+                    ? lerp(c01, tex.SampleGrad(samp, uv + float2(0.5, 0.5), dx, dy), bu)
+                    : c01;
                 return lerp(cx0, cx1, bv);
             }
 
@@ -419,7 +426,9 @@ namespace LbpArchiveToolkit.Rendering
                 //   prod    = light * light
                 float3 ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb * lmAo;
                 float3 sunCol = gSunColor.rgb * gSunColor.a;
-                float shadowFactor = gExtraBrdf.z > 0.5 ? SampleDirectionalShadow(input.WorldPos, NdotL) : 1.0;
+                float shadowFactor = (gExtraBrdf.z > 0.5 && gExtraBrdf.w > 0.5 && NdotL > 0.0)
+                    ? SampleDirectionalShadow(input.WorldPos, NdotL)
+                    : 1.0;
                 float3 directSun = gExtraBrdf.w > 0.5 ? (saturate(NdotL) * lmShadow * shadowFactor * sunCol) : float3(0.0, 0.0, 0.0);
 
                 float rimBase = pow(saturate(0.9 - NdotV), 2.0);
@@ -450,7 +459,7 @@ namespace LbpArchiveToolkit.Rendering
                     specColor *= aniso;
                 }
                 float specLobe = 0.0;
-                if (gMatParams.z > 0.001)
+                if (gMatParams.z > 0.001 && RdotL > 0.0)
                 {
                     float power = max(1.0, gMatParams.y);
                     specLobe = pow(saturate(RdotL), power) * gMatParams.z * lerp(1.0, 0.75, softness);

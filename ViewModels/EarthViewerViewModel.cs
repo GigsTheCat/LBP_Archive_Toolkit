@@ -53,6 +53,12 @@ namespace LbpArchiveToolkit.ViewModels
         private BitmapSource? _stickerOverlayBitmap;
         private PlanetLevelData? _planetLevelData;
 
+        /// <summary>
+        /// When true (D3D11 renderer active), skips building unused procedural fallback
+        /// layered planet bitmaps whenever the real <c>earth2</c> mesh loaded successfully.
+        /// </summary>
+        public bool PreferDirect3DStickerAtlas { get; set; }
+
         private string? _decorStatusNote;
         public IReadOnlyList<LoadedEarthDecoration> LoadedDecorations => _loadedDecorations;
         public LbpCommonMeshes.LoadedLbpMeshAsset? LevelBadgeAsset => _levelBadgeAsset;
@@ -688,6 +694,13 @@ namespace LbpArchiveToolkit.ViewModels
             OnPropertyChanged(nameof(HeartLevelButtonText));
         }
 
+        public void SeedBasePlanetTexture(byte[] bgraPixels, BitmapSource bitmap)
+        {
+            if (_basePlanetBitmap != null) return;
+            _basePlanetBgra = bgraPixels;
+            _basePlanetBitmap = bitmap;
+        }
+
         private void EnsureBasePlanetTexture()
         {
             if (_basePlanetBitmap != null) return;
@@ -908,9 +921,11 @@ namespace LbpArchiveToolkit.ViewModels
                     }
                 }
 
-                // Rebuild procedural fallback texture with custom layer 0..4 elevation bands if any resolved.
+                // Rebuild procedural fallback texture with custom layer 0..4 elevation bands only when needed
+                // (skipped under D3D11 when the real earth2 mesh is active and ignores the procedural fallback).
                 byte[]? layeredBgra = null;
-                if (layerTextures.Count > 0)
+                bool hasRealEarth = _realEarthAsset != null;
+                if (layerTextures.Count > 0 && !(PreferDirect3DStickerAtlas && hasRealEarth))
                 {
                     layeredBgra = await Task.Run(() =>
                         EarthTextureGenerator.GeneratePlanetBgra(_creatorHandle, PlanetTexWidth, PlanetTexHeight, layerTextures), token).ConfigureAwait(false);

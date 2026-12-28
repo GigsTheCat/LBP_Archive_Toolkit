@@ -127,6 +127,8 @@ namespace LbpArchiveToolkit.Rendering
             public required int IndexCount { get; init; }
             public required Vector3[] CpuPositions { get; init; }
             public required int[] CpuIndices { get; init; }
+            public Vector3 BoundsCenter { get; init; }
+            public float BoundsRadius { get; init; }
             public Vertex[]? CpuVertices { get; init; }
             public bool IsDynamic { get; init; }
 
@@ -247,6 +249,13 @@ namespace LbpArchiveToolkit.Rendering
         private readonly D3D9.IDirect3DDevice9Ex _d3d9Device;
         private readonly D3DImage _d3dImage;
 
+        private static readonly object s_shaderCompileLock = new();
+        private static byte[]? s_mainVsBytes;
+        private static byte[]? s_mainPsBytes;
+        private static byte[]? s_atmoVsBytes;
+        private static byte[]? s_atmoPsBytes;
+        private static byte[]? s_shadowVsBytes;
+
         private readonly ID3D11VertexShader _mainVs;
         private readonly ID3D11PixelShader _mainPs;
         private readonly ID3D11InputLayout _mainLayout;
@@ -264,6 +273,12 @@ namespace LbpArchiveToolkit.Rendering
         private readonly ID3D11SamplerState _samplerShadow;
         private readonly ID3D11RasterizerState _rsShadow;
         private const int ShadowMapSize = 2048;
+        private bool _shadowMapDirty = true;
+        private bool _lastHasShadowMap;
+        private bool _anyShadowReceivers;
+        private Matrix4x4 _lastShadowViewProj = Matrix4x4.Identity;
+        private Vector3 _lastShadowSunWorld;
+        private float _lastShadowGlobeRadius;
 
         private readonly ID3D11Buffer _frameCb;
         private readonly ID3D11Buffer _objectCb;
@@ -404,6 +419,14 @@ namespace LbpArchiveToolkit.Rendering
 
         private void UpdateHasActiveAnimations()
         {
+            _anyShadowReceivers =
+                AnyReceivesShadows(_globeDraws) ||
+                AnyReceivesShadows(_moonDraws) ||
+                AnyReceivesShadows(_decorDraws) ||
+                AnyReceivesShadows(_backdropDraws) ||
+                AnyReceivesShadows(_polaroidDraws) ||
+                AnyReceivesShadows(_badgeDraws);
+
             if (_softbodyBindings.Count > 0)
             {
                 HasActiveAnimations = true;
@@ -415,6 +438,15 @@ namespace LbpArchiveToolkit.Rendering
                 foreach (var item in draws)
                 {
                     if (item.MaterialData?.HasAnimation == true) return true;
+                }
+                return false;
+            }
+
+            static bool AnyReceivesShadows(List<DrawItem> draws)
+            {
+                foreach (var item in draws)
+                {
+                    if (item.ReceiveShadows && !item.IsUnlit) return true;
                 }
                 return false;
             }
@@ -480,11 +512,11 @@ namespace LbpArchiveToolkit.Rendering
                 D3D9.CreateFlags.HardwareVertexProcessing | D3D9.CreateFlags.Multithreaded | D3D9.CreateFlags.FpuPreserve,
                 pp);
 
-            // Compile main shaders
-            var mainVsBytecode = Compiler.Compile(EarthShaders.MainHlsl, "VS_Main", "EarthMain.hlsl", "vs_5_0");
-            var mainPsBytecode = Compiler.Compile(EarthShaders.MainHlsl, "PS_Main", "EarthMain.hlsl", "ps_5_0");
-            _mainVs = _device.CreateVertexShader(mainVsBytecode.Span);
-            _mainPs = _device.CreatePixelShader(mainPsBytecode.Span);
+            EnsureShadersCompiled();
+
+            // Create main shaders
+            _mainVs = _device.CreateVertexShader(s_mainVsBytes!);
+            _mainPs = _device.CreatePixelShader(s_mainPsBytes!);
 
             var mainElements = new[]
             {
@@ -495,29 +527,26 @@ namespace LbpArchiveToolkit.Rendering
                 new InputElementDescription("TEXCOORD", 1, Format.R32G32_Float,       48, 0),
                 new InputElementDescription("TEXCOORD", 2, Format.R32G32_Float,       56, 0),
             };
-            _mainLayout = _device.CreateInputLayout(mainElements, mainVsBytecode.Span);
+            _mainLayout = _device.CreateInputLayout(mainElements, s_mainVsBytes!);
 
-            // Compile atmosphere shaders
-            var atmoVsBytecode = Compiler.Compile(EarthShaders.AtmosphereHlsl, "VS_Atmo", "EarthAtmo.hlsl", "vs_5_0");
-            var atmoPsBytecode = Compiler.Compile(EarthShaders.AtmosphereHlsl, "PS_Atmo", "EarthAtmo.hlsl", "ps_5_0");
-            _atmoVs = _device.CreateVertexShader(atmoVsBytecode.Span);
-            _atmoPs = _device.CreatePixelShader(atmoPsBytecode.Span);
+            // Create atmosphere shaders
+            _atmoVs = _device.CreateVertexShader(s_atmoVsBytes!);
+            _atmoPs = _device.CreatePixelShader(s_atmoPsBytes!);
 
             var atmoElements = new[]
             {
                 new InputElementDescription("POSITION", 0, Format.R32G32B32_Float, 0,  0),
                 new InputElementDescription("NORMAL",   0, Format.R32G32B32_Float, 12, 0),
             };
-            _atmoLayout = _device.CreateInputLayout(atmoElements, atmoVsBytecode.Span);
+            _atmoLayout = _device.CreateInputLayout(atmoElements, s_atmoVsBytes!);
 
-            // Compile directional shadow map vertex shader
-            var shadowVsBytecode = Compiler.Compile(EarthShaders.ShadowHlsl, "VS_Shadow", "EarthShadow.hlsl", "vs_5_0");
-            _shadowVs = _device.CreateVertexShader(shadowVsBytecode.Span);
+            // Create directional shadow map vertex shader
+            _shadowVs = _device.CreateVertexShader(s_shadowVsBytes!);
             var shadowElements = new[]
             {
                 new InputElementDescription("POSITION", 0, Format.R32G32B32_Float, 0, 0),
             };
-            _shadowLayout = _device.CreateInputLayout(shadowElements, shadowVsBytecode.Span);
+            _shadowLayout = _device.CreateInputLayout(shadowElements, s_shadowVsBytes!);
             _shadowCb = _device.CreateBuffer((uint)Marshal.SizeOf<ShadowConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             _shadowTex = _device.CreateTexture2D(new Texture2DDescription
@@ -740,18 +769,8 @@ namespace LbpArchiveToolkit.Rendering
                 MiscFlags = ResourceOptionFlags.Shared
             });
 
-            _refractColorTex = _device.CreateTexture2D(new Texture2DDescription
-            {
-                Width = (uint)width,
-                Height = (uint)height,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default,
-                BindFlags = BindFlags.ShaderResource
-            });
-            _refractSrv = _device.CreateShaderResourceView(_refractColorTex);
+            _refractColorTex = null;
+            _refractSrv = null;
 
             using var dxgiRes = _sharedResolveTex.QueryInterface<IDXGIResource>();
             IntPtr sharedHandle = dxgiRes.SharedHandle;
@@ -775,6 +794,44 @@ namespace LbpArchiveToolkit.Rendering
             finally
             {
                 _d3dImage.Unlock();
+            }
+        }
+
+        private void EnsureRefractTarget()
+        {
+            if (_refractColorTex != null && _refractSrv != null) return;
+            if (_width <= 0 || _height <= 0) return;
+
+            _refractColorTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)_width,
+                Height = (uint)_height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource
+            });
+            _refractSrv = _device.CreateShaderResourceView(_refractColorTex);
+        }
+
+        private static void EnsureShadersCompiled()
+        {
+            if (s_mainVsBytes != null && s_mainPsBytes != null &&
+                s_atmoVsBytes != null && s_atmoPsBytes != null &&
+                s_shadowVsBytes != null)
+            {
+                return;
+            }
+
+            lock (s_shaderCompileLock)
+            {
+                s_mainVsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "VS_Main", "EarthMain.hlsl", "vs_5_0").ToArray();
+                s_mainPsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "PS_Main", "EarthMain.hlsl", "ps_5_0").ToArray();
+                s_atmoVsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "VS_Atmo", "EarthAtmo.hlsl", "vs_5_0").ToArray();
+                s_atmoPsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "PS_Atmo", "EarthAtmo.hlsl", "ps_5_0").ToArray();
+                s_shadowVsBytes ??= Compiler.Compile(EarthShaders.ShadowHlsl, "VS_Shadow", "EarthShadow.hlsl", "vs_5_0").ToArray();
             }
         }
 
@@ -853,6 +910,7 @@ namespace LbpArchiveToolkit.Rendering
 
             var defaultAtmo = new Vector3(0.36f, 0.74f, 1.0f);
             _atmoColor = Vector3.Lerp(defaultAtmo, fogRgb, 0.55f);
+            _shadowMapDirty = true;
         }
 
         public void SetGlobeProcedural(BitmapSource texture, double radius)
@@ -860,6 +918,7 @@ namespace LbpArchiveToolkit.Rendering
             ClearList(_globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures);
             _globeRadius = (float)radius;
             _useRealEarthStickers = false;
+            _shadowMapDirty = true;
 
             var sphere = EarthGeometryHelper.BuildSphereMeshData(radius, lonSegments: 96, latSegments: 48);
             var verts = new Vertex[sphere.Positions.Length];
@@ -874,9 +933,47 @@ namespace LbpArchiveToolkit.Rendering
                 };
             }
             ComputeTangents(verts, sphere.TriangleIndices);
-            var gpuMesh = CreateGpuMesh(verts, sphere.TriangleIndices);
+            var gpuMesh = CreateGpuMesh(verts, sphere.TriangleIndices, isDynamic: false, keepCpuGeometry: true);
             _ownedGlobeMeshes.Add(gpuMesh);
             var tex = CreateTextureFromBitmap(texture);
+            _ownedGlobeTextures.Add(tex);
+
+            _globeDraws.Add(new DrawItem
+            {
+                Mesh = gpuMesh,
+                DiffuseTex = tex,
+                SpecPower = 26f,
+                SpecIntensity = 0.24f,
+                ReflectiveSheen = 0.08f,
+                FresnelPower = 3.2f,
+                FresnelMult = 0.85f
+            });
+            UpdateHasActiveAnimations();
+        }
+
+        public void SetGlobeProcedural(byte[] bgraPixels, int width, int height, double radius)
+        {
+            ClearList(_globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures);
+            _globeRadius = (float)radius;
+            _useRealEarthStickers = false;
+            _shadowMapDirty = true;
+
+            var sphere = EarthGeometryHelper.BuildSphereMeshData(radius, lonSegments: 96, latSegments: 48);
+            var verts = new Vertex[sphere.Positions.Length];
+            for (int i = 0; i < verts.Length; i++)
+            {
+                verts[i] = new Vertex
+                {
+                    Position = ToVec3(sphere.Positions[i]),
+                    Normal = ToVec3(sphere.Normals[i]),
+                    Uv0 = new Vector2((float)sphere.TextureCoordinates[i].X, (float)sphere.TextureCoordinates[i].Y),
+                    UvDecal = new Vector2((float)sphere.TextureCoordinates[i].X, (float)sphere.TextureCoordinates[i].Y)
+                };
+            }
+            ComputeTangents(verts, sphere.TriangleIndices);
+            var gpuMesh = CreateGpuMesh(verts, sphere.TriangleIndices, isDynamic: false, keepCpuGeometry: true);
+            _ownedGlobeMeshes.Add(gpuMesh);
+            var tex = CreateTextureFromBgra(bgraPixels, width, height);
             _ownedGlobeTextures.Add(tex);
 
             _globeDraws.Add(new DrawItem
@@ -907,6 +1004,7 @@ namespace LbpArchiveToolkit.Rendering
             ClearList(_globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures);
             _globeRadius = (float)targetRadius;
             _useRealEarthStickers = true;
+            _shadowMapDirty = true;
             var decalBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(asset);
             _stickerAtlasIsMultiTile = decalBounds.Left < -0.01 || decalBounds.Top < -0.01 || decalBounds.Right > 1.01 || decalBounds.Bottom > 1.01;
 
@@ -956,6 +1054,7 @@ namespace LbpArchiveToolkit.Rendering
         {
             ClearList(_decorDraws, _ownedDecorMeshes, _ownedDecorTextures);
             _softbodyBindings.Clear();
+            _shadowMapDirty = true;
             if (decors.Count == 0)
             {
                 UpdateHasActiveAnimations();
@@ -1195,7 +1294,7 @@ namespace LbpArchiveToolkit.Rendering
 
                 var frameMesh = EarthGeometryHelper.BuildOrientedDisc(
                     frameCenter, badge.UnitNormal, badge.Right, badge.Up, badge.HalfWidth + borderPad, segments: 32);
-                var frameGpuMesh = CreateGpuMeshFromWpf(frameMesh);
+                var frameGpuMesh = CreateGpuMeshFromWpf(frameMesh, keepCpuGeometry: true);
                 _ownedBadgeMeshes.Add(frameGpuMesh);
                 var frameDraw = new DrawItem
                 {
@@ -1211,7 +1310,7 @@ namespace LbpArchiveToolkit.Rendering
                 var iconMesh = EarthGeometryHelper.BuildOrientedDisc(
                     badge.BadgeCenter, badge.UnitNormal, badge.Right, badge.Up, badge.HalfWidth, segments: 32);
                 var iconTex = GetIconTex(slot.IconSource, slot.Level.IsLocked, frameColor);
-                var iconGpuMesh = CreateGpuMeshFromWpf(iconMesh);
+                var iconGpuMesh = CreateGpuMeshFromWpf(iconMesh, keepCpuGeometry: true);
                 _ownedBadgeMeshes.Add(iconGpuMesh);
                 var iconDraw = new DrawItem
                 {
@@ -1247,12 +1346,42 @@ namespace LbpArchiveToolkit.Rendering
         public void UpdateBadgeIcon(BadgeHitHandle handle)
         {
             if (handle.Slot.IconSource is not ImageSource img && !handle.Slot.Level.IsLocked) return;
+            var oldTex = handle.IconTexture;
             var bmp = CreateBadgeIconBitmap(handle.Slot.IconSource as ImageSource, handle.Slot.Level.IsLocked, handle.BaseFrameColor);
             var newTex = CreateTextureFromBitmap(bmp);
             _ownedBadgeTextures.Add(newTex);
             handle.IconTexture = newTex;
             handle.IconDraw.DiffuseTex = newTex;
             handle.IconDraw.BaseColor = Vector4.One;
+
+            if (oldTex != null && !ReferenceEquals(oldTex, newTex))
+            {
+                bool stillUsed = false;
+                for (int i = 0; i < _badgeHandles.Count; i++)
+                {
+                    if (ReferenceEquals(_badgeHandles[i].IconTexture, oldTex))
+                    {
+                        stillUsed = true;
+                        break;
+                    }
+                }
+                if (!stillUsed)
+                {
+                    for (int i = 0; i < _badgeDraws.Count; i++)
+                    {
+                        if (ReferenceEquals(_badgeDraws[i].DiffuseTex, oldTex))
+                        {
+                            stillUsed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stillUsed)
+                {
+                    _ownedBadgeTextures.Remove(oldTex);
+                    oldTex.Dispose();
+                }
+            }
         }
 
         private static readonly Geometry s_lockIconGeometry = CreateFrozenLockGeometry();
@@ -1453,13 +1582,47 @@ namespace LbpArchiveToolkit.Rendering
             return best;
         }
 
+        private static bool RayIntersectsSphere(Vector3 rayOrigin, Vector3 rayDir, Vector3 center, float radius)
+        {
+            var oc = rayOrigin - center;
+            float b = Vector3.Dot(oc, rayDir);
+            float c = Vector3.Dot(oc, oc) - radius * radius;
+            if (c <= 0f) return true; // Origin inside sphere
+            if (b > 0f) return false; // Sphere behind ray
+            return b * b >= c;
+        }
+
         private static float RaycastMesh(GpuMesh mesh, Matrix4x4 world, Vector3 rayOrigin, Vector3 rayDir)
         {
             var pos = mesh.CpuPositions;
             var idx = mesh.CpuIndices;
+            if (pos.Length == 0 || idx.Length < 3)
+                return float.PositiveInfinity;
+
+            bool isIdentity = world == Matrix4x4.Identity;
+            if (mesh.BoundsRadius > 0f)
+            {
+                Vector3 worldCenter;
+                float worldRadius;
+                if (isIdentity)
+                {
+                    worldCenter = mesh.BoundsCenter;
+                    worldRadius = mesh.BoundsRadius;
+                }
+                else
+                {
+                    worldCenter = Vector3.Transform(mesh.BoundsCenter, world);
+                    float sx = MathF.Sqrt(world.M11 * world.M11 + world.M12 * world.M12 + world.M13 * world.M13);
+                    float sy = MathF.Sqrt(world.M21 * world.M21 + world.M22 * world.M22 + world.M23 * world.M23);
+                    float sz = MathF.Sqrt(world.M31 * world.M31 + world.M32 * world.M32 + world.M33 * world.M33);
+                    worldRadius = mesh.BoundsRadius * MathF.Max(sx, MathF.Max(sy, sz));
+                }
+                if (!RayIntersectsSphere(rayOrigin, rayDir, worldCenter, worldRadius))
+                    return float.PositiveInfinity;
+            }
+
             float bestT = float.PositiveInfinity;
             const float eps = 1e-6f;
-            bool isIdentity = world == Matrix4x4.Identity;
 
             for (int i = 0; i + 2 < idx.Length; i += 3)
             {
@@ -1520,13 +1683,25 @@ namespace LbpArchiveToolkit.Rendering
             var sunWorld = Vector3.Normalize(Vector3.TransformNormal(_sunDirWorld, _cameraLockedBasis));
 
             // Step softbody decorations (e.g. garage_furry_dice.mol) before Pass 0 so both meshes and shadows animate live.
+            bool softbodyUpdated = false;
             if (_softbodyBindings.Count > 0)
+            {
                 UpdateSoftbodyMeshes(timeSeconds);
+                softbodyUpdated = true;
+            }
 
-            // Pass 0: Directional shadow map (globe + shadow-casting decorations)
-            bool hasShadowMap = _globeDraws.Count > 0;
-            Matrix4x4 shadowViewProj = Matrix4x4.Identity;
-            if (hasShadowMap)
+            // Pass 0: Directional shadow map (globe + shadow-casting decorations).
+            // Cached across frames when camera/sun direction, globe/decor geometry, and softbodies are unchanged.
+            bool hasShadowMap = _globeDraws.Count > 0 && _anyShadowReceivers;
+            Matrix4x4 shadowViewProj = _lastShadowViewProj;
+            bool needShadowRedraw = hasShadowMap && (
+                _shadowMapDirty ||
+                !_lastHasShadowMap ||
+                softbodyUpdated ||
+                _lastShadowGlobeRadius != _globeRadius ||
+                Vector3.DistanceSquared(sunWorld, _lastShadowSunWorld) > 1e-8f);
+
+            if (needShadowRedraw)
             {
                 var lightUp = MathF.Abs(sunWorld.Y) > 0.9f ? Vector3.UnitZ : Vector3.UnitY;
                 var lightView = Matrix4x4.CreateLookAt(sunWorld * 8.0f, Vector3.Zero, lightUp);
@@ -1548,6 +1723,16 @@ namespace LbpArchiveToolkit.Rendering
 
                 DrawShadowList(_globeDraws, shadowViewProj);
                 DrawShadowList(_decorDraws, shadowViewProj);
+
+                _lastShadowViewProj = shadowViewProj;
+                _lastShadowSunWorld = sunWorld;
+                _lastShadowGlobeRadius = _globeRadius;
+                _lastHasShadowMap = true;
+                _shadowMapDirty = false;
+            }
+            else if (!hasShadowMap)
+            {
+                _lastHasShadowMap = false;
             }
 
             var frameData = new FrameConstants
@@ -1588,22 +1773,26 @@ namespace LbpArchiveToolkit.Rendering
             _context.PSSetSampler(4, _samplerShadow);
             _context.PSSetShaderResource(12, hasShadowMap ? _shadowSrv : null!);
 
-            // Pass 1: Opaque non-glass geometry
+            // Pass 1: Opaque non-glass geometry (front-to-back order for Early-Z / Hi-Z occlusion)
             _context.OMSetDepthStencilState(_dsOpaque);
             _context.OMSetBlendState(_blendAlpha);
 
-            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
             DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
 
             // Capture opaque framebuffer (cbuf) before glass draws when any opaque/solid or transparent glass item is present.
             bool hasGlassPass = HasGlass(_backdropDraws) || HasGlass(_moonDraws) ||
                                 HasGlass(_globeDraws) || HasGlass(_decorDraws) ||
                                 HasGlass(_polaroidDraws) || HasGlass(_badgeDraws);
             bool refractBound = false;
+            if (hasGlassPass)
+            {
+                EnsureRefractTarget();
+            }
             if (hasGlassPass && _refractColorTex != null && _refractSrv != null)
             {
                 _context.PSSetShaderResource(8, null!);
@@ -2142,12 +2331,13 @@ namespace LbpArchiveToolkit.Rendering
             LbpCommonMeshes.LoadedMeshPrimitive prim,
             System.Windows.Rect? decalBounds,
             Dictionary<MeshCacheKey, GpuMesh>? meshCache,
-            List<GpuMesh> ownedMeshes)
+            List<GpuMesh> ownedMeshes,
+            bool keepCpuGeometry = false)
         {
             var key = new MeshCacheKey(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents);
             if (meshCache != null && meshCache.TryGetValue(key, out var cached))
                 return cached;
-            var created = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false);
+            var created = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false, keepCpuGeometry: keepCpuGeometry);
             if (meshCache != null)
                 meshCache[key] = created;
             ownedMeshes.Add(created);
@@ -2201,13 +2391,13 @@ namespace LbpArchiveToolkit.Rendering
                 GpuMesh gpuMesh;
                 if (isDynamicSoftbody)
                 {
-                    gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true);
+                    gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true, keepCpuGeometry: true);
                     ownedMeshes.Add(gpuMesh);
                     softbodyTargets!.Add((gpuMesh, prim.SourceVertexIndices!));
                 }
                 else
                 {
-                    gpuMesh = GetOrCreateStaticGpuMesh(prim, decalBounds, meshCache, ownedMeshes);
+                    gpuMesh = GetOrCreateStaticGpuMesh(prim, decalBounds, meshCache, ownedMeshes, keepCpuGeometry: allowStickerOverlay);
                 }
                 var md = prim.MaterialData;
 
@@ -2590,7 +2780,8 @@ namespace LbpArchiveToolkit.Rendering
             System.Windows.Rect? decalUvBounds = null,
             MeshGeometry3D? uv1Geom = null,
             Vector3D[]? packedTangents = null,
-            bool isDynamic = false)
+            bool isDynamic = false,
+            bool keepCpuGeometry = false)
         {
             int vCount = geom.Positions.Count;
             bool hasDecalUvs = decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
@@ -2653,7 +2844,7 @@ namespace LbpArchiveToolkit.Rendering
             // Prefer RMesh packed tangents when present; fall back to UV-derived tangents otherwise.
             if (!hasPackedTangents || validPackedCount < vCount / 2)
                 ComputeTangents(verts, indices);
-            return CreateGpuMesh(verts, indices, isDynamic);
+            return CreateGpuMesh(verts, indices, isDynamic, keepCpuGeometry || isDynamic);
         }
 
         private static void ComputeFallbackNormals(Vertex[] verts, int[] indices)
@@ -2714,21 +2905,55 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private GpuMesh CreateGpuMesh(Vertex[] verts, int[] indices, bool isDynamic = false)
+        private GpuMesh CreateGpuMesh(Vertex[] verts, int[] indices, bool isDynamic = false, bool keepCpuGeometry = false)
         {
             var vb = isDynamic
                 ? _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write)
                 : _device.CreateBuffer(verts.AsSpan(), BindFlags.VertexBuffer);
             var ib = _device.CreateBuffer(indices.AsSpan(), BindFlags.IndexBuffer);
-            var cpuPos = new Vector3[verts.Length];
-            for (int i = 0; i < verts.Length; i++) cpuPos[i] = verts[i].Position;
+            Vector3[] cpuPos;
+            int[] cpuIdx;
+            Vector3 boundsCenter = Vector3.Zero;
+            float boundsRadius = 0f;
+            if (keepCpuGeometry || isDynamic)
+            {
+                cpuPos = new Vector3[verts.Length];
+                cpuIdx = indices;
+                if (verts.Length > 0)
+                {
+                    var min = verts[0].Position;
+                    var max = min;
+                    for (int i = 0; i < verts.Length; i++)
+                    {
+                        var p = verts[i].Position;
+                        cpuPos[i] = p;
+                        min = Vector3.Min(min, p);
+                        max = Vector3.Max(max, p);
+                    }
+                    boundsCenter = (min + max) * 0.5f;
+                    float maxDistSq = 0f;
+                    for (int i = 0; i < cpuPos.Length; i++)
+                    {
+                        float dSq = Vector3.DistanceSquared(cpuPos[i], boundsCenter);
+                        if (dSq > maxDistSq) maxDistSq = dSq;
+                    }
+                    boundsRadius = MathF.Sqrt(maxDistSq);
+                }
+            }
+            else
+            {
+                cpuPos = [];
+                cpuIdx = [];
+            }
             return new GpuMesh
             {
                 VertexBuffer = vb,
                 IndexBuffer = ib,
                 IndexCount = indices.Length,
                 CpuPositions = cpuPos,
-                CpuIndices = indices,
+                CpuIndices = cpuIdx,
+                BoundsCenter = boundsCenter,
+                BoundsRadius = boundsRadius,
                 CpuVertices = isDynamic ? verts : null,
                 IsDynamic = isDynamic
             };

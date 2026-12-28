@@ -55,6 +55,7 @@ namespace LbpArchiveToolkit
         private double _targetYaw;
         private double _targetPitch;
         private double _lastRenderTime;
+        private TimeSpan _lastWpfRenderingTime = TimeSpan.MinValue;
         private readonly Stopwatch _renderClock = Stopwatch.StartNew();
         private bool _isRenderLoopAttached;
         private bool _needsRender = true;
@@ -86,7 +87,10 @@ namespace LbpArchiveToolkit
 
             TryInitializeD3D11();
 
-            _viewModel = new EarthViewerViewModel(creatorHandle, viewService);
+            _viewModel = new EarthViewerViewModel(creatorHandle, viewService)
+            {
+                PreferDirect3DStickerAtlas = _useD3D11
+            };
             _viewModel.PositionsInvalidated += RebuildBadges;
             _viewModel.IconUpdated += OnSlotIconUpdated;
             _viewModel.PlanetTextureUpdated += OnPlanetTextureUpdated;
@@ -251,6 +255,12 @@ namespace LbpArchiveToolkit
         {
             starfieldCanvas.Children.Clear();
             var rng = new Random(1337);
+            var whiteBrush = new SolidColorBrush(Colors.White);
+            var blueBrush = new SolidColorBrush(Color.FromRgb(185, 222, 255));
+            var warmBrush = new SolidColorBrush(Color.FromRgb(255, 232, 198));
+            whiteBrush.Freeze();
+            blueBrush.Freeze();
+            warmBrush.Freeze();
             const int starCount = 160;
             for (int i = 0; i < starCount; i++)
             {
@@ -260,9 +270,9 @@ namespace LbpArchiveToolkit
                     Width = size,
                     Height = size,
                     Opacity = rng.NextDouble() * 0.65 + 0.25,
-                    Fill = new SolidColorBrush(rng.NextDouble() < 0.2
-                        ? Color.FromRgb(185, 222, 255)
-                        : (rng.NextDouble() < 0.15 ? Color.FromRgb(255, 232, 198) : Colors.White))
+                    Fill = rng.NextDouble() < 0.2
+                        ? blueBrush
+                        : (rng.NextDouble() < 0.15 ? warmBrush : whiteBrush)
                 };
                 star.Tag = (rng.NextDouble(), rng.NextDouble());
                 starfieldCanvas.Children.Add(star);
@@ -290,6 +300,7 @@ namespace LbpArchiveToolkit
 
         private void UpdateAtmosphereHalo()
         {
+            if (_useD3D11) return;
             double w = viewportHost.ActualWidth;
             double h = viewportHost.ActualHeight;
             if (w <= 0 || h <= 0) return;
@@ -511,12 +522,17 @@ namespace LbpArchiveToolkit
 
         private void BuildGlobe(string seedKey)
         {
-            var data = EarthTextureGenerator.GeneratePlanetTexture(seedKey, width: 768, height: 384);
+            const int texW = 768;
+            const int texH = 384;
+            var bgra = EarthTextureGenerator.GeneratePlanetBgra(seedKey, width: texW, height: texH);
+            var data = BitmapSource.Create(texW, texH, 96, 96, PixelFormats.Bgra32, null, bgra, texW * 4);
+            data.Freeze();
             _lastProceduralPlanetBitmap = data;
+            _viewModel.SeedBasePlanetTexture(bgra, data);
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.SetGlobeProcedural(data, GlobeRadius);
+                _d3dRenderer.SetGlobeProcedural(bgra, texW, texH, GlobeRadius);
                 RequestRender();
                 return;
             }
@@ -623,6 +639,7 @@ namespace LbpArchiveToolkit
 
         private void UpdateBackdropCameraTransform(Point3D camPos, Vector3D camLook, Vector3D camUpHint)
         {
+            if (_useD3D11) return;
             var forward = camLook;
             if (forward.LengthSquared < 1e-10) return;
             forward.Normalize();
@@ -1219,6 +1236,13 @@ namespace LbpArchiveToolkit
 
         private void OnRendering(object? sender, EventArgs e)
         {
+            if (e is RenderingEventArgs re)
+            {
+                if (re.RenderingTime == _lastWpfRenderingTime)
+                    return;
+                _lastWpfRenderingTime = re.RenderingTime;
+            }
+
             double now = _renderClock.Elapsed.TotalSeconds;
             double dt = Math.Clamp(now - _lastRenderTime, 0.0, 0.05);
             _lastRenderTime = now;
@@ -1292,6 +1316,7 @@ namespace LbpArchiveToolkit
                         _d3dRenderer.Dispose();
                         _d3dRenderer = null;
                         _useD3D11 = false;
+                        _viewModel.PreferDirect3DStickerAtlas = false;
                         d3dViewportImage.Visibility = Visibility.Collapsed;
                         earthViewport.Visibility = Visibility.Visible;
                         atmosphereHalo.Visibility = Visibility.Visible;
