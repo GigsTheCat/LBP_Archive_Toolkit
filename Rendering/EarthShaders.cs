@@ -531,12 +531,12 @@ namespace LbpArchiveToolkit.Rendering
                         bgAlpha = saturate(cbufSample.a);
                         bgCol = bgAlpha > 0.01 ? cbufSample.rgb / max(bgAlpha, 0.01) : float3(0.0, 0.0, 0.0);
                     }
-                    // Over empty starfield, substitute a luminous ambient/rim/sun ice sheen so glass/ice remains bright and crystalline.
+                    // Over empty starfield, substitute a translucent ambient/rim/sun ice sheen without blowing out stickers.
                     float skyBand = saturate(R.y * 0.5 + 0.5);
                     float ridge = pow(saturate(abs(RdotL)), 6.0);
                     float rimBand = pow(saturate(1.0 - abs(NdotV)), 1.8);
                     float3 iceBase = gAmbientColor.rgb * 0.85 + lerp(gRimColor.rgb * 0.95, gRimColor2.rgb * 1.15, skyBand);
-                    float3 fallbackIce = iceBase * (0.55 + 0.65 * rimBand) + sunCol * (0.20 + ridge * 1.35);
+                    float3 fallbackIce = iceBase * (0.42 + 0.45 * rimBand) + sunCol * (0.10 + ridge * 0.55);
                     float3 refracted = lerp(fallbackIce, bgCol, bgAlpha);
                     color = (prod * (nTerm * nTerm)) + (albedo * refracted) + (lighting * 2.0) + emissive;
                     color = saturate(color * exposure);

@@ -1463,20 +1463,21 @@ namespace LbpArchiveToolkit.Rendering
             _context.PSSetSampler(4, _samplerShadow);
             _context.PSSetShaderResource(12, hasShadowMap ? _shadowSrv : null!);
 
-            // Pass 1: Opaque geometry
+            // Pass 1: Opaque non-glass geometry
             _context.OMSetDepthStencilState(_dsOpaque);
             _context.OMSetBlendState(_blendAlpha);
 
-            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, transparentPass: false);
-            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, transparentPass: false);
-            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
-            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
-            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
-            DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: false);
+            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
 
-            // Capture opaque framebuffer (cbuf) before Pass 2 when any transparent glass draw item is present.
-            bool hasGlassPass = HasTransparentGlass(_backdropDraws) || HasTransparentGlass(_moonDraws) ||
-                                HasTransparentGlass(_globeDraws) || HasTransparentGlass(_decorDraws);
+            // Capture opaque framebuffer (cbuf) before glass draws when any opaque/solid or transparent glass item is present.
+            bool hasGlassPass = HasGlass(_backdropDraws) || HasGlass(_moonDraws) ||
+                                HasGlass(_globeDraws) || HasGlass(_decorDraws) ||
+                                HasGlass(_polaroidDraws) || HasGlass(_badgeDraws);
             bool refractBound = false;
             if (hasGlassPass && _refractColorTex != null && _refractSrv != null)
             {
@@ -1490,12 +1491,27 @@ namespace LbpArchiveToolkit.Rendering
                 refractBound = true;
             }
 
+            // Pass 1b: Opaque / solid GLASS geometry (depth-write ON, samples resolved cbuf per brdf.cg).
+            // Keeps raised non-glass continents, polaroids, and badges properly occluding glass layers beneath them,
+            // while allowing glass earth layers and solid glass decorations to refract the real scene behind them.
+            if (hasGlassPass)
+            {
+                _context.OMSetDepthStencilState(_dsOpaque);
+                _context.OMSetBlendState(_blendAlpha);
+                DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+            }
+
             // Pass 2: Transparent geometry (depth read-only)
             _context.OMSetDepthStencilState(_dsReadOnly);
-            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: refractBound);
-            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: refractBound);
-            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, transparentPass: true, refractBound: refractBound);
-            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, transparentPass: true, refractBound: refractBound);
+            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
+            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
+            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
+            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
             _context.OMSetBlendState(_blendAlpha);
 
             // Pass 3: 3D Fresnel atmospheric scattering glow shells (additive, back-face rendered)
@@ -1633,24 +1649,38 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private static bool HasTransparentGlass(List<DrawItem> items)
+        private enum RenderPass
+        {
+            OpaqueNonGlass,
+            OpaqueGlass,
+            Transparent
+        }
+
+        private static bool HasGlass(List<DrawItem> items)
         {
             for (int i = 0; i < items.Count; i++)
             {
-                if (items[i].IsTransparent && items[i].IsGlass)
+                if (items[i].IsGlass)
                     return true;
             }
             return false;
         }
 
-        private void DrawList(List<DrawItem> items, Matrix4x4 parentWorld, double timeSeconds, bool transparentPass, bool refractBound = false)
+        private void DrawList(List<DrawItem> items, Matrix4x4 parentWorld, double timeSeconds, RenderPass pass, bool refractBound = false)
         {
+            bool transparentPass = pass == RenderPass.Transparent;
             uint stride = (uint)Marshal.SizeOf<Vertex>();
 
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
-                if (item.IsTransparent != transparentPass) continue;
+                bool matches = pass switch
+                {
+                    RenderPass.OpaqueNonGlass => !item.IsTransparent && !item.IsGlass,
+                    RenderPass.OpaqueGlass => !item.IsTransparent && item.IsGlass,
+                    _ => item.IsTransparent
+                };
+                if (!matches) continue;
 
                 var world = item.LocalWorld * parentWorld;
                 Matrix4x4.Invert(world, out var invWorld);

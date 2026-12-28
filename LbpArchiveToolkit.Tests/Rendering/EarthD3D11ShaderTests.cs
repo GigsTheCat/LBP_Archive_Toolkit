@@ -1385,6 +1385,14 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void EarthShaders_GlassFallbackIce_StaysModeratedForStickers()
+    {
+        Assert.Contains("albedo * refracted", EarthShaders.MainHlsl);
+        Assert.Contains("iceBase * (0.42 + 0.45 * rimBand) + sunCol * (0.10 + ridge * 0.55)", EarthShaders.MainHlsl);
+        Assert.DoesNotContain("ridge * 1.35", EarthShaders.MainHlsl);
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
     {
         Exception? threadError = null;
