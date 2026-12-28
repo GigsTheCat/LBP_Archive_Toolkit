@@ -231,6 +231,10 @@ namespace LbpArchiveToolkit.Rendering
             public LbpMaterialData? MaterialData { get; init; }
             public float OverrideUvScaleX { get; init; } = 1f;
             public float OverrideUvScaleY { get; init; } = 1f;
+            public Matrix4x4 CachedParentWorld;
+            public Matrix4x4 CachedWorldTranspose;
+            public Matrix4x4 CachedNormalTranspose;
+            public bool HasCachedMatrices;
         }
 
         public sealed class BadgeHitHandle
@@ -324,6 +328,18 @@ namespace LbpArchiveToolkit.Rendering
         private readonly List<DrawItem> _badgeDraws = [];
         private readonly List<BadgeHitHandle> _badgeHandles = [];
 
+        private readonly record struct BucketedDraw(DrawItem Item, bool CameraLocked);
+        private readonly List<BucketedDraw> _opaqueDraws = [];
+        private readonly List<BucketedDraw> _opaqueGlassDraws = [];
+        private readonly List<BucketedDraw> _transparentDraws = [];
+        private bool _hasGlassPass;
+        private bool _drawBucketsDirty = true;
+
+        private readonly ID3D11ShaderResourceView?[] _boundSrvs = new ID3D11ShaderResourceView?[15];
+        private readonly ID3D11SamplerState?[] _boundSamplers = new ID3D11SamplerState?[8];
+        private ID3D11RasterizerState? _boundRs;
+        private ID3D11BlendState? _boundBlend;
+
         private readonly List<GpuTexture> _ownedGlobeTextures = [];
         private readonly List<GpuTexture> _ownedMoonTextures = [];
         private readonly List<GpuTexture> _ownedDecorTextures = [];
@@ -393,6 +409,9 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
+        private readonly Dictionary<TextureCacheKey, GpuTexture> _sharedTexCache = new(new TextureCacheKeyComparer());
+        private readonly Dictionary<GpuTexture, (TextureCacheKey Key, int RefCount)> _texRefCounts = new();
+
         private GpuTexture? _stickerAtlasTex;
         private bool _stickerAtlasIsMultiTile;
         private readonly GpuMesh _atmoSphereMesh;
@@ -419,6 +438,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private void UpdateHasActiveAnimations()
         {
+            _drawBucketsDirty = true;
             _anyShadowReceivers =
                 AnyReceivesShadows(_globeDraws) ||
                 AnyReceivesShadows(_moonDraws) ||
@@ -937,6 +957,7 @@ namespace LbpArchiveToolkit.Rendering
             _ownedGlobeMeshes.Add(gpuMesh);
             var tex = CreateTextureFromBitmap(texture);
             _ownedGlobeTextures.Add(tex);
+            _drawBucketsDirty = true;
 
             _globeDraws.Add(new DrawItem
             {
@@ -975,6 +996,7 @@ namespace LbpArchiveToolkit.Rendering
             _ownedGlobeMeshes.Add(gpuMesh);
             var tex = CreateTextureFromBgra(bgraPixels, width, height);
             _ownedGlobeTextures.Add(tex);
+            _drawBucketsDirty = true;
 
             _globeDraws.Add(new DrawItem
             {
@@ -1013,8 +1035,7 @@ namespace LbpArchiveToolkit.Rendering
                       * Matrix4x4.CreateScale((float)scale);
 
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
-            AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f, editorColorArgb: editorColorArgb, meshCache: meshCache, texCache: texCache);
+            AddAssetDraws(asset, world, new Vector3(0.25f, 0.50f, 0.69f), _globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures, allowStickerOverlay: true, checkSeamlessTiling: true, surfaceSoftness: 0f, editorColorArgb: editorColorArgb, meshCache: meshCache);
             UpdateHasActiveAnimations();
         }
 
@@ -1041,8 +1062,7 @@ namespace LbpArchiveToolkit.Rendering
                       * Matrix4x4.CreateTranslation(_moonCenter);
 
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
-            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonMeshes, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb, meshCache: meshCache, texCache: texCache);
+            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonMeshes, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb, meshCache: meshCache);
             UpdateHasActiveAnimations();
         }
 
@@ -1061,7 +1081,6 @@ namespace LbpArchiveToolkit.Rendering
                 return;
             }
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
 
             if (earthAsset != null && showLayers)
             {
@@ -1076,7 +1095,7 @@ namespace LbpArchiveToolkit.Rendering
                     var decorMatrix = ToMat4(LbpCommonMeshes.BuildDecorationMatrix(d.Asset, d.Info.Offset, parentBonePose));
                     var world = decorMatrix * earthXform;
                     List<(GpuMesh, int[])>? sbTargets = d.Asset.SoftbodyData?.HasActiveSimulation == true ? [] : null;
-                    AddAssetDraws(d.Asset, world, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorMeshes, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets, meshCache: meshCache, texCache: texCache);
+                    AddAssetDraws(d.Asset, world, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorMeshes, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets, meshCache: meshCache);
                     if (sbTargets is { Count: > 0 } && d.Asset.SoftbodyData != null)
                         _softbodyBindings.Add(new SoftbodyBinding { Solver = new EarthSoftbodySolver(d.Asset.SoftbodyData, i * 1.37f), LocalWorld = world, Targets = sbTargets });
                 }
@@ -1102,7 +1121,7 @@ namespace LbpArchiveToolkit.Rendering
                         surfacePt, dir, right, up, d.Info.DecorationAngle, uniformScale: 1.0, reversed: d.Info.Reversed, localNegYOutward: true);
                     var localWorld = Matrix4x4.CreateScale((float)scale) * ToMat4(placement.Value);
                     List<(GpuMesh, int[])>? sbTargets = d.Asset.SoftbodyData?.HasActiveSimulation == true ? [] : null;
-                    AddAssetDraws(d.Asset, localWorld, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorMeshes, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets, meshCache: meshCache, texCache: texCache);
+                    AddAssetDraws(d.Asset, localWorld, new Vector3(0.78f, 0.82f, 0.88f), _decorDraws, _ownedDecorMeshes, _ownedDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, softbodyTargets: sbTargets, meshCache: meshCache);
                     if (sbTargets is { Count: > 0 } && d.Asset.SoftbodyData != null)
                         _softbodyBindings.Add(new SoftbodyBinding { Solver = new EarthSoftbodySolver(d.Asset.SoftbodyData, i * 1.37f), LocalWorld = localWorld, Targets = sbTargets });
                 }
@@ -1147,11 +1166,10 @@ namespace LbpArchiveToolkit.Rendering
             var norm = Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateScale(scale) * rot;
 
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            var texCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
             foreach (var asset in assets)
             {
                 var world = asset.WorldTransform.HasValue ? ToMat4(asset.WorldTransform.Value) * norm : norm;
-                AddAssetDraws(asset, world, new Vector3(0.16f, 0.19f, 0.28f), _backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures, allowStickerOverlay: false, meshCache: meshCache, texCache: texCache);
+                AddAssetDraws(asset, world, new Vector3(0.16f, 0.19f, 0.28f), _backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures, allowStickerOverlay: false, meshCache: meshCache);
             }
             UpdateHasActiveAnimations();
         }
@@ -1199,6 +1217,7 @@ namespace LbpArchiveToolkit.Rendering
                 IsUnlit = true,
                 IsTwoSided = false
             });
+            UpdateHasActiveAnimations();
         }
 
         public List<BadgeHitHandle> SetBadges(
@@ -1214,7 +1233,6 @@ namespace LbpArchiveToolkit.Rendering
             _badgeHandles.Clear();
 
             var assetMeshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            var assetTexCache = new Dictionary<TextureCacheKey, GpuTexture>(new TextureCacheKeyComparer());
             var texCache = new Dictionary<(ImageSource? Src, bool IsLocked, uint FallbackRgb), GpuTexture>();
             GpuTexture? GetIconTex(object? src, bool isLocked, System.Windows.Media.Color fallbackColor)
             {
@@ -1288,7 +1306,7 @@ namespace LbpArchiveToolkit.Rendering
                         var backingWorld = Matrix4x4.CreateTranslation(-(float)badgeAsset.BoundsCenter.X, -(float)badgeAsset.BoundsCenter.Y, -(float)badgeAsset.BoundsCenter.Z)
                                          * Matrix4x4.CreateScale((float)scale)
                                          * ToMat4(placement.Value);
-                        AddAssetDraws(badgeAsset, backingWorld, ToVec3(frameColor), _badgeDraws, _ownedBadgeMeshes, _ownedBadgeTextures, allowStickerOverlay: false, meshCache: assetMeshCache, texCache: assetTexCache);
+                        AddAssetDraws(badgeAsset, backingWorld, ToVec3(frameColor), _badgeDraws, _ownedBadgeMeshes, _ownedBadgeTextures, allowStickerOverlay: false, meshCache: assetMeshCache);
                     }
                 }
 
@@ -1379,7 +1397,7 @@ namespace LbpArchiveToolkit.Rendering
                 if (!stillUsed)
                 {
                     _ownedBadgeTextures.Remove(oldTex);
-                    oldTex.Dispose();
+                    ReleaseTexture(oldTex);
                 }
             }
         }
@@ -1759,6 +1777,14 @@ namespace LbpArchiveToolkit.Rendering
             _context.ClearRenderTargetView(_rtv, new Color4(0f, 0f, 0f, 0f));
             _context.ClearDepthStencilView(_dsv, DepthStencilClearFlags.Depth, 1.0f, 0);
 
+            if (_drawBucketsDirty)
+                RebuildDrawBuckets();
+
+            Array.Clear(_boundSrvs);
+            Array.Clear(_boundSamplers);
+            _boundRs = null;
+            _boundBlend = _blendAlpha;
+
             _context.IASetInputLayout(_mainLayout);
             _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             _context.VSSetShader(_mainVs);
@@ -1768,26 +1794,26 @@ namespace LbpArchiveToolkit.Rendering
             _context.VSSetConstantBuffer(1, _objectCb);
             _context.PSSetConstantBuffer(1, _objectCb);
             _context.PSSetSampler(0, _samplerWrap);
+            _boundSamplers[0] = _samplerWrap;
             _context.PSSetSampler(1, _samplerClamp);
-            _context.PSSetSampler(2, _stickerAtlasIsMultiTile ? _samplerSticker : _samplerStickerWrapU);
+            _boundSamplers[1] = _samplerClamp;
+            var stickerSamp = _stickerAtlasIsMultiTile ? _samplerSticker : _samplerStickerWrapU;
+            _context.PSSetSampler(2, stickerSamp);
+            _boundSamplers[2] = stickerSamp;
             _context.PSSetSampler(4, _samplerShadow);
-            _context.PSSetShaderResource(12, hasShadowMap ? _shadowSrv : null!);
+            _boundSamplers[4] = _samplerShadow;
+            var shadowSrv = hasShadowMap ? _shadowSrv : null;
+            _context.PSSetShaderResource(12, shadowSrv!);
+            _boundSrvs[12] = shadowSrv;
 
-            // Pass 1: Opaque non-glass geometry (front-to-back order for Early-Z / Hi-Z occlusion)
+            // Pass 1: Opaque non-glass geometry (pre-bucketed front-to-back for Early-Z / Hi-Z occlusion)
             _context.OMSetDepthStencilState(_dsOpaque);
             _context.OMSetBlendState(_blendAlpha);
 
-            DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
-            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueNonGlass);
+            DrawBucket(_opaqueDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
 
             // Capture opaque framebuffer (cbuf) before glass draws when any opaque/solid or transparent glass item is present.
-            bool hasGlassPass = HasGlass(_backdropDraws) || HasGlass(_moonDraws) ||
-                                HasGlass(_globeDraws) || HasGlass(_decorDraws) ||
-                                HasGlass(_polaroidDraws) || HasGlass(_badgeDraws);
+            bool hasGlassPass = _hasGlassPass;
             bool refractBound = false;
             if (hasGlassPass)
             {
@@ -1802,31 +1828,33 @@ namespace LbpArchiveToolkit.Rendering
                     _context.CopyResource(_refractColorTex, _msaaColorTex);
                 _context.OMSetRenderTargets(_rtv, _dsv);
                 _context.PSSetShaderResource(8, _refractSrv);
+                _boundSrvs[8] = _refractSrv;
                 refractBound = true;
             }
 
             // Pass 1b: Opaque / solid GLASS geometry (depth-write ON, samples resolved cbuf per brdf.cg).
-            // Keeps raised non-glass continents, polaroids, and badges properly occluding glass layers beneath them,
-            // while allowing glass earth layers and solid glass decorations to refract the real scene behind them.
-            if (hasGlassPass)
+            if (_opaqueGlassDraws.Count > 0)
             {
                 _context.OMSetDepthStencilState(_dsOpaque);
-                _context.OMSetBlendState(_blendAlpha);
-                DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
-                DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
-                DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
-                DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
-                DrawList(_polaroidDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
-                DrawList(_badgeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.OpaqueGlass, refractBound: refractBound);
+                if (!ReferenceEquals(_boundBlend, _blendAlpha))
+                {
+                    _context.OMSetBlendState(_blendAlpha);
+                    _boundBlend = _blendAlpha;
+                }
+                DrawBucket(_opaqueGlassDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: refractBound);
             }
 
             // Pass 2: Transparent geometry (depth read-only)
-            _context.OMSetDepthStencilState(_dsReadOnly);
-            DrawList(_backdropDraws, _cameraLockedBasis, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
-            DrawList(_moonDraws, _cameraLockedBasis, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
-            DrawList(_globeDraws, Matrix4x4.Identity, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
-            DrawList(_decorDraws, Matrix4x4.Identity, timeSeconds, RenderPass.Transparent, refractBound: refractBound);
-            _context.OMSetBlendState(_blendAlpha);
+            if (_transparentDraws.Count > 0)
+            {
+                _context.OMSetDepthStencilState(_dsReadOnly);
+                DrawBucket(_transparentDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: refractBound);
+            }
+            if (!ReferenceEquals(_boundBlend, _blendAlpha))
+            {
+                _context.OMSetBlendState(_blendAlpha);
+                _boundBlend = _blendAlpha;
+            }
 
             // Pass 3: 3D Fresnel atmospheric scattering glow shells (additive, back-face rendered)
             _context.IASetInputLayout(_atmoLayout);
@@ -1963,42 +1991,98 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private enum RenderPass
+        private void RebuildDrawBuckets()
         {
-            OpaqueNonGlass,
-            OpaqueGlass,
-            Transparent
-        }
+            _opaqueDraws.Clear();
+            _opaqueGlassDraws.Clear();
+            _transparentDraws.Clear();
+            bool anyGlass = false;
 
-        private static bool HasGlass(List<DrawItem> items)
-        {
-            for (int i = 0; i < items.Count; i++)
+            void AddOpaque(List<DrawItem> list, bool camLocked)
             {
-                if (items[i].IsGlass)
-                    return true;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var item = list[i];
+                    if (!item.IsTransparent && !item.IsGlass)
+                        _opaqueDraws.Add(new BucketedDraw(item, camLocked));
+                }
             }
-            return false;
+
+            void AddGlassAndTransparent(List<DrawItem> list, bool camLocked, bool includeTransparent)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var item = list[i];
+                    if (item.IsGlass) anyGlass = true;
+                    if (!item.IsTransparent && item.IsGlass)
+                        _opaqueGlassDraws.Add(new BucketedDraw(item, camLocked));
+                    else if (includeTransparent && item.IsTransparent)
+                        _transparentDraws.Add(new BucketedDraw(item, camLocked));
+                }
+            }
+
+            // Opaque non-glass: front-to-back across groups for Early-Z / Hi-Z occlusion
+            AddOpaque(_badgeDraws, false);
+            AddOpaque(_polaroidDraws, false);
+            AddOpaque(_decorDraws, false);
+            AddOpaque(_globeDraws, false);
+            AddOpaque(_moonDraws, true);
+            AddOpaque(_backdropDraws, true);
+
+            // Opaque glass & transparent: preserve back-to-front draw order
+            AddGlassAndTransparent(_backdropDraws, true, true);
+            AddGlassAndTransparent(_moonDraws, true, true);
+            AddGlassAndTransparent(_globeDraws, false, true);
+            AddGlassAndTransparent(_decorDraws, false, true);
+            AddGlassAndTransparent(_polaroidDraws, false, false);
+            AddGlassAndTransparent(_badgeDraws, false, false);
+
+            _hasGlassPass = anyGlass;
+            _drawBucketsDirty = false;
         }
 
-        private void DrawList(List<DrawItem> items, Matrix4x4 parentWorld, double timeSeconds, RenderPass pass, bool refractBound = false)
+        private void SetSrvIfChanged(int slot, ID3D11ShaderResourceView? srv)
         {
-            bool transparentPass = pass == RenderPass.Transparent;
+            if (ReferenceEquals(_boundSrvs[slot], srv)) return;
+            _boundSrvs[slot] = srv;
+            _context.PSSetShaderResource((uint)slot, srv!);
+        }
+
+        private void SetSamplerIfChanged(int slot, ID3D11SamplerState sampler)
+        {
+            if (ReferenceEquals(_boundSamplers[slot], sampler)) return;
+            _boundSamplers[slot] = sampler;
+            _context.PSSetSampler((uint)slot, sampler);
+        }
+
+        private void DrawBucket(List<BucketedDraw> bucket, Matrix4x4 cameraBasis, double timeSeconds, bool transparentPass, bool refractBound = false)
+        {
             uint stride = (uint)Marshal.SizeOf<Vertex>();
 
-            for (int i = 0; i < items.Count; i++)
+            for (int i = 0; i < bucket.Count; i++)
             {
-                var item = items[i];
-                bool matches = pass switch
-                {
-                    RenderPass.OpaqueNonGlass => !item.IsTransparent && !item.IsGlass,
-                    RenderPass.OpaqueGlass => !item.IsTransparent && item.IsGlass,
-                    _ => item.IsTransparent
-                };
-                if (!matches) continue;
+                var entry = bucket[i];
+                var item = entry.Item;
+                var parentWorld = entry.CameraLocked ? cameraBasis : Matrix4x4.Identity;
 
-                var world = item.LocalWorld * parentWorld;
-                Matrix4x4.Invert(world, out var invWorld);
-                var normalMatrix = Matrix4x4.Transpose(invWorld);
+                Matrix4x4 worldTranspose;
+                Matrix4x4 normalTranspose;
+                if (item.HasCachedMatrices && (!entry.CameraLocked || item.CachedParentWorld == parentWorld))
+                {
+                    worldTranspose = item.CachedWorldTranspose;
+                    normalTranspose = item.CachedNormalTranspose;
+                }
+                else
+                {
+                    var world = entry.CameraLocked ? item.LocalWorld * parentWorld : item.LocalWorld;
+                    Matrix4x4.Invert(world, out var invWorld);
+                    worldTranspose = Matrix4x4.Transpose(world);
+                    normalTranspose = invWorld; // Transpose(Transpose(invWorld)) == invWorld (HLSL column-major normal matrix)
+                    item.CachedParentWorld = parentWorld;
+                    item.CachedWorldTranspose = worldTranspose;
+                    item.CachedNormalTranspose = normalTranspose;
+                    item.HasCachedMatrices = true;
+                }
 
                 var baseCol = item.BaseColor;
                 var uvXform = item.UvTransform;
@@ -2110,8 +2194,8 @@ namespace LbpArchiveToolkit.Rendering
 
                 var cb = new ObjectConstants
                 {
-                    World = Matrix4x4.Transpose(world),
-                    NormalMatrix = Matrix4x4.Transpose(normalMatrix),
+                    World = worldTranspose,
+                    NormalMatrix = normalTranspose,
                     BaseColor = baseCol,
                     EmissiveColor = emissive,
                     UvTransform = uvXform,
@@ -2178,27 +2262,40 @@ namespace LbpArchiveToolkit.Rendering
                 WriteConstantBuffer(_objectCb, ref cb);
 
                 if (transparentPass)
-                    _context.OMSetBlendState((item.IsAdditive && !item.IsSmokyAdditive) ? _blendAdditive : _blendAlpha);
+                {
+                    var desiredBlend = (item.IsAdditive && !item.IsSmokyAdditive) ? _blendAdditive : _blendAlpha;
+                    if (!ReferenceEquals(_boundBlend, desiredBlend))
+                    {
+                        _boundBlend = desiredBlend;
+                        _context.OMSetBlendState(desiredBlend);
+                    }
+                }
 
-                _context.PSSetSampler(0, GetOrCreateSampler(item.AddressU, item.AddressV, item.SurfaceSoftness > 0.3f));
-                _context.PSSetSampler(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, item.SurfaceSoftness > 0.3f));
-                _context.PSSetSampler(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, item.SurfaceSoftness > 0.3f));
-                _context.PSSetSampler(6, GetOrCreateSampler(item.EmissiveMaskAddressU, item.EmissiveMaskAddressV, item.SurfaceSoftness > 0.3f));
-                _context.PSSetSampler(7, GetOrCreateSampler(item.Normal2AddressU, item.Normal2AddressV, item.SurfaceSoftness > 0.3f));
-                _context.RSSetState(item.IsTwoSided ? _rsNoCull : _rsBackCull);
-                _context.PSSetShaderResource(0, item.DiffuseTex?.Srv!);
-                _context.PSSetShaderResource(1, item.NormalTex?.Srv!);
-                _context.PSSetShaderResource(2, item.SpecularTex?.Srv!);
-                _context.PSSetShaderResource(3, bindSticker ? _stickerAtlasTex!.Srv : null!);
-                _context.PSSetShaderResource(4, item.OpacityTex?.Srv!);
-                _context.PSSetShaderResource(5, item.EmissiveTex?.Srv!);
-                _context.PSSetShaderResource(6, item.ReflectTex?.Srv!);
-                _context.PSSetShaderResource(7, item.Diffuse2Tex?.Srv!);
-                _context.PSSetShaderResource(9, item.LightmapTex?.Srv!);
-                _context.PSSetShaderResource(10, item.ToonRampTex?.Srv!);
-                _context.PSSetShaderResource(11, item.AnisoTex?.Srv!);
-                _context.PSSetShaderResource(13, item.EmissiveMaskTex?.Srv!);
-                _context.PSSetShaderResource(14, item.Normal2Tex?.Srv!);
+                bool softFilter = item.SurfaceSoftness > 0.3f;
+                SetSamplerIfChanged(0, GetOrCreateSampler(item.AddressU, item.AddressV, softFilter));
+                SetSamplerIfChanged(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, softFilter));
+                SetSamplerIfChanged(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, softFilter));
+                SetSamplerIfChanged(6, GetOrCreateSampler(item.EmissiveMaskAddressU, item.EmissiveMaskAddressV, softFilter));
+                SetSamplerIfChanged(7, GetOrCreateSampler(item.Normal2AddressU, item.Normal2AddressV, softFilter));
+                var desiredRs = item.IsTwoSided ? _rsNoCull : _rsBackCull;
+                if (!ReferenceEquals(_boundRs, desiredRs))
+                {
+                    _boundRs = desiredRs;
+                    _context.RSSetState(desiredRs);
+                }
+                SetSrvIfChanged(0, item.DiffuseTex?.Srv);
+                SetSrvIfChanged(1, item.NormalTex?.Srv);
+                SetSrvIfChanged(2, item.SpecularTex?.Srv);
+                SetSrvIfChanged(3, bindSticker ? _stickerAtlasTex!.Srv : null);
+                SetSrvIfChanged(4, item.OpacityTex?.Srv);
+                SetSrvIfChanged(5, item.EmissiveTex?.Srv);
+                SetSrvIfChanged(6, item.ReflectTex?.Srv);
+                SetSrvIfChanged(7, item.Diffuse2Tex?.Srv);
+                SetSrvIfChanged(9, item.LightmapTex?.Srv);
+                SetSrvIfChanged(10, item.ToonRampTex?.Srv);
+                SetSrvIfChanged(11, item.AnisoTex?.Srv);
+                SetSrvIfChanged(13, item.EmissiveMaskTex?.Srv);
+                SetSrvIfChanged(14, item.Normal2Tex?.Srv);
 
                 _context.IASetVertexBuffer(0, item.Mesh.VertexBuffer, stride);
                 _context.IASetIndexBuffer(item.Mesh.IndexBuffer, Format.R32_UInt, 0);
@@ -2346,19 +2443,44 @@ namespace LbpArchiveToolkit.Rendering
 
         private GpuTexture? GetOrCreateTextureFromBgra(
             DecodedStickerImage img,
-            Dictionary<TextureCacheKey, GpuTexture>? texCache,
-            List<GpuTexture> ownedTextures)
+            List<GpuTexture> ownedTextures,
+            HashSet<GpuTexture> groupTexSet)
         {
             if (img.Width <= 0 || img.Height <= 0 || img.BgraPixels == null || img.BgraPixels.Length < img.Width * img.Height * 4)
                 return null;
             var key = new TextureCacheKey(img.BgraPixels, img.Width, img.Height);
-            if (texCache != null && texCache.TryGetValue(key, out var cached))
+            if (_sharedTexCache.TryGetValue(key, out var cached))
+            {
+                if (groupTexSet.Add(cached))
+                {
+                    var rc = _texRefCounts[cached];
+                    _texRefCounts[cached] = (rc.Key, rc.RefCount + 1);
+                    ownedTextures.Add(cached);
+                }
                 return cached;
+            }
             var created = CreateTextureFromBgra(img.BgraPixels, img.Width, img.Height);
-            if (texCache != null)
-                texCache[key] = created;
+            _sharedTexCache[key] = created;
+            _texRefCounts[created] = (key, 1);
+            groupTexSet.Add(created);
             ownedTextures.Add(created);
             return created;
+        }
+
+        private void ReleaseTexture(GpuTexture tex)
+        {
+            if (_texRefCounts.TryGetValue(tex, out var entry))
+            {
+                int next = entry.RefCount - 1;
+                if (next > 0)
+                {
+                    _texRefCounts[tex] = (entry.Key, next);
+                    return;
+                }
+                _texRefCounts.Remove(tex);
+                _sharedTexCache.Remove(entry.Key);
+            }
+            tex.Dispose();
         }
 
         private void AddAssetDraws(
@@ -2376,11 +2498,11 @@ namespace LbpArchiveToolkit.Rendering
             bool hasShadow = true,
             byte castShadows = 0,
             List<(GpuMesh Mesh, int[] SrcIndices)>? softbodyTargets = null,
-            Dictionary<MeshCacheKey, GpuMesh>? meshCache = null,
-            Dictionary<TextureCacheKey, GpuTexture>? texCache = null)
+            Dictionary<MeshCacheKey, GpuMesh>? meshCache = null)
         {
+            var groupTexSet = new HashSet<GpuTexture>(ownedTextures);
             GpuTexture? lightmapTex = asset.LightmapTexture.HasValue
-                ? GetOrCreateTextureFromBgra(asset.LightmapTexture.Value, texCache, ownedTextures)
+                ? GetOrCreateTextureFromBgra(asset.LightmapTexture.Value, ownedTextures, groupTexSet)
                 : null;
 
             for (int primIdx = 0; primIdx < asset.Primitives.Count; primIdx++)
@@ -2439,7 +2561,7 @@ namespace LbpArchiveToolkit.Rendering
 
                     if (d2Img.HasValue)
                     {
-                        diff2Tex = GetOrCreateTextureFromBgra(d2Img.Value, texCache, ownedTextures);
+                        diff2Tex = GetOrCreateTextureFromBgra(d2Img.Value, ownedTextures, groupTexSet);
                         var d2Affine = md.SampleDiffuse2UvAffine(0.0, uvSx, uvSy);
                         if (d2Affine.HasUv)
                         {
@@ -2466,35 +2588,35 @@ namespace LbpArchiveToolkit.Rendering
                     {
                         useSeamless = HasHardTileSeam(dt.BgraPixels, dt.Width, dt.Height, addrU == TextureAddressMode.Wrap, addrV == TextureAddressMode.Wrap);
                     }
-                    diffTex = GetOrCreateTextureFromBgra(dt, texCache, ownedTextures);
+                    diffTex = GetOrCreateTextureFromBgra(dt, ownedTextures, groupTexSet);
                 }
 
                 GpuTexture? normTex = prim.NormalTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.NormalTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.NormalTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? norm2Tex = prim.Normal2Texture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.Normal2Texture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.Normal2Texture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? specTex = prim.SpecularTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.SpecularTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.SpecularTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? opTex = prim.OpacityTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.OpacityTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.OpacityTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? emTex = prim.EmissiveTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.EmissiveTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.EmissiveTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? emMaskTex = prim.EmissiveMaskTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.EmissiveMaskTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.EmissiveMaskTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? refTex = prim.ReflectTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.ReflectTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.ReflectTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? toonRampTex = prim.ToonRampTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.ToonRampTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.ToonRampTexture.Value, ownedTextures, groupTexSet)
                     : null;
                 GpuTexture? anisoTex = prim.AnisoTexture.HasValue
-                    ? GetOrCreateTextureFromBgra(prim.AnisoTexture.Value, texCache, ownedTextures)
+                    ? GetOrCreateTextureFromBgra(prim.AnisoTexture.Value, ownedTextures, groupTexSet)
                     : null;
 
                 // (uvSx, uvSy already computed above for diff2UvTransform)
@@ -3025,7 +3147,7 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private static void ClearList(
+        private void ClearList(
             List<DrawItem> draws,
             List<GpuMesh> ownedMeshes,
             List<GpuTexture> ownedTextures)
@@ -3042,9 +3164,10 @@ namespace LbpArchiveToolkit.Rendering
             foreach (var t in ownedTextures)
             {
                 if (seenTextures.Add(t))
-                    t.Dispose();
+                    ReleaseTexture(t);
             }
             ownedTextures.Clear();
+            _drawBucketsDirty = true;
         }
 
         private static Vector3 ToVec3(Point3D p) => new((float)p.X, (float)p.Y, (float)p.Z);

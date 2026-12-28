@@ -518,6 +518,43 @@ namespace LbpArchiveToolkit.Utils
                 ? DiffuseTextureSlot
                 : (DiffuseOutputBox >= 0 ? -1 : Array.FindIndex(Textures, t => t.HasValue));
 
+        private object? _cachedColorAnimList;
+        private int _cachedColorAnimCount = -1;
+        private MaterialParamAnim? _cachedFirstColorAnim;
+
+        private MaterialParamAnim? GetFirstColorAnimation()
+        {
+            var list = ColorAnimations;
+            if (ReferenceEquals(_cachedColorAnimList, list) && _cachedColorAnimCount == list.Count)
+                return _cachedFirstColorAnim;
+
+            MaterialParamAnim? found = null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].HasKeyframes)
+                {
+                    found = list[i];
+                    break;
+                }
+            }
+            _cachedColorAnimList = list;
+            _cachedColorAnimCount = list.Count;
+            _cachedFirstColorAnim = found;
+            return found;
+        }
+
+        private MaterialTextureBoxInfo? FindTextureBox(int slot, bool requireAnim)
+        {
+            var boxes = TextureBoxes;
+            for (int i = 0; i < boxes.Count; i++)
+            {
+                var b = boxes[i];
+                if (b.TextureUnit == slot && (!requireAnim || b.HasUvAnimation))
+                    return b;
+            }
+            return null;
+        }
+
         public MaterialTextureBoxInfo? PrimaryAnimatedTextureBox
         {
             get
@@ -525,17 +562,20 @@ namespace LbpArchiveToolkit.Utils
                 int slot = PrimaryTextureSlot;
                 if (slot >= 0)
                 {
-                    var match = TextureBoxes.FirstOrDefault(b => b.TextureUnit == slot && b.HasUvAnimation);
-                    if (match != null) return match;
-                    // Do not steal UV animations from unrelated ports (e.g. SELF_ILLUM fade_scroll.tex on launchshirt_to.gmat).
-                    return null;
+                    return FindTextureBox(slot, requireAnim: true);
                 }
-                return DiffuseOutputBox >= 0 ? null : TextureBoxes.FirstOrDefault(b => b.HasUvAnimation);
+                if (DiffuseOutputBox >= 0) return null;
+                var boxes = TextureBoxes;
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    if (boxes[i].HasUvAnimation) return boxes[i];
+                }
+                return null;
             }
         }
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
-        public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
+        public bool HasColorAnimation => GetFirstColorAnimation() != null;
         public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasNormal2UvAnimation || HasEmissiveUvAnimation || HasEmissiveMaskUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
@@ -583,7 +623,7 @@ namespace LbpArchiveToolkit.Utils
 
             bool hasColor = false;
             byte cr = 0, cg = 0, cb = 0;
-            var colorAnim = ColorAnimations.FirstOrDefault(a => a.HasKeyframes);
+            var colorAnim = GetFirstColorAnimation();
             if (colorAnim != null)
             {
                 var sampled = colorAnim.Sample(frame);
@@ -610,7 +650,7 @@ namespace LbpArchiveToolkit.Utils
 
             bool hasColor = false;
             byte cr = 0, cg = 0, cb = 0;
-            var colorAnim = ColorAnimations.FirstOrDefault(a => a.HasKeyframes);
+            var colorAnim = GetFirstColorAnimation();
             if (colorAnim != null)
             {
                 double fps = colorAnim.Keys.Length <= 3 ? 2.5 : 30.0;
