@@ -351,7 +351,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             get => field;
             set => SetProperty(ref field, value);
-        } = true;
+        } = false;
 
         public bool ShowPins
         {

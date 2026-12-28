@@ -58,6 +58,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = hasEmissiveMask (0..1)
                 float4 gEmissiveMaskUvTransform; // xy = scale, zw = offset (secondary SELF_ILLUM mask, e.g. cp_greenredstrip01 gradient_mask)
                 float4 gEmissiveMaskParams;      // xy = shear (m01, m10), z = emissiveMaskUvChannel (0 or 1), w = unused
+                float4 gNormal2UvTransform;      // xy = scale, zw = offset (secondary normal map, e.g. cp_proc_hazard_stripe_normal)
+                float4 gNormal2Params;           // xy = shear (m01, m10), z = normal2UvChannel (0 or 1), w = hasNormal2 (0..1)
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -74,6 +76,7 @@ namespace LbpArchiveToolkit.Rendering
             Texture2D gAnisoTex    : register(t11);
             Texture2D gShadowTex   : register(t12);
             Texture2D gEmissiveMaskTex : register(t13);
+            Texture2D gNormal2Tex      : register(t14);
 
             SamplerState gSamplerWrap    : register(s0);
             SamplerState gSamplerClamp   : register(s1);
@@ -82,6 +85,7 @@ namespace LbpArchiveToolkit.Rendering
             SamplerComparisonState gSamplerShadow : register(s4);
             SamplerState gSamplerEmissive : register(s5);
             SamplerState gSamplerEmissiveMask : register(s6);
+            SamplerState gSamplerNormal2 : register(s7);
 
             struct VSInput
             {
@@ -105,6 +109,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 UvNormLm   : TEXCOORD6; // xy = UvNormal, zw = Uv1 (lightmap)
                 float2 UvEmissive : TEXCOORD7;
                 float2 RawUv0     : TEXCOORD8;
+                float2 RawUvN2    : TEXCOORD9;
             };
 
             PSInput VS_Main(VSInput input)
@@ -141,6 +146,7 @@ namespace LbpArchiveToolkit.Rendering
                     baseUvEm.x * gEmissiveUvTransform.x + baseUvEm.y * gEmissiveParams.x + gEmissiveUvTransform.z,
                     baseUvEm.x * gEmissiveParams.y + baseUvEm.y * gEmissiveUvTransform.y + gEmissiveUvTransform.w);
                 o.RawUv0 = gEmissiveMaskParams.z > 0.5 ? input.Uv1 : input.Uv0;
+                o.RawUvN2 = gNormal2Params.z > 0.5 ? input.Uv1 : input.Uv0;
                 return o;
             }
 
@@ -360,7 +366,22 @@ namespace LbpArchiveToolkit.Rendering
                     float nZ = sqrt(saturate(1.0 - dot(nXY, nXY)));
                     float bumpMult = lerp(2.0, 1.15, softness);
                     float bumpScale = clamp(gMatParams.x * bumpMult, 0.0, 1.8);
-                    float3 mapN = float3(nXY * bumpScale, max(0.05, nZ));
+                    float3 mapN;
+                    if (gNormal2Params.w > 0.5)
+                    {
+                        float2 n2Uv = float2(
+                            input.RawUvN2.x * gNormal2UvTransform.x + input.RawUvN2.y * gNormal2Params.x + gNormal2UvTransform.z,
+                            input.RawUvN2.x * gNormal2Params.y + input.RawUvN2.y * gNormal2UvTransform.y + gNormal2UvTransform.w);
+                        float4 nSample2 = SampleTex(gNormal2Tex, gSamplerNormal2, n2Uv, seamless);
+                        float2 n2XY = float2(0.501953 - nSample2.a, nSample2.g - 0.501953) * 2.0;
+                        float n2Z = sqrt(saturate(1.0 - dot(n2XY, n2XY)));
+                        // Whiteout blend combines stripe relief and micro-grain without biasing flat (0.5, 0.5) normals.
+                        mapN = float3((nXY + n2XY) * bumpScale, max(0.05, nZ * n2Z));
+                    }
+                    else
+                    {
+                        mapN = float3(nXY * bumpScale, max(0.05, nZ));
+                    }
                     N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
                 }
 

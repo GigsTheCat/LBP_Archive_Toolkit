@@ -1273,6 +1273,118 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_HazardRotatedMultiply_UsesGpuDualUvDiffuseInsteadOfBrokenBake()
+    {
+        // Exact match to cp_proc_hazard.gmat (274486) on mangreek's ocean:
+        //   box[1]: tex0 (stripes), ch=0, st=1 (45° rotated matrix)
+        //   box[2]: tex1 (mesh/grime), ch=0, st=0 (scale 0.5, 0.5)
+        //   box[3]: MUL(box[1], box[2]) -> DIFFUSE
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+
+        I32(w, 0x2708); F32(w, 0.5f);
+        w.Add(0); w.Add(0); w.Add(1);
+        F32(w, 0.3f); F32(w, 1.0f); F32(w, 1.0f); F32(w, 0.01f);
+        for (int i = 0; i < 4; i++) I32(w, 0);
+        I32(w, 0);
+        I32(w, 0); w.Add(2); I32(w, 274487);
+        I32(w, 0); w.Add(2); I32(w, 274488);
+        for (int i = 2; i < 8; i++) { I32(w, 0); w.Add(0); }
+        I32(w, 0); I32(w, 0);
+
+        void WriteBox(int type, int subType, int[] prm)
+        {
+            I32(w, type); I32(w, 8);
+            for (int i = 0; i < 8; i++) I32(w, i < prm.Length ? prm[i] : 0);
+            ZeroBytes(w, 16);
+            I32(w, subType);
+            for (int a = 0; a < 2; a++) { ZeroBytes(w, 16); I32(w, 0); I32(w, 0); w.Add(0); }
+        }
+        static int F(float v) => BitConverter.SingleToInt32Bits(v);
+
+        I32(w, 4);
+        WriteBox(0, 0, []);
+        WriteBox(1, 1, [F(0.566f), F(-0.566f), F(0.500f), F(0.566f), 0, 0, F(0.566f), F(-0.066f)]);
+        WriteBox(1, 0, [F(0.500f), F(0.500f), F(0f), F(0f), 0, 1, 0, 0]);
+        WriteBox(10, 0, []);
+
+        I32(w, 3);
+        void Wire(int bf, int bt, byte pt) { I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5); }
+        Wire(1, 3, 0); Wire(2, 3, 1); Wire(3, 0, 0);
+
+        var mat = LbpMaterialData.TryParse(new LbpResourceContainer { ResourceMagic = "GMT", RevisionHead = 0x340, CompressionFlags = 0, Data = [.. w] });
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasDualUvDiffuseMultiply);
+        Assert.Equal(0, mat.DiffuseTextureSlot);
+        Assert.Equal(1, mat.Diffuse2TextureSlot);
+
+        var a1 = mat.SampleUvTransform(0.0, 1.0f, 1.0f);
+        Assert.Equal(0.566f, a1.ScaleX, 3);
+        Assert.Equal(-0.566f, a1.ShearXY, 3);
+        Assert.Equal(0.566f, a1.ShearYX, 3);
+        Assert.Equal(0.566f, a1.ScaleY, 3);
+
+        var a2 = mat.SampleDiffuse2UvAffine(0.0, 1.0f, 1.0f);
+        Assert.Equal(0.500f, a2.M00, 3);
+        Assert.Equal(0.000f, a2.M01, 3);
+        Assert.Equal(0.500f, a2.M11, 3);
+    }
+
+    [Fact]
+    public void LbpMaterialData_TryParse_ReadsDualNormalMultiplyGraph()
+    {
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+        static int F(float v) => BitConverter.SingleToInt32Bits(v);
+
+        I32(w, 0x2708); F32(w, 0.5f);
+        w.Add(0); w.Add(0); w.Add(1);
+        F32(w, 0.3f); F32(w, 1.0f); F32(w, 1.0f); F32(w, 0.01f);
+        for (int i = 0; i < 4; i++) I32(w, 0);
+        I32(w, 0);
+        // slot 0 = normal1 (274490), slot 1 = normal2 (274712)
+        I32(w, 0); w.Add(2); I32(w, 274490);
+        I32(w, 0); w.Add(2); I32(w, 274712);
+        for (int i = 2; i < 8; i++) { I32(w, 0); w.Add(0); }
+        I32(w, 0); I32(w, 0);
+
+        void WriteBox(int type, int subType, int[] prm)
+        {
+            I32(w, type); I32(w, 8);
+            for (int i = 0; i < 8; i++) I32(w, i < prm.Length ? prm[i] : 0);
+            ZeroBytes(w, 16);
+            I32(w, subType);
+            for (int a = 0; a < 2; a++) { ZeroBytes(w, 16); I32(w, 0); I32(w, 0); w.Add(0); }
+        }
+
+        I32(w, 4);
+        WriteBox(0, 0, []);
+        WriteBox(1, 1, [F(0.424f), F(-0.424f), F(0.500f), F(0.424f), 0, 0, F(0.424f), F(0.076f)]);
+        WriteBox(1, 0, [F(0.500f), F(0.500f), F(0f), F(0f), 0, 1, 0, 0]);
+        WriteBox(10, 0, []);
+
+        I32(w, 3);
+        void Wire(int bf, int bt, byte pt) { I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5); }
+        Wire(1, 3, 0); Wire(2, 3, 1); Wire(3, 0, 3); // BrdfPort.BUMP = 3
+
+        var mat = LbpMaterialData.TryParse(new LbpResourceContainer { ResourceMagic = "GMT", RevisionHead = 0x340, CompressionFlags = 0, Data = [.. w] });
+        Assert.NotNull(mat);
+        Assert.Equal(0, mat!.NormalTextureSlot);
+        Assert.Equal(1, mat.Normal2TextureSlot);
+        Assert.Equal(274490u, mat.NormalTextureRef!.Value.Guid);
+        Assert.Equal(274712u, mat.Normal2TextureRef!.Value.Guid);
+
+        var n2 = mat.SampleNormal2UvAffine(0.0, 1.0f, 1.0f);
+        Assert.True(n2.HasUv);
+        Assert.Equal(0.500f, n2.M00, 3);
+        Assert.Equal(0.500f, n2.M11, 3);
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_InitializesAndRendersProceduralGlobe()
     {
         Exception? threadError = null;

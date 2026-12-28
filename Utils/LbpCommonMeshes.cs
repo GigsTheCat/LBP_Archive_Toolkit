@@ -55,7 +55,8 @@ namespace LbpArchiveToolkit.Utils
             DecodedStickerImage? ToonRampTexture = null,
             DecodedStickerImage? AnisoTexture = null,
             DecodedStickerImage? EmissiveMaskTexture = null,
-            int[]? SourceVertexIndices = null);
+            int[]? SourceVertexIndices = null,
+            DecodedStickerImage? Normal2Texture = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -150,6 +151,7 @@ namespace LbpArchiveToolkit.Utils
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
                 DecodedStickerImage? normalTex = null;
+                DecodedStickerImage? normal2Tex = null;
                 DecodedStickerImage? opacityTex = null;
                 DecodedStickerImage? emissiveTex = null;
                 DecodedStickerImage? reflectTex = null;
@@ -181,6 +183,7 @@ namespace LbpArchiveToolkit.Utils
                     diffuseTex = await FetchDecodedTextureAsync(texRef, null, null, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     specularTex = await FetchDecodedTextureAsync(matData?.SpecularTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     normalTex = await FetchDecodedTextureAsync(matData?.NormalTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    normal2Tex = await FetchDecodedTextureAsync(matData?.Normal2TextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     opacityTex = await FetchDecodedTextureAsync(matData?.OpacityTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     emissiveTex = await FetchDecodedTextureAsync(matData?.EmissiveTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
@@ -253,6 +256,7 @@ namespace LbpArchiveToolkit.Utils
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
                 DecodedStickerImage? normalTex = null;
+                DecodedStickerImage? normal2Tex = null;
                 DecodedStickerImage? opacityTex = null;
                 DecodedStickerImage? emissiveTex = null;
                 DecodedStickerImage? reflectTex = null;
@@ -308,6 +312,7 @@ namespace LbpArchiveToolkit.Utils
                     diffuseTex = await FetchDecodedTextureAsync(texRef, null, null, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     specularTex = await FetchDecodedTextureAsync(matData?.SpecularTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     normalTex = await FetchDecodedTextureAsync(matData?.NormalTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
+                    normal2Tex = await FetchDecodedTextureAsync(matData?.Normal2TextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     opacityTex = await FetchDecodedTextureAsync(matData?.OpacityTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     emissiveTex = await FetchDecodedTextureAsync(matData?.EmissiveTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
                     reflectTex = await FetchDecodedTextureAsync(matData?.ReflectTextureRef, texRef, diffuseTex, client, preferredGame, textureMemo, token).ConfigureAwait(false);
@@ -330,7 +335,7 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex, sourceVertexIndices));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex, sourceVertexIndices, normal2Tex));
             }
 
             if (loadedPrimitives.Count == 0) return null;

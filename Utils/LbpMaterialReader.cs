@@ -291,6 +291,7 @@ namespace LbpArchiveToolkit.Utils
         public int OpacityTextureSlot { get; init; } = -1;
         public int SpecularTextureSlot { get; init; } = -1;
         public int NormalTextureSlot { get; init; } = -1;
+        public int Normal2TextureSlot { get; init; } = -1;
         public int SelfIlluminationTextureSlot { get; init; } = -1;
         public int SelfIlluminationMaskTextureSlot { get; init; } = -1;
         public int ReflectTextureSlot { get; init; } = -1;
@@ -380,6 +381,17 @@ namespace LbpArchiveToolkit.Utils
         public LbpTextureWrap NormalWrapS => NormalTextureSlot >= 0 ? GetWrapS(NormalTextureSlot) : PrimaryWrapS;
         public LbpTextureWrap NormalWrapT => NormalTextureSlot >= 0 ? GetWrapT(NormalTextureSlot) : PrimaryWrapT;
 
+        public MaterialTextureBoxInfo? Normal2TextureBox =>
+            Normal2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot) : null;
+
+        public MaterialTextureBoxInfo? Normal2AnimatedTextureBox =>
+            Normal2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot && b.HasUvAnimation) : null;
+
+        public bool HasNormal2UvAnimation => Normal2AnimatedTextureBox != null;
+
+        public LbpTextureWrap Normal2WrapS => Normal2TextureSlot >= 0 ? GetWrapS(Normal2TextureSlot) : NormalWrapS;
+        public LbpTextureWrap Normal2WrapT => Normal2TextureSlot >= 0 ? GetWrapT(Normal2TextureSlot) : NormalWrapT;
+
         public MaterialTextureBoxInfo? SpecularTextureBox =>
             SpecularTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SpecularTextureSlot) : null;
 
@@ -436,6 +448,11 @@ namespace LbpArchiveToolkit.Utils
         public LbpResourceRef? NormalTextureRef =>
             NormalTextureSlot >= 0 && NormalTextureSlot < Textures.Length
                 ? Textures[NormalTextureSlot]
+                : null;
+
+        public LbpResourceRef? Normal2TextureRef =>
+            Normal2TextureSlot >= 0 && Normal2TextureSlot < Textures.Length
+                ? Textures[Normal2TextureSlot]
                 : null;
 
         public LbpResourceRef? OpacityTextureRef =>
@@ -519,7 +536,7 @@ namespace LbpArchiveToolkit.Utils
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasEmissiveUvAnimation || HasEmissiveMaskUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
+        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasNormal2UvAnimation || HasEmissiveUvAnimation || HasEmissiveMaskUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -675,6 +692,16 @@ namespace LbpArchiveToolkit.Utils
         public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleNormalUvTransform(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
             ToScaleOffsetTuple(SampleNormalUvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
+
+        public MaterialUvAffine SampleNormal2UvAffine(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
+        {
+            var norm2Box = Normal2AnimatedTextureBox ?? Normal2TextureBox;
+            if (norm2Box != null)
+                return SampleBoxUvAffine(norm2Box, Normal2WrapS, Normal2WrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+
+            return new MaterialUvAffine(false, overrideUvScaleX, 0f, 0f, 0f, overrideUvScaleY, 0f);
+        }
 
         public MaterialUvAffine SampleSpecularUvAffine(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
@@ -1344,6 +1371,7 @@ namespace LbpArchiveToolkit.Utils
                 int opacityTextureSlot = -1;
                 int specularTextureSlot = -1;
                 int normalTextureSlot = -1;
+                int normal2TextureSlot = -1;
                 int selfIlluminationTextureSlot = -1;
                 int selfIlluminationMaskTextureSlot = -1;
                 int reflectTextureSlot = -1;
@@ -1842,6 +1870,19 @@ namespace LbpArchiveToolkit.Utils
                                         hasBumpPort = true;
                                         if (normalTextureSlot < 0)
                                             normalTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        if (normal2TextureSlot < 0 && normalTextureSlot >= 0)
+                                        {
+                                            var normUnits = new List<int>();
+                                            CollectUpstreamTextureUnits(boxFrom, normUnits);
+                                            foreach (int u in normUnits)
+                                            {
+                                                if (u != normalTextureSlot)
+                                                {
+                                                    normal2TextureSlot = u;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         break;
                                     case BrdfPortSelfIllumination:
                                         hasSelfIlluminationPort = true;
@@ -2061,10 +2102,29 @@ namespace LbpArchiveToolkit.Utils
                                         int u1 = boxTexUnits[b1];
                                         int c0 = parsedNodes[b0].Params.Length > 4 ? parsedNodes[b0].Params[4] : 0;
                                         int c1 = parsedNodes[b1].Params.Length > 4 ? parsedNodes[b1].Params[4] : 0;
+                                        static bool HasDistinctUvTransform(MaterialGraphNode a, MaterialGraphNode b)
+                                        {
+                                            if (a.SubType != b.SubType) return true;
+                                            int[] pa = a.Params, pb = b.Params;
+                                            int[] idxs = a.SubType == 0 ? [0, 1, 2, 3] : [0, 1, 2, 3, 6, 7];
+                                            foreach (int k in idxs)
+                                            {
+                                                float fa = k < pa.Length ? BitConverter.Int32BitsToSingle(pa[k]) : 0f;
+                                                float fb = k < pb.Length ? BitConverter.Int32BitsToSingle(pb[k]) : 0f;
+                                                if (Math.Abs(fa - fb) > 1e-4f) return true;
+                                            }
+                                            return false;
+                                        }
+
                                         bool distinctUv = c0 != c1 && (!parsedNodes[b0].HasAnimation || !parsedNodes[b1].HasAnimation);
                                         bool dualSampleSameTex = u0 == u1 && c0 == c1;
                                         bool dualAnimated = parsedNodes[b0].HasAnimation && parsedNodes[b1].HasAnimation;
-                                        if (distinctUv || dualSampleSameTex || dualAnimated)
+                                        // Materials like cp_proc_hazard.gmat multiply a 45°-rotated stripe tile (st=1)
+                                        // by an unrotated grime/mesh tile (st=0). Baking them into a single 1x1 UV
+                                        // square creates aperiodic seams and triggers ghosted seamless blending; keep
+                                        // both on the GPU so each texture applies its exact 2x3 affine UV transform.
+                                        bool distinctUvTransform = HasDistinctUvTransform(parsedNodes[b0], parsedNodes[b1]);
+                                        if (distinctUv || dualSampleSameTex || dualAnimated || distinctUvTransform)
                                         {
                                             hasDualUvDiffuseMultiply = true;
                                             // Keep the animated box on slot 0 (DiffuseTex) so UV scrolling updates it,
@@ -2167,6 +2227,7 @@ namespace LbpArchiveToolkit.Utils
                     OpacityTextureSlot = opacityTextureSlot,
                     SpecularTextureSlot = specularTextureSlot,
                     NormalTextureSlot = normalTextureSlot,
+                    Normal2TextureSlot = normal2TextureSlot,
                     SelfIlluminationTextureSlot = selfIlluminationTextureSlot,
                     SelfIlluminationMaskTextureSlot = selfIlluminationMaskTextureSlot,
                     ReflectTextureSlot = reflectTextureSlot,
