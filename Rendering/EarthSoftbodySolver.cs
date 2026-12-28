@@ -28,8 +28,13 @@ namespace LbpArchiveToolkit.Rendering
         private float _velA;
         private float _velB;
         private double _lastTime = double.NaN;
+        private bool _hasLocalGrav;
+        private Vector3 _localGrav;
+        private Quaternion _currentRot = Quaternion.Identity;
 
         public Vector3[] Positions => _pos;
+        public float[] BendWeights => _bendWeight;
+        public Quaternion Rotation => _currentRot;
 
         public EarthSoftbodySolver(LbpSoftbodyData data, float phaseSeed = 0f)
         {
@@ -109,27 +114,29 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        public void Step(double timeSeconds, Matrix4x4 localWorld)
+        public bool Step(double timeSeconds, Matrix4x4 localWorld)
         {
             if (double.IsNaN(_lastTime))
             {
                 _lastTime = timeSeconds;
-                return;
+                return false;
             }
 
             double rawDt = timeSeconds - _lastTime;
             _lastTime = timeSeconds;
-            if (rawDt <= 0.0001 || rawDt > 0.25) return;
+            if (rawDt <= 0.0001 || rawDt > 0.25) return false;
 
             float dt = (float)Math.Clamp(rawDt, 1.0 / 240.0, 1.0 / 30.0);
 
-            // Project world gravity (-Y) + gentle breeze onto the two swing axes in local space.
-            Matrix4x4.Invert(localWorld, out var invWorld);
-            var localGrav = Vector3.TransformNormal(new Vector3(0f, -1f, 0f), invWorld);
-            if (localGrav.LengthSquared() > 1e-8f)
-                localGrav = Vector3.Normalize(localGrav);
-            else
-                localGrav = new Vector3(0f, -1f, 0f);
+            // Cache local gravity vector once (localWorld is immutable for the binding's lifetime).
+            if (!_hasLocalGrav)
+            {
+                Matrix4x4.Invert(localWorld, out var invWorld);
+                var g = Vector3.TransformNormal(new Vector3(0f, -1f, 0f), invWorld);
+                _localGrav = g.LengthSquared() > 1e-8f ? Vector3.Normalize(g) : new Vector3(0f, -1f, 0f);
+                _hasLocalGrav = true;
+            }
+            var localGrav = _localGrav;
 
             float worldSwayA = MathF.Sin((float)(timeSeconds * 1.15 + _phaseSeed)) * 0.19f +
                                MathF.Sin((float)(timeSeconds * 2.10 + _phaseSeed * 1.6)) * 0.05f;
@@ -153,6 +160,7 @@ namespace LbpArchiveToolkit.Rendering
             var fullRot =
                 Quaternion.CreateFromAxisAngle(_tangentB, _angleA) *
                 Quaternion.CreateFromAxisAngle(_tangentA, -_angleB);
+            _currentRot = fullRot;
 
             int n = _pos.Length;
             for (int i = 0; i < n; i++)
@@ -168,6 +176,7 @@ namespace LbpArchiveToolkit.Rendering
                 var q = w >= 0.999f ? fullRot : Quaternion.Slerp(Quaternion.Identity, fullRot, w);
                 _pos[i] = _pivot + Vector3.Transform(rel, q);
             }
+            return true;
         }
     }
 }

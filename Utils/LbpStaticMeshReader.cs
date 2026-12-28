@@ -135,13 +135,19 @@ namespace LbpArchiveToolkit.Utils
             }
         }
 
-        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, bool useUv1 = false)
+        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, bool useUv1 = false) =>
+            BuildWpfMesh(prim, out _, useUv1);
+
+        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, out Point[]? uv1Uvs, bool useUv1 = false)
         {
+            uv1Uvs = null;
             int start = Math.Clamp(prim.IndexStart, 0, RawIndices.Length);
             int count = Math.Clamp(prim.NumIndices, 0, RawIndices.Length - start);
             if (count < 3) return null;
 
-            var uvSource = useUv1 && Uv1.Length == NumVerts ? Uv1 : Uv0;
+            bool hasUv1 = Uv1.Length == NumVerts;
+            var uvSource = useUv1 && hasUv1 ? Uv1 : Uv0;
+            var uv1List = !useUv1 && hasUv1 ? new List<Point>() : null;
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -167,6 +173,7 @@ namespace LbpArchiveToolkit.Utils
                     mesh.Positions.Add(Positions[srcIdx]);
                     mesh.Normals.Add(Normals[srcIdx]);
                     mesh.TextureCoordinates.Add(uvSource[srcIdx]);
+                    uv1List?.Add(Uv1[srcIdx]);
                 }
                 return dstIdx;
             }
@@ -217,6 +224,8 @@ namespace LbpArchiveToolkit.Utils
 
             if (mesh.TriangleIndices.Count < 3) return null;
             mesh.Freeze();
+            if (uv1List != null)
+                uv1Uvs = [.. uv1List];
             return mesh;
         }
 

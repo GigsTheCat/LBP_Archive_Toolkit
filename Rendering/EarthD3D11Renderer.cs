@@ -129,6 +129,7 @@ namespace LbpArchiveToolkit.Rendering
             public required int[] CpuIndices { get; init; }
             public Vector3 BoundsCenter { get; init; }
             public float BoundsRadius { get; init; }
+            public Vector3[]? RestNormals { get; init; }
             public Vertex[]? CpuVertices { get; init; }
             public bool IsDynamic { get; init; }
 
@@ -256,12 +257,16 @@ namespace LbpArchiveToolkit.Rendering
         private static readonly object s_shaderCompileLock = new();
         private static byte[]? s_mainVsBytes;
         private static byte[]? s_mainPsBytes;
+        private static byte[]? s_unlitPsBytes;
+        private static byte[]? s_additivePsBytes;
         private static byte[]? s_atmoVsBytes;
         private static byte[]? s_atmoPsBytes;
         private static byte[]? s_shadowVsBytes;
 
         private readonly ID3D11VertexShader _mainVs;
         private readonly ID3D11PixelShader _mainPs;
+        private readonly ID3D11PixelShader _unlitPs;
+        private readonly ID3D11PixelShader _additivePs;
         private readonly ID3D11InputLayout _mainLayout;
 
         private readonly ID3D11VertexShader _atmoVs;
@@ -339,6 +344,7 @@ namespace LbpArchiveToolkit.Rendering
         private readonly ID3D11SamplerState?[] _boundSamplers = new ID3D11SamplerState?[8];
         private ID3D11RasterizerState? _boundRs;
         private ID3D11BlendState? _boundBlend;
+        private ID3D11PixelShader? _boundPs;
 
         private readonly List<GpuTexture> _ownedGlobeTextures = [];
         private readonly List<GpuTexture> _ownedMoonTextures = [];
@@ -360,8 +366,10 @@ namespace LbpArchiveToolkit.Rendering
         private readonly record struct MeshCacheKey(
             MeshGeometry3D Geometry,
             MeshGeometry3D? DecalGeometry,
+            System.Windows.Point[]? DecalUvs,
             System.Windows.Rect? DecalUvBounds,
             MeshGeometry3D? Uv1Geometry,
+            System.Windows.Point[]? Uv1Uvs,
             Vector3D[]? PackedTangents);
 
         private sealed class MeshCacheKeyComparer : IEqualityComparer<MeshCacheKey>
@@ -369,8 +377,10 @@ namespace LbpArchiveToolkit.Rendering
             public bool Equals(MeshCacheKey x, MeshCacheKey y) =>
                 ReferenceEquals(x.Geometry, y.Geometry) &&
                 ReferenceEquals(x.DecalGeometry, y.DecalGeometry) &&
+                ReferenceEquals(x.DecalUvs, y.DecalUvs) &&
                 x.DecalUvBounds.Equals(y.DecalUvBounds) &&
                 ReferenceEquals(x.Uv1Geometry, y.Uv1Geometry) &&
+                ReferenceEquals(x.Uv1Uvs, y.Uv1Uvs) &&
                 ReferenceEquals(x.PackedTangents, y.PackedTangents);
 
             public int GetHashCode(MeshCacheKey key)
@@ -379,8 +389,10 @@ namespace LbpArchiveToolkit.Rendering
                 {
                     int hash = key.Geometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Geometry);
                     hash = (hash * 397) ^ (key.DecalGeometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.DecalGeometry));
+                    hash = (hash * 397) ^ (key.DecalUvs == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.DecalUvs));
                     hash = (hash * 397) ^ key.DecalUvBounds.GetHashCode();
                     hash = (hash * 397) ^ (key.Uv1Geometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Uv1Geometry));
+                    hash = (hash * 397) ^ (key.Uv1Uvs == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Uv1Uvs));
                     hash = (hash * 397) ^ (key.PackedTangents == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.PackedTangents));
                     return hash;
                 }
@@ -537,6 +549,8 @@ namespace LbpArchiveToolkit.Rendering
             // Create main shaders
             _mainVs = _device.CreateVertexShader(s_mainVsBytes!);
             _mainPs = _device.CreatePixelShader(s_mainPsBytes!);
+            _unlitPs = _device.CreatePixelShader(s_unlitPsBytes!);
+            _additivePs = _device.CreatePixelShader(s_additivePsBytes!);
 
             var mainElements = new[]
             {
@@ -839,6 +853,7 @@ namespace LbpArchiveToolkit.Rendering
         private static void EnsureShadersCompiled()
         {
             if (s_mainVsBytes != null && s_mainPsBytes != null &&
+                s_unlitPsBytes != null && s_additivePsBytes != null &&
                 s_atmoVsBytes != null && s_atmoPsBytes != null &&
                 s_shadowVsBytes != null)
             {
@@ -849,6 +864,8 @@ namespace LbpArchiveToolkit.Rendering
             {
                 s_mainVsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "VS_Main", "EarthMain.hlsl", "vs_5_0").ToArray();
                 s_mainPsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "PS_Main", "EarthMain.hlsl", "ps_5_0").ToArray();
+                s_unlitPsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "PS_Unlit", "EarthMain.hlsl", "ps_5_0").ToArray();
+                s_additivePsBytes ??= Compiler.Compile(EarthShaders.MainHlsl, "PS_Additive", "EarthMain.hlsl", "ps_5_0").ToArray();
                 s_atmoVsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "VS_Atmo", "EarthAtmo.hlsl", "vs_5_0").ToArray();
                 s_atmoPsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "PS_Atmo", "EarthAtmo.hlsl", "ps_5_0").ToArray();
                 s_shadowVsBytes ??= Compiler.Compile(EarthShaders.ShadowHlsl, "VS_Shadow", "EarthShadow.hlsl", "vs_5_0").ToArray();
@@ -1704,8 +1721,7 @@ namespace LbpArchiveToolkit.Rendering
             bool softbodyUpdated = false;
             if (_softbodyBindings.Count > 0)
             {
-                UpdateSoftbodyMeshes(timeSeconds);
-                softbodyUpdated = true;
+                softbodyUpdated = UpdateSoftbodyMeshes(timeSeconds);
             }
 
             // Pass 0: Directional shadow map (globe + shadow-casting decorations).
@@ -1784,6 +1800,7 @@ namespace LbpArchiveToolkit.Rendering
             Array.Clear(_boundSamplers);
             _boundRs = null;
             _boundBlend = _blendAlpha;
+            _boundPs = _mainPs;
 
             _context.IASetInputLayout(_mainLayout);
             _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
@@ -1925,13 +1942,18 @@ namespace LbpArchiveToolkit.Rendering
             _context.DrawIndexed((uint)_atmoSphereMesh.IndexCount, 0, 0);
         }
 
-        private unsafe void UpdateSoftbodyMeshes(double timeSeconds)
+        private unsafe bool UpdateSoftbodyMeshes(double timeSeconds)
         {
+            bool anyUpdated = false;
             for (int b = 0; b < _softbodyBindings.Count; b++)
             {
                 var binding = _softbodyBindings[b];
-                binding.Solver.Step(timeSeconds, binding.LocalWorld);
+                if (!binding.Solver.Step(timeSeconds, binding.LocalWorld))
+                    continue;
+                anyUpdated = true;
                 var simPos = binding.Solver.Positions;
+                var bendWeights = binding.Solver.BendWeights;
+                var fullRot = binding.Solver.Rotation;
 
                 for (int t = 0; t < binding.Targets.Count; t++)
                 {
@@ -1939,6 +1961,7 @@ namespace LbpArchiveToolkit.Rendering
                     if (!mesh.IsDynamic || mesh.CpuVertices == null) continue;
 
                     var verts = mesh.CpuVertices;
+                    var restNormals = mesh.RestNormals;
                     int count = Math.Min(verts.Length, srcIndices.Length);
                     for (int i = 0; i < count; i++)
                     {
@@ -1948,10 +1971,21 @@ namespace LbpArchiveToolkit.Rendering
                             var p = simPos[si];
                             verts[i].Position = p;
                             mesh.CpuPositions[i] = p;
+                            if (restNormals != null && (uint)si < (uint)bendWeights.Length)
+                            {
+                                float w = bendWeights[si];
+                                if (w <= 0f)
+                                    verts[i].Normal = restNormals[i];
+                                else if (w >= 0.999f)
+                                    verts[i].Normal = Vector3.Transform(restNormals[i], fullRot);
+                                else
+                                    verts[i].Normal = Vector3.Transform(restNormals[i], System.Numerics.Quaternion.Slerp(System.Numerics.Quaternion.Identity, fullRot, w));
+                            }
                         }
                     }
 
-                    ComputeFallbackNormals(verts, mesh.CpuIndices);
+                    if (restNormals == null)
+                        ComputeFallbackNormals(verts, mesh.CpuIndices);
 
                     var mapped = _context.Map(mesh.VertexBuffer, MapMode.WriteDiscard);
                     try
@@ -1968,6 +2002,7 @@ namespace LbpArchiveToolkit.Rendering
                     }
                 }
             }
+            return anyUpdated;
         }
 
         private void DrawShadowList(List<DrawItem> items, Matrix4x4 shadowViewProj)
@@ -2271,12 +2306,26 @@ namespace LbpArchiveToolkit.Rendering
                     }
                 }
 
+                bool useAdditiveShader = item.IsAdditive && !item.IsAlphaClip;
+                bool useUnlitShader = item.IsUnlit && !item.IsAdditive && !item.IsAlphaClip;
+                var desiredPs = useAdditiveShader ? _additivePs : (useUnlitShader ? _unlitPs : _mainPs);
+                if (!ReferenceEquals(_boundPs, desiredPs))
+                {
+                    _boundPs = desiredPs;
+                    _context.PSSetShader(desiredPs);
+                }
+
                 bool softFilter = item.SurfaceSoftness > 0.3f;
                 SetSamplerIfChanged(0, GetOrCreateSampler(item.AddressU, item.AddressV, softFilter));
-                SetSamplerIfChanged(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, softFilter));
-                SetSamplerIfChanged(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, softFilter));
-                SetSamplerIfChanged(6, GetOrCreateSampler(item.EmissiveMaskAddressU, item.EmissiveMaskAddressV, softFilter));
-                SetSamplerIfChanged(7, GetOrCreateSampler(item.Normal2AddressU, item.Normal2AddressV, softFilter));
+                if (!useUnlitShader || item.OpacityTex != null)
+                    SetSamplerIfChanged(3, GetOrCreateSampler(item.OpacityAddressU, item.OpacityAddressV, softFilter));
+                if (!useUnlitShader)
+                {
+                    SetSamplerIfChanged(5, GetOrCreateSampler(item.EmissiveAddressU, item.EmissiveAddressV, softFilter));
+                    SetSamplerIfChanged(6, GetOrCreateSampler(item.EmissiveMaskAddressU, item.EmissiveMaskAddressV, softFilter));
+                    if (!useUnlitShader && !useAdditiveShader)
+                        SetSamplerIfChanged(7, GetOrCreateSampler(item.Normal2AddressU, item.Normal2AddressV, softFilter));
+                }
                 var desiredRs = item.IsTwoSided ? _rsNoCull : _rsBackCull;
                 if (!ReferenceEquals(_boundRs, desiredRs))
                 {
@@ -2284,18 +2333,24 @@ namespace LbpArchiveToolkit.Rendering
                     _context.RSSetState(desiredRs);
                 }
                 SetSrvIfChanged(0, item.DiffuseTex?.Srv);
-                SetSrvIfChanged(1, item.NormalTex?.Srv);
-                SetSrvIfChanged(2, item.SpecularTex?.Srv);
-                SetSrvIfChanged(3, bindSticker ? _stickerAtlasTex!.Srv : null);
                 SetSrvIfChanged(4, item.OpacityTex?.Srv);
-                SetSrvIfChanged(5, item.EmissiveTex?.Srv);
-                SetSrvIfChanged(6, item.ReflectTex?.Srv);
                 SetSrvIfChanged(7, item.Diffuse2Tex?.Srv);
-                SetSrvIfChanged(9, item.LightmapTex?.Srv);
-                SetSrvIfChanged(10, item.ToonRampTex?.Srv);
-                SetSrvIfChanged(11, item.AnisoTex?.Srv);
-                SetSrvIfChanged(13, item.EmissiveMaskTex?.Srv);
-                SetSrvIfChanged(14, item.Normal2Tex?.Srv);
+                if (!useUnlitShader)
+                {
+                    SetSrvIfChanged(5, item.EmissiveTex?.Srv);
+                    SetSrvIfChanged(13, item.EmissiveMaskTex?.Srv);
+                    if (!useAdditiveShader)
+                    {
+                        SetSrvIfChanged(1, item.NormalTex?.Srv);
+                        SetSrvIfChanged(2, item.SpecularTex?.Srv);
+                        SetSrvIfChanged(3, bindSticker ? _stickerAtlasTex!.Srv : null);
+                        SetSrvIfChanged(6, item.ReflectTex?.Srv);
+                        SetSrvIfChanged(9, item.LightmapTex?.Srv);
+                        SetSrvIfChanged(10, item.ToonRampTex?.Srv);
+                        SetSrvIfChanged(11, item.AnisoTex?.Srv);
+                        SetSrvIfChanged(14, item.Normal2Tex?.Srv);
+                    }
+                }
 
                 _context.IASetVertexBuffer(0, item.Mesh.VertexBuffer, stride);
                 _context.IASetIndexBuffer(item.Mesh.IndexBuffer, Format.R32_UInt, 0);
@@ -2431,10 +2486,10 @@ namespace LbpArchiveToolkit.Rendering
             List<GpuMesh> ownedMeshes,
             bool keepCpuGeometry = false)
         {
-            var key = new MeshCacheKey(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents);
+            var key = new MeshCacheKey(prim.Geometry, prim.DecalGeometry, prim.DecalUvs, decalBounds, prim.Uv1Geometry, prim.Uv1Uvs, prim.PackedTangents);
             if (meshCache != null && meshCache.TryGetValue(key, out var cached))
                 return cached;
-            var created = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false, keepCpuGeometry: keepCpuGeometry);
+            var created = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false, keepCpuGeometry: keepCpuGeometry, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
             if (meshCache != null)
                 meshCache[key] = created;
             ownedMeshes.Add(created);
@@ -2513,7 +2568,7 @@ namespace LbpArchiveToolkit.Rendering
                 GpuMesh gpuMesh;
                 if (isDynamicSoftbody)
                 {
-                    gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true, keepCpuGeometry: true);
+                    gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true, keepCpuGeometry: true, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
                     ownedMeshes.Add(gpuMesh);
                     softbodyTargets!.Add((gpuMesh, prim.SourceVertexIndices!));
                 }
@@ -2903,11 +2958,15 @@ namespace LbpArchiveToolkit.Rendering
             MeshGeometry3D? uv1Geom = null,
             Vector3D[]? packedTangents = null,
             bool isDynamic = false,
-            bool keepCpuGeometry = false)
+            bool keepCpuGeometry = false,
+            System.Windows.Point[]? decalUvs = null,
+            System.Windows.Point[]? uv1Uvs = null)
         {
             int vCount = geom.Positions.Count;
-            bool hasDecalUvs = decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
-            bool hasUv1s = uv1Geom != null && uv1Geom.TextureCoordinates.Count == vCount;
+            bool hasDecalUvsArr = decalUvs != null && decalUvs.Length == vCount;
+            bool hasDecalUvsGeom = !hasDecalUvsArr && decalGeom != null && decalGeom.TextureCoordinates.Count == vCount;
+            bool hasUv1sArr = uv1Uvs != null && uv1Uvs.Length == vCount;
+            bool hasUv1sGeom = !hasUv1sArr && uv1Geom != null && uv1Geom.TextureCoordinates.Count == vCount;
             bool hasPackedTangents = packedTangents != null && packedTangents.Length == vCount;
             bool remapDecal = decalUvBounds is { IsEmpty: false } db && db.Width > 1e-4 && db.Height > 1e-4;
             double dbLeft = remapDecal ? decalUvBounds!.Value.Left : 0.0;
@@ -2925,8 +2984,8 @@ namespace LbpArchiveToolkit.Rendering
                 var p = geom.Positions[i];
                 var n = i < geom.Normals.Count ? geom.Normals[i] : new Vector3D(0, 1, 0);
                 var uv = i < geom.TextureCoordinates.Count ? geom.TextureCoordinates[i] : new System.Windows.Point(0, 0);
-                var duv = hasDecalUvs ? decalGeom!.TextureCoordinates[i] : uv;
-                var uv1 = hasUv1s ? uv1Geom!.TextureCoordinates[i] : duv;
+                var duv = hasDecalUvsArr ? decalUvs![i] : (hasDecalUvsGeom ? decalGeom!.TextureCoordinates[i] : uv);
+                var uv1 = hasUv1sArr ? uv1Uvs![i] : (hasUv1sGeom ? uv1Geom!.TextureCoordinates[i] : duv);
                 if (remapDecal)
                 {
                     duv = new System.Windows.Point((duv.X - dbLeft) * dbInvW, (duv.Y - dbTop) * dbInvH);
@@ -3067,6 +3126,12 @@ namespace LbpArchiveToolkit.Rendering
                 cpuPos = [];
                 cpuIdx = [];
             }
+            Vector3[]? restNormals = null;
+            if (isDynamic && verts.Length > 0)
+            {
+                restNormals = new Vector3[verts.Length];
+                for (int i = 0; i < verts.Length; i++) restNormals[i] = verts[i].Normal;
+            }
             return new GpuMesh
             {
                 VertexBuffer = vb,
@@ -3076,6 +3141,7 @@ namespace LbpArchiveToolkit.Rendering
                 CpuIndices = cpuIdx,
                 BoundsCenter = boundsCenter,
                 BoundsRadius = boundsRadius,
+                RestNormals = restNormals,
                 CpuVertices = isDynamic ? verts : null,
                 IsDynamic = isDynamic
             };
@@ -3231,6 +3297,8 @@ namespace LbpArchiveToolkit.Rendering
             _atmoPs.Dispose();
             _atmoVs.Dispose();
             _mainLayout.Dispose();
+            _additivePs.Dispose();
+            _unlitPs.Dispose();
             _mainPs.Dispose();
             _mainVs.Dispose();
 

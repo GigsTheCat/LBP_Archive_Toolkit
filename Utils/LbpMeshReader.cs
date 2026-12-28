@@ -850,10 +850,27 @@ namespace LbpArchiveToolkit.Utils
             LbpMeshPrimitive prim,
             out Vector3D[]? packedTangents,
             out int[]? sourceVertexIndices,
-            int uvChannel = 0)
+            int uvChannel = 0) =>
+            BuildWpfMeshWithTangents(prim, out packedTangents, out sourceVertexIndices, out _, out _, uvChannel, includeSourceIndices: true);
+
+        /// <summary>
+        /// Single-pass mesh builder that returns optional extra UV channel arrays (<paramref name="decalUvs"/>,
+        /// <paramref name="uv1Uvs"/>) without duplicating positions, normals, or triangle indices into extra
+        /// <see cref="MeshGeometry3D"/> objects.
+        /// </summary>
+        public MeshGeometry3D? BuildWpfMeshWithTangents(
+            LbpMeshPrimitive prim,
+            out Vector3D[]? packedTangents,
+            out int[]? sourceVertexIndices,
+            out Point[]? decalUvs,
+            out Point[]? uv1Uvs,
+            int uvChannel = 0,
+            bool includeSourceIndices = true)
         {
             packedTangents = null;
             sourceVertexIndices = null;
+            decalUvs = null;
+            uv1Uvs = null;
             int[] tris = ExpandTriangles(prim);
             if (tris.Length < 3) return null;
 
@@ -864,8 +881,13 @@ namespace LbpArchiveToolkit.Utils
                 _ => Uv0
             };
             bool hasTangents = Tangents.Length == NumVerts;
+            bool collectDecal = AttributeCount > 1 && UvDecal.Length == NumVerts;
+            bool collectUv1 = AttributeCount >= 3 && Uv1.Length == NumVerts;
+
             var tanList = hasTangents ? new List<Vector3D>() : null;
-            var srcList = new List<int>();
+            var srcList = includeSourceIndices ? new List<int>() : null;
+            var decalList = collectDecal ? new List<Point>() : null;
+            var uv1List = collectUv1 ? new List<Point>() : null;
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -878,11 +900,13 @@ namespace LbpArchiveToolkit.Utils
                 {
                     dstIdx = mesh.Positions.Count;
                     remap[srcIdx] = dstIdx;
-                    srcList.Add(srcIdx);
+                    srcList?.Add(srcIdx);
                     mesh.Positions.Add(Positions[srcIdx]);
                     mesh.Normals.Add(Normals[srcIdx]);
                     mesh.TextureCoordinates.Add(uvSource[srcIdx]);
                     tanList?.Add(Tangents[srcIdx]);
+                    decalList?.Add(UvDecal[srcIdx]);
+                    uv1List?.Add(Uv1[srcIdx]);
                 }
 
                 mesh.TriangleIndices.Add(dstIdx);
@@ -892,7 +916,12 @@ namespace LbpArchiveToolkit.Utils
             mesh.Freeze();
             if (tanList != null)
                 packedTangents = [.. tanList];
-            sourceVertexIndices = [.. srcList];
+            if (srcList != null)
+                sourceVertexIndices = [.. srcList];
+            if (decalList != null)
+                decalUvs = [.. decalList];
+            if (uv1List != null)
+                uv1Uvs = [.. uv1List];
             return mesh;
         }
 

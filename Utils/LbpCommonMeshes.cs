@@ -56,7 +56,9 @@ namespace LbpArchiveToolkit.Utils
             DecodedStickerImage? AnisoTexture = null,
             DecodedStickerImage? EmissiveMaskTexture = null,
             int[]? SourceVertexIndices = null,
-            DecodedStickerImage? Normal2Texture = null);
+            DecodedStickerImage? Normal2Texture = null,
+            System.Windows.Point[]? DecalUvs = null,
+            System.Windows.Point[]? Uv1Uvs = null);
 
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
@@ -142,11 +144,8 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (token.IsCancellationRequested) return null;
 
-                var wpfGeom = meshData.BuildWpfMesh(prim);
+                var wpfGeom = meshData.BuildWpfMesh(prim, out var uv1Uvs);
                 if (wpfGeom == null) continue;
-                var uv1Geom = meshData.Uv1.Length == meshData.NumVerts
-                    ? meshData.BuildWpfMesh(prim, useUv1: true)
-                    : null;
 
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
@@ -206,7 +205,7 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, uv1Geom, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, null, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, DecalUvs: uv1Uvs, Uv1Uvs: uv1Uvs));
             }
 
             if (loadedPrimitives.Count == 0) return null;
@@ -244,14 +243,16 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (token.IsCancellationRequested) return null;
 
-                var wpfGeom = meshData.BuildWpfMeshWithTangents(prim, out var packedTangents, out var sourceVertexIndices, uvChannel: 0);
+                bool needSourceIndices = meshData.SoftbodyData?.HasActiveSimulation == true;
+                var wpfGeom = meshData.BuildWpfMeshWithTangents(
+                    prim,
+                    out var packedTangents,
+                    out var sourceVertexIndices,
+                    out var decalUvs,
+                    out var uv1Uvs,
+                    uvChannel: 0,
+                    includeSourceIndices: needSourceIndices);
                 if (wpfGeom == null) continue;
-                var decalGeom = meshData.AttributeCount > 1
-                    ? meshData.BuildWpfMesh(prim, uvChannel: -1)
-                    : wpfGeom;
-                var uv1Geom = meshData.AttributeCount >= 3
-                    ? meshData.BuildWpfMesh(prim, uvChannel: 1)
-                    : decalGeom;
 
                 DecodedStickerImage? diffuseTex = null;
                 DecodedStickerImage? specularTex = null;
@@ -335,7 +336,7 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, decalGeom, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, uv1Geom, packedTangents, toonRampTex, anisoTex, emissiveMaskTex, sourceVertexIndices, normal2Tex));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, null, diffuseTex, prim.Region, uvScaleX, uvScaleY, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, null, packedTangents, toonRampTex, anisoTex, emissiveMaskTex, sourceVertexIndices, normal2Tex, DecalUvs: decalUvs, Uv1Uvs: uv1Uvs));
             }
 
             if (loadedPrimitives.Count == 0) return null;
@@ -481,7 +482,12 @@ namespace LbpArchiveToolkit.Utils
 
             foreach (var prim in earthAsset.Primitives)
             {
-                var src = prim.DecalGeometry ?? prim.Geometry;
+                var src = prim.Geometry;
+                IList<System.Windows.Point> uvCoords = prim.DecalUvs != null && prim.DecalUvs.Length == src.Positions.Count
+                    ? prim.DecalUvs
+                    : (prim.DecalGeometry != null && prim.DecalGeometry.TextureCoordinates.Count == src.Positions.Count
+                        ? prim.DecalGeometry.TextureCoordinates
+                        : src.TextureCoordinates);
                 var lifted = new MeshGeometry3D();
                 for (int i = 0; i < src.Positions.Count; i++)
                 {
@@ -490,9 +496,9 @@ namespace LbpArchiveToolkit.Utils
                     if (n.LengthSquared > 1e-10) n.Normalize();
                     lifted.Positions.Add(p + n * normalLiftWorldUnits);
                     lifted.Normals.Add(n);
-                    if (i < src.TextureCoordinates.Count)
+                    if (i < uvCoords.Count)
                     {
-                        var tc = src.TextureCoordinates[i];
+                        var tc = uvCoords[i];
                         lifted.TextureCoordinates.Add(isMultiTileAtlas
                             ? new System.Windows.Point((tc.X - uvBounds.Left) * invW, (tc.Y - uvBounds.Top) * invH)
                             : tc);

@@ -581,6 +581,103 @@ namespace LbpArchiveToolkit.Rendering
                 color = saturate(color);
                 return float4(color * alpha, alpha);
             }
+
+            // Specialized low-register pixel shader for unlit badges, polaroid photos, and UI faces.
+            float4 PS_Unlit(PSInput input) : SV_TARGET
+            {
+                float seamless = gExtraParams.x;
+                float4 texCol = gMatFlags.x > 0.5
+                    ? SampleTex(gDiffuseTex, gSamplerWrap, input.Uv0, seamless)
+                    : float4(1.0, 1.0, 1.0, 1.0);
+                if (gExtraParams3.z > 0.5)
+                {
+                    texCol *= SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvOpDiff2.zw, seamless);
+                }
+
+                float opacityMask = 1.0;
+                if (gMatFlags2.x > 0.5)
+                {
+                    float4 opSample = SampleTex(gOpacityTex, gSamplerOpacity, input.UvOpDiff2.xy, seamless);
+                    int opCh = (int)round(gExtraParams3.x);
+                    if (opCh == 0) opacityMask = opSample.r;
+                    else if (opCh == 1) opacityMask = opSample.g;
+                    else if (opCh == 2) opacityMask = opSample.b;
+                    else opacityMask = opSample.a;
+                }
+
+                float alpha = gBaseColor.a * texCol.a * opacityMask;
+                float3 unlit = texCol.rgb * gBaseColor.rgb;
+                if (gEmissiveColor.a > 0.0)
+                {
+                    unlit = lerp(unlit, gEmissiveColor.rgb, saturate(gEmissiveColor.a * 0.25));
+                }
+                return float4(unlit * alpha, alpha);
+            }
+
+            // Specialized low-register pixel shader for additive light rays, flares, sparks, and smoky haze.
+            float4 PS_Additive(PSInput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
+            {
+                float seamless = gExtraParams.x;
+                float additiveMode = gExtraParams.w;
+
+                float4 texCol = gMatFlags.x > 0.5
+                    ? SampleTex(gDiffuseTex, gSamplerWrap, input.Uv0, seamless)
+                    : float4(1.0, 1.0, 1.0, 1.0);
+                float4 texCol2 = float4(1.0, 1.0, 1.0, 1.0);
+                if (gExtraParams3.z > 0.5)
+                {
+                    texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvOpDiff2.zw, seamless);
+                    texCol *= texCol2;
+                }
+
+                float opacityMask = 1.0;
+                if (gMatFlags2.x > 0.5)
+                {
+                    float4 opSample = SampleTex(gOpacityTex, gSamplerOpacity, input.UvOpDiff2.xy, seamless);
+                    int opCh = (int)round(gExtraParams3.x);
+                    if (opCh == 0) opacityMask = opSample.r;
+                    else if (opCh == 1) opacityMask = opSample.g;
+                    else if (opCh == 2) opacityMask = opSample.b;
+                    else opacityMask = opSample.a;
+                }
+
+                float alpha = additiveMode > 1.5 ? 1.0 : (gBaseColor.a * texCol.a * opacityMask);
+                float3 addCol = SrgbToLinear(texCol.rgb * gBaseColor.rgb);
+                float3 em = gEmissiveColor.rgb * gEmissiveColor.a;
+                if (gMatFlags2.y > 0.5)
+                {
+                    float3 emTex = SrgbToLinear(SampleTex(gEmissiveTex, gSamplerEmissive, input.UvEmissive, seamless).rgb);
+                    if (gEmissiveParams.w > 0.5)
+                    {
+                        float2 emMaskUv = float2(
+                            input.RawUv0.x * gEmissiveMaskUvTransform.x + input.RawUv0.y * gEmissiveMaskParams.x + gEmissiveMaskUvTransform.z,
+                            input.RawUv0.x * gEmissiveMaskParams.y + input.RawUv0.y * gEmissiveMaskUvTransform.y + gEmissiveMaskUvTransform.w);
+                        emTex *= SrgbToLinear(SampleTex(gEmissiveMaskTex, gSamplerEmissiveMask, emMaskUv, seamless).rgb);
+                    }
+                    else if (gEmissiveTexTint.a > 0.5 && gExtraParams3.z > 0.5)
+                    {
+                        emTex *= SrgbToLinear(texCol2.rgb);
+                    }
+                    em += emTex * gEmissiveTexTint.rgb;
+                }
+                float3 glow = (addCol + em) * max(0.35, gAmbientColor.a);
+                glow = LinearToSrgb(AcesToneMap(glow));
+                float rayAlpha = saturate(alpha);
+                float3 addOut = glow * rayAlpha * 0.42;
+                float addAlpha = saturate(max(addOut.r, max(addOut.g, addOut.b)));
+                if (additiveMode > 2.5)
+                {
+                    float3 Nsm = normalize(input.WorldNrm);
+                    if (!isFrontFace) Nsm = -Nsm;
+                    float3 Vsm = normalize(gCameraPos.xyz - input.WorldPos);
+                    float ndv = saturate(dot(Nsm, Vsm));
+                    float fres = pow(1.0 - ndv, 2.2);
+                    float3 smokeCol = float3(0.36, 0.38, 0.41) * lerp(0.78, 0.32, fres) + addOut;
+                    float smokeAlpha = max(addAlpha, lerp(0.24, 0.54, fres));
+                    return float4(smokeCol * smokeAlpha, smokeAlpha);
+                }
+                return float4(addOut, addAlpha);
+            }
             """;
 
         public const string AtmosphereHlsl = """
