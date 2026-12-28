@@ -166,7 +166,10 @@ namespace LbpArchiveToolkit.Utils
 
         private static bool BlitDecal(byte[] dst, int dstW, int dstH, PlanetDecalInfo d, DecodedStickerImage src, bool preserveAlpha, System.Windows.Rect? uvBounds)
         {
-            bool useExplicitBounds = uvBounds is { IsEmpty: false } b && b.Width > 1e-4 && b.Height > 1e-4;
+            bool isMultiTileBounds = uvBounds is { IsEmpty: false } b &&
+                                     b.Width > 1e-4 && b.Height > 1e-4 &&
+                                     (b.Left < -0.01 || b.Top < -0.01 || b.Right > 1.01 || b.Bottom > 1.01);
+            bool clampV = isMultiTileBounds || uvBounds.HasValue;
             double xVecU = d.XVecU;
             double xVecV = d.XVecV;
             double yVecU = d.YVecU;
@@ -174,7 +177,7 @@ namespace LbpArchiveToolkit.Utils
             double centerU;
             double centerV;
 
-            if (useExplicitBounds)
+            if (isMultiTileBounds)
             {
                 var bounds = uvBounds!.Value;
                 double invW = 1.0 / bounds.Width;
@@ -188,9 +191,9 @@ namespace LbpArchiveToolkit.Utils
             }
             else
             {
-                // Procedural fallback equirectangular sphere wraps across [0..1) seams.
+                // Standard [0..1] equirectangular/sphere UV charts wrap horizontally across the u=0/1 seam.
                 centerU = ((d.U % 1.0) + 1.0) % 1.0;
-                centerV = ((d.V % 1.0) + 1.0) % 1.0;
+                centerV = clampV ? d.V : (((d.V % 1.0) + 1.0) % 1.0);
             }
 
             double det = xVecU * yVecV - yVecU * xVecV;
@@ -205,7 +208,7 @@ namespace LbpArchiveToolkit.Utils
             int rawMinY = (int)Math.Floor((centerV - halfSpanV) * dstH) - 1;
             int rawMaxY = (int)Math.Ceiling((centerV + halfSpanV) * dstH) + 1;
 
-            if (useExplicitBounds)
+            if (isMultiTileBounds)
             {
                 if (rawMaxX < 0 || rawMinX >= dstW || rawMaxY < 0 || rawMinY >= dstH)
                     return false;
@@ -222,7 +225,14 @@ namespace LbpArchiveToolkit.Utils
                     rawMinX = (int)Math.Floor((centerU - 0.5) * dstW);
                     rawMaxX = rawMinX + dstW - 1;
                 }
-                if (rawMaxY - rawMinY >= dstH)
+                if (clampV)
+                {
+                    if (rawMaxY < 0 || rawMinY >= dstH)
+                        return false;
+                    rawMinY = Math.Max(0, rawMinY);
+                    rawMaxY = Math.Min(dstH - 1, rawMaxY);
+                }
+                else if (rawMaxY - rawMinY >= dstH)
                 {
                     rawMinY = (int)Math.Floor((centerV - 0.5) * dstH);
                     rawMaxY = rawMinY + dstH - 1;
@@ -241,14 +251,14 @@ namespace LbpArchiveToolkit.Utils
 
             for (int rawY = rawMinY; rawY <= rawMaxY; rawY++)
             {
-                int py = useExplicitBounds ? rawY : (((rawY % dstH) + dstH) % dstH);
+                int py = clampV ? rawY : (((rawY % dstH) + dstH) % dstH);
                 double v = (rawY + 0.5) / dstH;
                 double dv = v - centerV;
                 int rowOffset = py * dstW;
 
                 for (int rawX = rawMinX; rawX <= rawMaxX; rawX++)
                 {
-                    int px = useExplicitBounds ? rawX : (((rawX % dstW) + dstW) % dstW);
+                    int px = isMultiTileBounds ? rawX : (((rawX % dstW) + dstW) % dstW);
                     double u = (rawX + 0.5) / dstW;
                     double du = u - centerU;
 

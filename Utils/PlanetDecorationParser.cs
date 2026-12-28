@@ -16,7 +16,9 @@ namespace LbpArchiveToolkit.Utils
         float DecorationScale,
         bool Reversed,
         uint PlanGuid,
-        int EditorColor = -1);
+        int EditorColor = -1,
+        bool HasShadow = true,
+        byte CastShadows = 0);
 
     /// <summary>
     /// Extracts 3D Decoration records from a decompressed LBP planet (.LVL) resource container.
@@ -196,10 +198,12 @@ namespace LbpArchiveToolkit.Utils
                 byte reversed = r.ReadByte();
                 if (reversed > 1) return false;
 
+                bool hasShadow = true;
                 if (subVersion >= 0xc4)
                 {
-                    byte hasShadow = r.ReadByte();
-                    if (hasShadow > 1) return false;
+                    byte hs = r.ReadByte();
+                    if (hs > 1) return false;
+                    hasShadow = hs != 0;
                 }
                 if (subVersion >= 0x16c)
                 {
@@ -223,7 +227,10 @@ namespace LbpArchiveToolkit.Utils
                     earthDecoration,
                     decorationScale,
                     reversed != 0,
-                    planGuid);
+                    planGuid,
+                    EditorColor: -1,
+                    HasShadow: hasShadow,
+                    CastShadows: castShadows);
                 endOffset = r.Position;
                 return true;
             }

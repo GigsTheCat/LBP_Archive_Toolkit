@@ -1,13 +1,14 @@
 namespace LbpArchiveToolkit.Rendering
 {
     /// <summary>
-    /// HLSL shaders for the Direct3D 11 Earth Viewer renderer:
-    /// - Linear-space wrap diffuse + Blinn-Phong specular + dual-tone Fresnel rim lighting
-    /// - Tangent-space normal mapping with LBP BumpLevel weighting
+    /// HLSL shaders for the Direct3D 11 Earth Viewer renderer matching cwlib's brdf.cg:
+    /// - LBP lighting model: (ambient + sun + vertical rim)^2 * diffuse + Phong specular + sqrt() curve
+    /// - Tangent-space bump mapping with LBP BumpLevel weighting and packed RMesh tangents
+    /// - Real screen-space glass refraction (cbuf copy pass) and ReflectionBlur mip-biased reflections
+    /// - RStaticMesh baked lightmap sampling on Uv1
     /// - Single-pass sticker atlas compositing via the decal UV channel (zero Z-fighting)
-    /// - GPU UV-scroll and emissive pulse animation
-    /// - Distance fog and ACES filmic tone mapping
-    /// - 3D Fresnel atmospheric scattering glow shell
+    /// - Full 2x3 affine GPU UV-scroll/rotate and emissive pulse animation
+    /// - Distance fog and 3D Fresnel atmospheric scattering glow shell
     /// </summary>
     internal static class EarthShaders
     {
@@ -19,9 +20,14 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gSunDir;         // xyz = normalized direction TOWARD the sun
                 float4 gSunColor;       // rgb = sun color, a = sun intensity
                 float4 gAmbientColor;   // rgb = ambient color, a = exposure
-                float4 gRimColor;       // rgb = primary (sun-side) rim color, a = fog near
-                float4 gRimColor2;      // rgb = secondary (shadow-side) rim color, a = fog far
+                float4 gRimColor;       // rgb = primary rim color (bottom/shadow hemisphere), a = fog near
+                float4 gRimColor2;      // rgb = secondary rim color (top/sky hemisphere), a = fog far
                 float4 gFogColor;       // rgb = fog color, a = fog strength (0..1)
+                float4 gCamRight;       // xyz = camera right basis, w = viewport width
+                float4 gCamUp;          // xyz = camera up basis, w = viewport height
+                float4x4 gShadowViewProj;
+                float4 gShadowParams;   // x = hasShadowMap, y = invShadowSize, z = depthBias, w = shadowStrength
+                float4 gFogCcParams;    // x = zEffectAmount, y = zEffectBright, z = zEffectContrast, w = unused
             };
 
             cbuffer ObjectCB : register(b1)
@@ -35,7 +41,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gMatFlags;       // x = hasDiffuse, y = hasNormal, z = hasSpecular, w = hasSticker
                 float4 gMatFlags2;      // x = hasOpacity, y = hasEmissive, z = isUnlit, w = reflectiveSheen
                 float4 gFresnelParams;  // x = falloffPower, y = multiplier, z = offset, w = hasAlphaClip
-                float4 gExtraParams;    // x = seamlessBlend (0..1), y = surfaceSoftness (0..1), z = isGlass (0..1), w = additiveMode (0=normal, 1=add, 2=addNoAlpha)
+                float4 gExtraParams;    // x = seamlessBlend (0..1), y = surfaceSoftness (0..1), z = isGlass (0..1), w = additiveMode (0=normal, 1=add, 2=addNoAlpha, 3=smoky)
                 float4 gOpacityUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated opacity masks)
                 float4 gExtraParams2;   // x = hasReflect (0..1), y = useDiffuseAlpha (0..1), z = alphaMode (0..4), w = diffuseUvChannel (0 or 1)
                 float4 gSpecularColor;  // rgb = constant specular tint (linear), a = reflectMixWeight (0..1)
@@ -44,6 +50,10 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gEmissiveTexTint;     // rgb = linear tint for gEmissiveTex (default 1,1,1), a = multiply by gDiffuse2Tex (0..1)
                 float4 gNormalUvTransform;   // xy = scale, zw = offset (independent from diffuse UV for flowing normal maps)
                 float4 gSt7Params;           // rgb = linear ST7 color (color += ambient * ST7), w = ST7 Fresnel power (0 = off)
+                float4 gUvShear;             // xy = diffuse (m01, m10), zw = diffuse2 (m01, m10) for 2x3 affine rotation/shear
+                float4 gOpNormShear;         // xy = opacity (m01, m10), zw = normal (m01, m10) for 2x3 affine rotation/shear
+                float4 gRefractLightmap;     // x = refractiveIndex, y = reflectionBlurBias, z = hasLightmap, w = hasRefractBuffer
+                float4 gExtraBrdf;           // x = hasToonRamp, y = hasAniso, z = unused, w = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -54,11 +64,17 @@ namespace LbpArchiveToolkit.Rendering
             Texture2D gEmissiveTex : register(t5);
             Texture2D gReflectTex  : register(t6);
             Texture2D gDiffuse2Tex : register(t7);
+            Texture2D gRefractTex  : register(t8);
+            Texture2D gLightmapTex : register(t9);
+            Texture2D gToonRampTex : register(t10);
+            Texture2D gAnisoTex    : register(t11);
+            Texture2D gShadowTex   : register(t12);
 
             SamplerState gSamplerWrap    : register(s0);
             SamplerState gSamplerClamp   : register(s1);
             SamplerState gSamplerSticker : register(s2);
             SamplerState gSamplerOpacity : register(s3);
+            SamplerComparisonState gSamplerShadow : register(s4);
 
             struct VSInput
             {
@@ -72,15 +88,14 @@ namespace LbpArchiveToolkit.Rendering
 
             struct PSInput
             {
-                float4 Position : SV_POSITION;
-                float3 WorldPos : TEXCOORD0;
-                float3 WorldNrm : TEXCOORD1;
-                float4 WorldTan : TEXCOORD2;
-                float2 Uv0      : TEXCOORD3;
-                float2 UvDecal  : TEXCOORD4;
-                float2 UvOp     : TEXCOORD5;
-                float2 UvDiff2  : TEXCOORD6;
-                float2 UvNormal : TEXCOORD7;
+                float4 Position   : SV_POSITION;
+                float3 WorldPos   : TEXCOORD0;
+                float3 WorldNrm   : TEXCOORD1;
+                float4 WorldTan   : TEXCOORD2;
+                float2 Uv0        : TEXCOORD3;
+                float2 UvDecal    : TEXCOORD4;
+                float4 UvOpDiff2  : TEXCOORD5; // xy = UvOp, zw = UvDiff2
+                float4 UvNormLm   : TEXCOORD6; // xy = UvNormal, zw = Uv1 (lightmap)
             };
 
             PSInput VS_Main(VSInput input)
@@ -98,11 +113,20 @@ namespace LbpArchiveToolkit.Rendering
 
                 float2 baseUv = gExtraParams2.w > 0.5 ? input.Uv1 : input.Uv0;
                 float2 baseUv2 = gExtraParams3.w > 0.5 ? input.Uv1 : input.Uv0;
-                o.Uv0 = baseUv * gUvTransform.xy + gUvTransform.zw;
+                o.Uv0 = float2(
+                    baseUv.x * gUvTransform.x + baseUv.y * gUvShear.x + gUvTransform.z,
+                    baseUv.x * gUvShear.y + baseUv.y * gUvTransform.y + gUvTransform.w);
                 o.UvDecal = input.UvDecal;
-                o.UvOp = baseUv * gOpacityUvTransform.xy + gOpacityUvTransform.zw;
-                o.UvDiff2 = baseUv2 * gDiffuse2UvTransform.xy + gDiffuse2UvTransform.zw;
-                o.UvNormal = baseUv * gNormalUvTransform.xy + gNormalUvTransform.zw;
+                o.UvOpDiff2 = float4(
+                    baseUv.x * gOpacityUvTransform.x + baseUv.y * gOpNormShear.x + gOpacityUvTransform.z,
+                    baseUv.x * gOpNormShear.y + baseUv.y * gOpacityUvTransform.y + gOpacityUvTransform.w,
+                    baseUv2.x * gDiffuse2UvTransform.x + baseUv2.y * gUvShear.z + gDiffuse2UvTransform.z,
+                    baseUv2.x * gUvShear.w + baseUv2.y * gDiffuse2UvTransform.y + gDiffuse2UvTransform.w);
+                o.UvNormLm = float4(
+                    baseUv.x * gNormalUvTransform.x + baseUv.y * gOpNormShear.z + gNormalUvTransform.z,
+                    baseUv.x * gOpNormShear.w + baseUv.y * gNormalUvTransform.y + gNormalUvTransform.w,
+                    input.Uv1.x,
+                    input.Uv1.y);
                 return o;
             }
 
@@ -124,6 +148,41 @@ namespace LbpArchiveToolkit.Rendering
                 const float d = 0.59;
                 const float e = 0.14;
                 return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+            }
+
+            float SampleDirectionalShadow(float3 worldPos, float NdotL)
+            {
+                if (gShadowParams.x < 0.5)
+                    return 1.0;
+
+                float4 ls = mul(float4(worldPos, 1.0), gShadowViewProj);
+                if (abs(ls.w) < 1e-5)
+                    return 1.0;
+
+                float3 ndc = ls.xyz / ls.w;
+                float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0)
+                    return 1.0;
+
+                float bias = max(gShadowParams.z, gShadowParams.z * 3.5 * (1.0 - saturate(NdotL)));
+                float refDepth = ndc.z - bias;
+                float texel = gShadowParams.y;
+
+                float sum = 0.0;
+                [unroll]
+                for (int y = -1; y <= 1; y++)
+                {
+                    [unroll]
+                    for (int x = -1; x <= 1; x++)
+                    {
+                        sum += gShadowTex.SampleCmpLevelZero(gSamplerShadow, uv + float2(x, y) * texel, refDepth);
+                    }
+                }
+                float lit = sum / 9.0;
+
+                float2 edge = min(uv, 1.0 - uv);
+                float fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+                return lerp(1.0, lerp(1.0 - gShadowParams.w, 1.0, lit), fade);
             }
 
             // Dual-offset seamless sampling for non-tileable planet/moon WRAP textures.
@@ -165,7 +224,7 @@ namespace LbpArchiveToolkit.Rendering
                 float4 texCol2 = float4(1.0, 1.0, 1.0, 1.0);
                 if (gExtraParams3.z > 0.5)
                 {
-                    texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvDiff2, seamless);
+                    texCol2 = SampleTex(gDiffuse2Tex, gSamplerWrap, input.UvOpDiff2.zw, seamless);
                     texCol *= texCol2;
                 }
 
@@ -174,7 +233,7 @@ namespace LbpArchiveToolkit.Rendering
                 float opacityMask = 1.0;
                 if (gMatFlags2.x > 0.5)
                 {
-                    float4 opSample = SampleTex(gOpacityTex, gSamplerOpacity, input.UvOp, seamless);
+                    float4 opSample = SampleTex(gOpacityTex, gSamplerOpacity, input.UvOpDiff2.xy, seamless);
                     int opCh = (int)round(gExtraParams3.x);
                     if (opCh == 0) opacityMask = opSample.r;
                     else if (opCh == 1) opacityMask = opSample.g;
@@ -273,7 +332,7 @@ namespace LbpArchiveToolkit.Rendering
                     T = normalize(T - N * dot(N, T));
                     float3 B = cross(N, T) * (input.WorldTan.w >= 0.0 ? 1.0 : -1.0);
 
-                    float4 nSample = SampleTex(gNormalTex, gSamplerWrap, input.UvNormal, seamless);
+                    float4 nSample = SampleTex(gNormalTex, gSamplerWrap, input.UvNormLm.xy, seamless);
                     // Match cwlib brdf.cg / brdf.fs / GfxAssembler / SceneExporter:
                     // LBP normal maps pack inverted tangent X in Alpha (.a) and tangent Y in Green (.g).
                     float2 nXY = float2(0.501953 - nSample.a, nSample.g - 0.501953) * 2.0;
@@ -288,97 +347,106 @@ namespace LbpArchiveToolkit.Rendering
                 float camDist = length(toCam);
                 float3 V = camDist > 1e-5 ? toCam / camDist : float3(0.0, 0.0, 1.0);
                 float3 L = normalize(gSunDir.xyz);
-                float3 H = normalize(L + V);
+                float3 R = reflect(-V, N);
 
                 float NdotL = dot(N, L);
-                float NdotV = saturate(dot(N, V));
+                float NdotV = dot(N, V);
+                float RdotL = dot(R, L);
 
-                // Soft wrap diffuse for tactile LittleBigPlanet miniature look
-                float wrap = lerp(0.22, 0.36, softness);
-                float diff = saturate((NdotL + wrap) / (1.0 + wrap));
+                // Match cwlib brdf.cg LIGHTING_RAMP (BrdfPort.TOON_RAMP = 175)
+                if (gExtraBrdf.x > 0.5)
+                {
+                    float toonDot = NdotL * 0.5;
+                    albedo *= SrgbToLinear(gToonRampTex.Sample(gSamplerClamp, float2(0.5 - toonDot, 0.5)).rgb);
+                }
 
-                // Hemisphere ambient: brighter sky-ward, richer shadow contrast like LBP2
-                float hemi = N.y * 0.5 + 0.5;
-                float3 skyAmb = gAmbientColor.rgb * 1.18;
-                float3 groundAmb = gAmbientColor.rgb * lerp(0.50, 0.70, softness);
-                float3 ambient = lerp(groundAmb, skyAmb, hemi);
+                // Baked RStaticMesh lightmap (shadow in .r, AO in .a per cwlib brdf.cg)
+                float lmShadow = 1.0;
+                float lmAo = 1.0;
+                if (gRefractLightmap.z > 0.5)
+                {
+                    float4 lmSample = gLightmapTex.Sample(gSamplerClamp, input.UvNormLm.zw);
+                    lmShadow = clamp(lmSample.r, 0.25, 1.0);
+                    lmAo = lmSample.a > 0.01 ? clamp(lmSample.a, 0.35, 1.0) : 1.0;
+                }
 
+                // Match cwlib brdf.cg GetLight():
+                //   ambient = ((N.y * 0.15) + 0.5) * ambcol
+                //   sun     = saturate(NdotL) * suncol (no wrap diffuse)
+                //   rim     = pow(saturate(0.9 - NdotV), 2.0) * lerp(rimcol, rimcol2, (N.y + 1.0) * 0.5)
+                //   prod    = light * light
+                float3 ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb * lmAo;
                 float3 sunCol = gSunColor.rgb * gSunColor.a;
-                float3 diffuseLight = ambient + sunCol * diff;
+                float shadowFactor = SampleDirectionalShadow(input.WorldPos, NdotL);
+                float3 directSun = saturate(NdotL) * lmShadow * shadowFactor * sunCol;
 
-                // Specular / gloss (Blinn-Phong normalized approximation)
-                float specMask = 1.0;
+                float rimBase = pow(saturate(0.9 - NdotV), 2.0);
+                float3 rimCol = lerp(gRimColor.rgb, gRimColor2.rgb, (N.y + 1.0) * 0.5);
+                float rimWeight = clamp(gFresnelParams.y, 0.2, 1.4);
+                float hasReflect = gExtraParams2.x;
+                float rimScale = hasReflect > 0.5 ? 0.50 : 0.85;
+                float3 rimLight = rimCol * (rimBase * rimWeight * lmShadow * rimScale);
+
+                float3 light = ambient + directSun + rimLight;
+                float3 prod = light * light;
+
+                // Specular lobe: exact Phong (pow(saturate(RdotL), CosinePower)) per cwlib brdf.cg
+                float hasSpec = (gMatParams.z > 0.001 || gMatFlags.z > 0.5) ? 1.0 : 0.0;
+                float3 specTint = gExtraParams3.y > 0.5 ? gSpecularColor.rgb : float3(1.0, 1.0, 1.0);
+                float3 specSample = float3(1.0, 1.0, 1.0);
                 if (gMatFlags.z > 0.5)
                 {
-                    float4 sp = SampleTex(gSpecularTex, gSamplerWrap, input.Uv0, seamless);
-                    specMask = max(sp.r, max(sp.g, sp.b));
+                    specSample = SampleTex(gSpecularTex, gSamplerWrap, input.Uv0, seamless).rgb;
                 }
-                float3 specTint = gExtraParams3.y > 0.5 ? gSpecularColor.rgb : float3(1.0, 1.0, 1.0);
-                float specAmt = 0.0;
+                float3 specColor = specSample * specTint;
+                if (gExtraBrdf.y > 0.5)
+                {
+                    // Match cwlib brdf.cg ANISO (BrdfPort.ANISO = 170)
+                    float3 anisoDir = SampleTex(gAnisoTex, gSamplerWrap, input.Uv0, seamless).rgb;
+                    float HdotA = dot(normalize(N + anisoDir), V + L);
+                    float aniso = max(0.0, sin(radians((HdotA - 0.5) * 180.0)));
+                    specColor *= aniso;
+                }
+                float specLobe = 0.0;
                 if (gMatParams.z > 0.001)
                 {
-                    float power = max(4.0, lerp(gMatParams.y, min(gMatParams.y, 40.0), softness));
-                    float NdotH = saturate(dot(N, H));
-                    float ndlGate = saturate(NdotL * 4.0 + 0.25);
-                    specAmt = pow(NdotH, power) * gMatParams.z * lerp(1.0, 0.72, softness) * specMask * ndlGate;
+                    float power = max(1.0, gMatParams.y);
+                    specLobe = pow(saturate(RdotL), power) * gMatParams.z * lerp(1.0, 0.75, softness);
                 }
 
-                // Dual-tone Fresnel rim lighting from PLevelSettings.RimColor / RimColor2
-                float fresnelExp = clamp(gFresnelParams.x > 0.1 ? gFresnelParams.x : 3.0, 1.6, 5.5);
-                float fresnel = pow(saturate(1.0 - NdotV + gFresnelParams.z), fresnelExp);
-                float rimWeight = saturate(fresnel * clamp(gFresnelParams.y, 0.2, 1.4));
-                float sunRimMask = saturate(NdotL * 0.5 + 0.6);
-                float3 rimCol = lerp(gRimColor2.rgb, gRimColor.rgb, sunRimMask);
-                float hasReflect = gExtraParams2.x;
-                float glassBoost = (isGlass > 0.5 && hasReflect < 0.5) ? 0.55 : 0.0;
-                float rimScale = hasReflect > 0.5 ? 0.28 : 1.0;
-                float3 rimLight = rimCol * rimWeight * (0.56 + gMatFlags2.w * 1.25 + glassBoost) * rimScale;
-
-                // Real LBP spherical reflection map (BrdfPort.REFLECT) or glossy/icy fallback sheen
-                float3 envSheen = float3(0.0, 0.0, 0.0);
+                // Real LBP spherical reflection map (BrdfPort.REFLECT) with ReflectionBlur mip bias
+                // weighted by dot(prod, float3(0.299072, 0.586914, 0.114014)) per brdf.cg.
+                float3 reflection = float3(0.0, 0.0, 0.0);
                 if (hasReflect > 0.5)
                 {
-                    float3 R = reflect(-V, N);
                     float3 refUp = abs(V.y) > 0.99 ? float3(0.0, 0.0, -1.0) : float3(0.0, 1.0, 0.0);
                     float3 viewRight = normalize(cross(refUp, V));
                     float3 viewUp = cross(V, viewRight);
                     float2 refUv = float2(dot(R, viewRight), -dot(R, viewUp)) * 0.5 + 0.5;
-                    float3 refRaw = SrgbToLinear(gReflectTex.Sample(gSamplerClamp, refUv).rgb);
-                    float3 refCol = pow(max(refRaw, 0.0), 1.35) * 1.35;
-                    // Match brdf.cg: weight reflection by MIX factor, diffuse luminance, and specular tint.
+                    float mipBias = max(0.0, gRefractLightmap.y);
+                    float3 refRaw = SrgbToLinear(gReflectTex.SampleBias(gSamplerClamp, refUv, mipBias).rgb);
                     float reflectWeight = saturate(gSpecularColor.a);
-                    float lum = dot(diffuseLight, float3(0.299072, 0.586914, 0.114014));
-                    float refStrength = lerp(0.55, 1.15, saturate(lum * 0.85)) * (isGlass > 0.5 ? 1.10 : 0.95) * reflectWeight;
-                    envSheen = refCol * specMask * specTint * refStrength;
+                    float prodLum = dot(prod, float3(0.299072, 0.586914, 0.114014));
+                    reflection = refRaw * prodLum * reflectWeight;
                 }
                 else
                 {
                     float effSheen = max(gMatFlags2.w, isGlass > 0.5 ? 0.34 : 0.0);
                     if (effSheen > 0.001)
                     {
-                        float3 R = reflect(-V, N);
-                        if (isGlass > 0.5 && gMatFlags.x < 0.5)
-                        {
-                            // Match brdf.cg GLASS crystalline reflection: sharp specular-tinted bands
-                            // driven by the reflected normal rather than a flat gray sky wash.
-                            float skyBand = saturate(R.y * 0.5 + 0.5);
-                            float ridge = pow(saturate(abs(dot(R, L))), 6.0);
-                            float rimBand = pow(saturate(1.0 - abs(dot(N, V))), 1.8);
-                            float3 iceEnv = lerp(gRimColor2.rgb * 0.6, gRimColor.rgb * 1.4, skyBand)
-                                          + gSunColor.rgb * ridge * 1.6;
-                            envSheen = iceEnv * specTint * (0.18 + 1.35 * rimBand) * effSheen * 1.8;
-                        }
-                        else
-                        {
-                            float skyRef = R.y * 0.5 + 0.5;
-                            float3 envCol = lerp(float3(0.24, 0.30, 0.48), float3(0.92, 0.94, 1.0), skyRef);
-                            envSheen = envCol * (0.14 + 0.86 * fresnel) * effSheen;
-                        }
+                        float skyRef = R.y * 0.5 + 0.5;
+                        float3 envCol = lerp(float3(0.24, 0.30, 0.48), float3(0.92, 0.94, 1.0), skyRef);
+                        float fres = pow(saturate(1.0 - saturate(NdotV) + gFresnelParams.z), clamp(gFresnelParams.x > 0.1 ? gFresnelParams.x : 3.0, 1.6, 5.5));
+                        reflection = envCol * (0.14 + 0.86 * fres) * effSheen;
                     }
                 }
 
-                // Match brdf.cg: PROPERTIES & GLASS without an OPACITY port stays opaque (illumination = 1.0)
-                // rather than washing out into a translucent gray silhouette.
+                // Match brdf.cg lines 764-767:
+                //   SPECULAR: lighting = (((specLobe * prod) * specular) + (specular * reflection)) * 2.0
+                //   otherwise: lighting = reflection
+                float3 lighting = hasSpec > 0.5
+                    ? (((specLobe * prod) * specColor) + (specColor * reflection)) * 2.0
+                    : reflection;
 
                 // Emissive / animated color pulse
                 float3 emissive = gEmissiveColor.rgb * gEmissiveColor.a;
@@ -392,37 +460,67 @@ namespace LbpArchiveToolkit.Rendering
                     emissive += emTex * gEmissiveTexTint.rgb * 0.85;
                 }
 
-                float3 color = albedo * diffuseLight
-                             + sunCol * specAmt * specTint
-                             + rimLight
-                             + envSheen
-                             + emissive;
-
-                // Match cwlib brdf.cg ST7 port (BrdfPort.UNKNOWN = 7): color += ambcol * ST7
-                if (any(gSt7Params.xyz > 0.0) || gSt7Params.w > 0.0)
+                float exposure = max(0.35, gAmbientColor.a);
+                float3 color;
+                if (isGlass > 0.5)
                 {
-                    float3 st7 = gSt7Params.xyz;
-                    if (gSt7Params.w > 0.0)
+                    // Match cwlib brdf.cg GLASS branch (lines 778-783):
+                    //   cuv = normal.xy * (RefractiveIndex * (9, -16)) + spos
+                    //   n   = saturate((dot(normal.xy, normal.xy) * 10.0) - 0.5)
+                    //   col = (prod * n^2) + (diffuse * cbuf) + (lighting * 2.0)  [no sqrt()]
+                    float2 vpSize = max(float2(gCamRight.w, gCamUp.w), float2(1.0, 1.0));
+                    float2 spos = input.Position.xy / vpSize;
+                    float2 nv = float2(dot(N, gCamRight.xyz), dot(N, gCamUp.xyz));
+                    float ior = max(0.01, gRefractLightmap.x);
+                    float nTerm = saturate((dot(nv, nv) * 10.0) - 0.5);
+                    float3 bgCol = float3(0.0, 0.0, 0.0);
+                    float bgAlpha = 0.0;
+                    if (gRefractLightmap.w > 0.5)
                     {
-                        float st7F = pow(saturate(1.0 - NdotV), clamp(gSt7Params.w * 2.0, 0.8, 5.0));
-                        st7 += float3(st7F, st7F, st7F);
+                        float2 cuv = clamp(spos + nv * float2(1.0, -1.0) * (ior * float2(9.0 / 16.0, 1.0) * 0.08), 0.002, 0.998);
+                        float4 cbufSample = gRefractTex.Sample(gSamplerClamp, cuv);
+                        bgAlpha = saturate(cbufSample.a);
+                        bgCol = bgAlpha > 0.01 ? cbufSample.rgb / max(bgAlpha, 0.01) : float3(0.0, 0.0, 0.0);
                     }
-                    color += ambient * st7;
+                    // Over empty starfield, substitute a luminous ambient/rim/sun ice sheen so glass/ice remains bright and crystalline.
+                    float skyBand = saturate(R.y * 0.5 + 0.5);
+                    float ridge = pow(saturate(abs(RdotL)), 6.0);
+                    float rimBand = pow(saturate(1.0 - abs(NdotV)), 1.8);
+                    float3 iceBase = gAmbientColor.rgb * 0.85 + lerp(gRimColor.rgb * 0.95, gRimColor2.rgb * 1.15, skyBand);
+                    float3 fallbackIce = iceBase * (0.55 + 0.65 * rimBand) + sunCol * (0.20 + ridge * 1.35);
+                    float3 refracted = lerp(fallbackIce, bgCol, bgAlpha);
+                    color = (prod * (nTerm * nTerm)) + (albedo * refracted) + (lighting * 2.0) + emissive;
+                    color = saturate(color * exposure);
+                }
+                else
+                {
+                    color = (albedo * prod) + lighting + emissive;
+                    // Match cwlib brdf.cg ST7 port (BrdfPort.UNKNOWN = 7): color += ambcol * ST7
+                    if (any(gSt7Params.xyz > 0.0) || gSt7Params.w > 0.0)
+                    {
+                        float3 st7 = gSt7Params.xyz;
+                        if (gSt7Params.w > 0.0)
+                        {
+                            float st7F = pow(saturate(1.0 - saturate(NdotV)), clamp(gSt7Params.w * 2.0, 0.8, 5.0));
+                            st7 += float3(st7F, st7F, st7F);
+                        }
+                        color += ambient * st7;
+                    }
+                    // Match cwlib brdf.cg line 798: sqrt(abs(color * tintcol.rgb))
+                    color = sqrt(abs(color * exposure));
                 }
 
-                // Subtle distance fog for deep backdrop rooms
+                // Distance fog with cwlib brdf.cg fog color-correction (fogccparams from LevelSettings.zEffect*)
                 if (gFogColor.a > 0.001 && camDist > gRimColor.a)
                 {
                     float fogRange = max(1.0, gRimColor2.a - gRimColor.a);
                     float fogT = saturate((camDist - gRimColor.a) / fogRange) * gFogColor.a;
-                    color = lerp(color, SrgbToLinear(gFogColor.rgb), fogT);
+                    float fogCc = ((dot(color, float3(0.3, 0.6, 0.1)) + gFogCcParams.y) * gFogCcParams.x) + 1.0;
+                    float3 fogDisplay = sqrt(max(gFogColor.rgb, 0.0)) * max(fogCc, 0.0);
+                    color = lerp(color, fogDisplay, fogT);
                 }
 
-                // Exposure + ACES filmic tone mapping + encode back to sRGB
-                float exposure = max(0.35, gAmbientColor.a);
-                color = AcesToneMap(color * exposure);
-                color = LinearToSrgb(color);
-
+                color = saturate(color);
                 return float4(color * alpha, alpha);
             }
             """;
@@ -438,6 +536,11 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gRimColor;
                 float4 gRimColor2;
                 float4 gFogColor;
+                float4 gCamRight;
+                float4 gCamUp;
+                float4x4 gShadowViewProj;
+                float4 gShadowParams;
+                float4 gFogCcParams;
             };
 
             cbuffer AtmoCB : register(b1)
@@ -487,6 +590,23 @@ namespace LbpArchiveToolkit.Rendering
                 float3 glow = gAtmoColor.rgb * intensity;
                 // Premultiplied additive contribution
                 return float4(glow, saturate(intensity * 0.55));
+            }
+            """;
+
+        public const string ShadowHlsl = """
+            cbuffer ShadowCB : register(b0)
+            {
+                float4x4 gShadowWorldViewProj;
+            };
+
+            struct VSInput
+            {
+                float3 Position : POSITION;
+            };
+
+            float4 VS_Shadow(VSInput input) : SV_POSITION
+            {
+                return mul(float4(input.Position, 1.0), gShadowWorldViewProj);
             }
             """;
     }

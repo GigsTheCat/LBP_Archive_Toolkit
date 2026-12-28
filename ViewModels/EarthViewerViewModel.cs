@@ -887,7 +887,8 @@ namespace LbpArchiveToolkit.ViewModels
                             sharedMatMemo,
                             moonBody.OverridesByRegion,
                             applySkinning: true,
-                            boneLocalPoses: moonBody.BoneLocalPoses).ConfigureAwait(false);
+                            boneLocalPoses: moonBody.BoneLocalPoses,
+                            meshPreferredGame: earthMeshPreferredGame).ConfigureAwait(false);
                         if (realMoon != null)
                             moonLayersResolved = activeMoonLayers.Count(o => o.MaterialRef.HasValue && sharedMatMemo.TryGetValue(o.MaterialRef.Value.DisplayKey, out var md) && md != null);
                     }
@@ -1102,6 +1103,7 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 var staticKeys = new List<string>();
                 var dynamicKeys = new List<string>();
+                List<LbpPlanMeshInstance>? dynamicInstances = null;
 
                 if (backdrop.BackdropMeshRef.HasValue)
                     staticKeys.Add(backdrop.BackdropMeshRef.Value.DisplayKey);
@@ -1120,6 +1122,7 @@ namespace LbpArchiveToolkit.ViewModels
                         var info = LbpPlanReader.TryParseBackdrop(planBytes);
                         if (info != null)
                         {
+                            dynamicInstances = info.DynamicMeshInstances;
                             foreach (var r in info.StaticMeshRefs)
                             {
                                 if (!staticKeys.Contains(r.DisplayKey, StringComparer.OrdinalIgnoreCase))
@@ -1141,6 +1144,17 @@ namespace LbpArchiveToolkit.ViewModels
                     var asset = await LbpCommonMeshes.LoadStaticMeshAssetAsync(
                         key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
                     if (asset != null) loaded.Add(asset);
+                }
+
+                if (loaded.Count == 0 && dynamicInstances is { Count: > 0 })
+                {
+                    foreach (var inst in dynamicInstances.Take(8))
+                    {
+                        if (token.IsCancellationRequested || _isCleanedUp) return;
+                        var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
+                            inst.MeshRef.DisplayKey, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
+                        if (asset != null) loaded.Add(asset with { WorldTransform = inst.WorldTransform });
+                    }
                 }
 
                 if (loaded.Count == 0)

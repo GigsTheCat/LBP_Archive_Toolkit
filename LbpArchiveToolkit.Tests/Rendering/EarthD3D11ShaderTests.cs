@@ -473,6 +473,44 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpMaterialData_PrimaryAnimatedTextureBox_DoesNotStealEmissiveScrollFromStaticDiffuse()
+    {
+        // Mimic launchshirt_to.gmat: static DIFFUSE on unit 0, animated fade_scroll.tex on unit 3 (SELF_ILLUM).
+        var scrollAnim = new MaterialParamAnim(
+            "b7",
+            8,
+            new MaterialAnimKey(0f, 1f, 1f, 0f),
+            [new MaterialAnimKey(0f, 1f, 1f, 0f), new MaterialAnimKey(0f, 1f, 1f, -1f)]);
+
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            SelfIlluminationTextureSlot = 1,
+            HasEmissiveMaskAnimation = true,
+            Textures =
+            [
+                new LbpResourceRef(162224, "", 1),
+                new LbpResourceRef(162225, "", 1),
+                new LbpResourceRef(162230, "", 1),
+                new LbpResourceRef(105766, "", 1)
+            ],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(0, 0, 1f, 1f, 0f, 0f, null, null, SubType: 0),
+                new MaterialTextureBoxInfo(1, 0, 1f, 1f, 0f, 0f, null, null, SubType: 0),
+                new MaterialTextureBoxInfo(3, 0, 1f, 1f, 0f, 0f, scrollAnim, null, SubType: 0)
+            ]
+        };
+
+        Assert.Null(mat.PrimaryAnimatedTextureBox);
+        Assert.False(mat.HasUvAnimation);
+        Assert.True(mat.HasAnimation);
+        var sample = mat.SampleUvTransform(0.5);
+        Assert.Equal(0f, sample.OffsetX, 4);
+        Assert.Equal(0f, sample.OffsetY, 4);
+    }
+
+    [Fact]
     public void InferPreferredGameVersion_MapsLbpRevisionsToMatchingMeshGame()
     {
         Assert.Equal(1, LbpArchiveToolkit.ViewModels.EarthViewerViewModel.InferPreferredGameVersion(0x00000239));
@@ -528,6 +566,91 @@ public sealed class EarthD3D11ShaderTests
         Assert.Equal(16.0f, n0.ScaleX, 2);
         Assert.Equal(16.0f, n1.ScaleX, 2);
         Assert.NotEqual(n0.OffsetX, n1.OffsetX);
+
+        var a0 = mat.SampleNormalUvAffine(0.0, 10f, 10f);
+        Assert.True(a0.HasUv);
+        Assert.Equal(0.0f, a0.M00, 3);
+        Assert.Equal(16.0f, a0.M01, 2);
+    }
+
+    [Fact]
+    public void LbpMaterialData_StaticSubType0Offset_MatchesGfxAssemblerFormula()
+    {
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            Textures = [new LbpResourceRef(1, "", 1)],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(0, 0, 2.0f, 4.0f, 0.25f, 0.125f, null, null, SubType: 0)
+            ]
+        };
+
+        // GfxAssembler.java: static subType 0 uses uv * scale + offset (not (uv - offset) * scale).
+        var sample = mat.SampleUvTransform(0.0, 1.0f, 1.0f);
+        Assert.True(sample.HasUv);
+        Assert.Equal(2.0f, sample.ScaleX, 3);
+        Assert.Equal(4.0f, sample.ScaleY, 3);
+        Assert.Equal(0.25f, sample.OffsetX, 3);
+        Assert.Equal(0.125f, sample.OffsetY, 3);
+        Assert.Equal(0.0f, sample.ShearXY, 3);
+        Assert.Equal(0.0f, sample.ShearYX, 3);
+    }
+
+    [Fact]
+    public void LbpMaterialData_SubType1StaticMatrix_PreservesRotationTerms()
+    {
+        var mat = new LbpMaterialData
+        {
+            DiffuseTextureSlot = 0,
+            Textures = [new LbpResourceRef(1, "", 1)],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(0, 0, 2.0f, 2.0f, 0.1f, 0.2f, null, null, SubType: 1, M00: 0.0f, M01: 2.0f, M10: -2.0f, M11: 0.0f)
+            ]
+        };
+
+        var sample = mat.SampleUvTransform(0.0, 1.0f, 1.0f);
+        Assert.True(sample.HasUv);
+        Assert.Equal(0.0f, sample.ScaleX, 3);
+        Assert.Equal(2.0f, sample.ShearXY, 3);
+        Assert.Equal(-2.0f, sample.ShearYX, 3);
+        Assert.Equal(0.0f, sample.ScaleY, 3);
+        Assert.Equal(0.1f, sample.OffsetX, 3);
+        Assert.Equal(0.2f, sample.OffsetY, 3);
+    }
+
+    [Fact]
+    public void PlanetTextureCompositor_UnitBounds_WrapsHorizontallyWithoutVerticalPoleBleed()
+    {
+        // Solid bright red 2x2 sticker placed right at u=0.0, v=0.5 (straddles u=0/1 seam).
+        byte[] stickerPx = new byte[2 * 2 * 4];
+        for (int i = 0; i < 4; i++)
+        {
+            stickerPx[i * 4 + 0] = 0;
+            stickerPx[i * 4 + 1] = 0;
+            stickerPx[i * 4 + 2] = 255;
+            stickerPx[i * 4 + 3] = 255;
+        }
+        var cache = new Dictionary<string, DecodedStickerImage>
+        {
+            ["00000001"] = new(stickerPx, 2, 2)
+        };
+        var decals = new List<PlanetDecalInfo>
+        {
+            new(new LbpResourceRef(1, "", 1), U: 0.0f, V: 0.0f, XVecU: 0.15f, XVecV: 0f, YVecU: 0f, YVecV: 0.15f, ColorRgb565: 0xAD55, DecalType: 0, ScorchMark: false)
+        };
+
+        byte[] baseImg = new byte[32 * 32 * 4];
+        byte[] outImg = PlanetTextureCompositor.CompositeBgra(
+            baseImg, 32, 32, decals, cache, out int applied,
+            preserveAlpha: true, premultiplyOutput: false, uvBounds: new System.Windows.Rect(0, 0, 1, 1));
+
+        Assert.Equal(1, applied);
+        // Wrapped right edge at x=31, y=0 must receive the sticker.
+        Assert.True(outImg[(0 * 32 + 31) * 4 + 3] > 200);
+        // Opposite vertical edge at y=31 must NOT wrap from the north pole.
+        Assert.Equal(0, outImg[(31 * 32 + 0) * 4 + 3]);
     }
 
     [Fact]
@@ -703,15 +826,295 @@ public sealed class EarthD3D11ShaderTests
         Assert.Equal(0.45, decalMesh.TextureCoordinates[1].X, 4);
     }
 
+    [Fact]
+    public void LbpMeshData_BuildWpfMeshWithTangents_RemapsPackedTangents()
+    {
+        var mesh = new LbpMeshData
+        {
+            NumVerts = 3,
+            NumIndices = 3,
+            AttributeCount = 1,
+            PrimitiveType = LbpMeshData.PrimitiveTriangles,
+            Positions = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+            Normals = [new(0, 0, 1), new(0, 0, 1), new(0, 0, 1)],
+            Tangents = [new(1, 0, 0), new(0, 1, 0), new(-1, 0, 0)],
+            Uv0 = [new(0, 0), new(1, 0), new(0, 1)],
+            RawIndices = [2, 0, 1],
+            Primitives = [new LbpMeshPrimitive(null, 0, 2, 0, 3, 0)]
+        };
+
+        var geom = mesh.BuildWpfMeshWithTangents(mesh.Primitives[0], out var tangents, uvChannel: 0);
+        Assert.NotNull(geom);
+        Assert.NotNull(tangents);
+        Assert.Equal(3, tangents!.Length);
+        Assert.Equal(new System.Windows.Media.Media3D.Vector3D(-1, 0, 0), tangents[0]);
+        Assert.Equal(new System.Windows.Media.Media3D.Vector3D(1, 0, 0), tangents[1]);
+        Assert.Equal(new System.Windows.Media.Media3D.Vector3D(0, 1, 0), tangents[2]);
+    }
+
+    [Fact]
+    public void LbpMaterialData_ComputeSpecularPower_MatchesCwlibWithoutArtificialFloor()
+    {
+        var lowGloss = new LbpMaterialData { CosinePower = 0.25f, ReflectionBlur = 0.1f, HasSpecularPort = true };
+        Assert.Equal(5.5, lowGloss.ComputeSpecularPower(), 3);
+    }
+
+    [Fact]
+    public void LbpStaticMeshData_TryParse_PreservesLightmapRisemapFallmapRefs()
+    {
+        var lmRef = new LbpResourceRef(1001, string.Empty, LbpResourceContainer.ResTypeTexture);
+        var rmRef = new LbpResourceRef(1002, string.Empty, LbpResourceContainer.ResTypeTexture);
+        var fmRef = new LbpResourceRef(1003, string.Empty, LbpResourceContainer.ResTypeTexture);
+
+        // 3 vertices (96 bytes) + 3 indices (6 bytes)
+        var data = new byte[96 + 6];
+        data[97] = 0; data[99] = 1; data[101] = 2;
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "SMH",
+            Method = (byte)'b',
+            RevisionHead = 0x00000360,
+            MeshInfo = new StaticMeshHeaderInfo(
+                lmRef, rmRef, fmRef,
+                IndexBufferSize: 6,
+                VertexStreamSize: 96,
+                Primitives: [new StaticMeshPrimitiveInfo(null, 0, 0, 3, LbpStaticMeshData.PrimitiveTriangles)]),
+            Data = data
+        };
+
+        var parsed = LbpStaticMeshData.TryParse(container);
+        Assert.NotNull(parsed);
+        Assert.Equal(lmRef, parsed!.LightmapRef);
+        Assert.Equal(rmRef, parsed.RisemapRef);
+        Assert.Equal(fmRef, parsed.FallmapRef);
+    }
+
+    [Fact]
+    public void PlanetBackdropData_GetEffectiveSettings_UsesFirstPresetWhenMainIsDefault()
+    {
+        var defaultMain = new PlanetLevelSettingsData(
+            SunPosition: new System.Windows.Media.Media3D.Vector3D(0.87, 0.99, 0.59),
+            SunPositionScale: 1f,
+            SunColor: new PlanetColorRgba(1.00f, 0.90f, 0.80f, 1f),
+            AmbientColor: new PlanetColorRgba(0.20f, 0.30f, 0.40f, 1f),
+            SunMultiplier: 1.0f,
+            Exposure: 1.0f,
+            FogColor: new PlanetColorRgba(0f, 0f, 0f, 1f),
+            FogNear: 1000f,
+            FogFar: 4000f,
+            RimColor: new PlanetColorRgba(0.30f, 0.20f, 0.10f, 1f),
+            RimColor2: new PlanetColorRgba(0.30f, 0.40f, 0.50f, 1f),
+            BakedShadowAmount: 0f, BakedShadowBlur: 0f, BakedAOBias: 0f, BakedAOScale: 1f, DynamicAOAmount: 0f,
+            DofNear: 0f, DofFar: 0f, ZEffectAmount: 0f, ZEffectBright: 0f, ZEffectContrast: 0f);
+
+        var preset0 = defaultMain with
+        {
+            AmbientColor = new PlanetColorRgba(0.82f, 0.73f, 0.99f, 1f),
+            RimColor = new PlanetColorRgba(0.10f, 0.50f, 0.96f, 1f),
+            RimColor2 = new PlanetColorRgba(0.89f, 0.03f, 0.97f, 1f),
+            SunMultiplier = 1.62f
+        };
+
+        var backdropUsingDefault = new PlanetBackdropData(null, defaultMain, [preset0], "", null);
+        Assert.True(PlanetBackdropData.IsDefaultLevelSettings(defaultMain));
+        Assert.Same(preset0, backdropUsingDefault.GetEffectiveSettings());
+
+        var customMain = defaultMain with { AmbientColor = new PlanetColorRgba(0.91f, 0.41f, 1.01f, 1f) };
+        var backdropUsingCustom = new PlanetBackdropData(null, customMain, [preset0], "", null);
+        Assert.False(PlanetBackdropData.IsDefaultLevelSettings(customMain));
+        Assert.Same(customMain, backdropUsingCustom.GetEffectiveSettings());
+
+        var backdropNullMain = new PlanetBackdropData(null, null, [preset0], "", null);
+        Assert.Same(preset0, backdropNullMain.GetEffectiveSettings());
+    }
+
+    [Fact]
+    public void LbpMaterialData_TryParse_ReadsExtraBrdfPorts()
+    {
+        var w = new List<byte>();
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void ZeroBytes(List<byte> b, int n) { for (int i = 0; i < n; i++) b.Add(0); }
+
+        I32(w, 0x2708); // flags
+        F32(w, 0.5f);   // alphaTestLevel
+        w.Add(0); w.Add(0); w.Add(1); // alphaLayer, alphaMode, shadowCastMode
+        F32(w, 0.3f); F32(w, 1.0f); F32(w, 1.0f); F32(w, 0.01f);
+        for (int i = 0; i < 4; i++) I32(w, 0); // blobOffsets (ver 0x340 -> 4)
+        I32(w, 0); // ps3BinaryCode len
+
+        // textures: slot 0 = aniso, slot 1 = colorCorrection, slot 2 = toonRamp
+        I32(w, 0); w.Add(2); I32(w, 5001);
+        I32(w, 0); w.Add(2); I32(w, 5002);
+        I32(w, 0); w.Add(2); I32(w, 5003);
+        for (int i = 3; i < 8; i++) { I32(w, 0); w.Add(0); }
+        I32(w, 0); I32(w, 0); // wrapS, wrapT
+
+        // Boxes: [0] OUTPUT, [1] TEX(0), [2] TEX(1), [3] TEX(2), [4] CONSTANT
+        I32(w, 5);
+        void WriteBox(int type, int unit = 0)
+        {
+            I32(w, type);
+            I32(w, 8);
+            for (int i = 0; i < 8; i++) I32(w, i == 5 ? unit : 0);
+            ZeroBytes(w, 16);
+            I32(w, 0);
+            for (int a = 0; a < 2; a++)
+            {
+                ZeroBytes(w, 16);
+                I32(w, 0);
+                I32(w, 0);
+                w.Add(0);
+            }
+        }
+        WriteBox(0);
+        WriteBox(1, unit: 0);
+        WriteBox(1, unit: 1);
+        WriteBox(1, unit: 2);
+        WriteBox(4);
+
+        // Wires to OUTPUT ports: ANISO(170), COLOR_CORRECTION(172), FUZZ(173), TOON_RAMP(175)
+        I32(w, 4);
+        void WriteWire(int bf, int bt, byte pt)
+        {
+            I32(w, bf); I32(w, bt); w.Add(0); w.Add(pt); ZeroBytes(w, 5);
+        }
+        WriteWire(1, 0, 170);
+        WriteWire(2, 0, 172);
+        WriteWire(4, 0, 173);
+        WriteWire(3, 0, 175);
+
+        var mat = LbpMaterialData.TryParse(new LbpResourceContainer { ResourceMagic = "GMT", RevisionHead = 0x340, CompressionFlags = 0, Data = [.. w] });
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasAnisoPort);
+        Assert.True(mat.HasColorCorrectionPort);
+        Assert.True(mat.HasFuzzPort);
+        Assert.True(mat.HasToonRampPort);
+        Assert.Equal(0, mat.AnisoTextureSlot);
+        Assert.Equal(1, mat.ColorCorrectionTextureSlot);
+        Assert.Equal(2, mat.ToonRampTextureSlot);
+        Assert.Equal(5001u, mat.AnisoTextureRef!.Value.Guid);
+        Assert.Equal(5002u, mat.ColorCorrectionTextureRef!.Value.Guid);
+        Assert.Equal(5003u, mat.ToonRampTextureRef!.Value.Guid);
+    }
+
+    [Fact]
+    public void PlanetEyetoyData_RecordAndBodyProperty_PreserveFields()
+    {
+        var frameRef = new LbpResourceRef(9001, string.Empty, LbpResourceContainer.ResTypeTexture);
+        var maskRef = new LbpResourceRef(9002, string.Empty, LbpResourceContainer.ResTypeTexture);
+        var bgRef = new LbpResourceRef(9003, string.Empty, LbpResourceContainer.ResTypeTexture);
+        float[] cc = [1f, 0.9f, 0.8f, 0f, 0.1f, 0.2f];
+        var entry = new PlanetEyetoyData(frameRef, maskRef, System.Windows.Media.Media3D.Matrix3D.Identity, cc, bgRef);
+        var body = new PlanetBodyData("earth2", null, [], [], [], EyetoyData: [entry]);
+
+        Assert.NotNull(body.EyetoyData);
+        Assert.Single(body.EyetoyData!);
+        Assert.Equal(frameRef, body.EyetoyData![0].FrameRef);
+        Assert.Equal(maskRef, body.EyetoyData![0].MaskRef);
+        Assert.Equal(bgRef, body.EyetoyData![0].BackgroundRef);
+        Assert.Equal(6, body.EyetoyData![0].ColorCorrection.Length);
+    }
+
     [Theory]
     [InlineData(EarthShaders.MainHlsl, "VS_Main", "vs_5_0")]
     [InlineData(EarthShaders.MainHlsl, "PS_Main", "ps_5_0")]
     [InlineData(EarthShaders.AtmosphereHlsl, "VS_Atmo", "vs_5_0")]
     [InlineData(EarthShaders.AtmosphereHlsl, "PS_Atmo", "ps_5_0")]
+    [InlineData(EarthShaders.ShadowHlsl, "VS_Shadow", "vs_5_0")]
     public void HlslShaders_CompileCleanly(string source, string entryPoint, string profile)
     {
         var bytecode = Compiler.Compile(source, entryPoint, $"{entryPoint}.hlsl", profile);
         Assert.True(bytecode.Length > 0, $"Shader {entryPoint} ({profile}) produced empty bytecode.");
+    }
+
+    [Fact]
+    public void PlanetDecorationInfo_PreservesHasShadowAndCastShadows()
+    {
+        var meshRef = new LbpResourceRef(1234, string.Empty, LbpResourceContainer.ResTypeMesh);
+        var defaultDecor = new PlanetDecorationInfo(meshRef, System.Windows.Media.Media3D.Matrix3D.Identity, -1, 0, 0f, 0f, 0f, 0, 1f, false, 0u);
+        Assert.True(defaultDecor.HasShadow);
+        Assert.Equal((byte)0, defaultDecor.CastShadows); // ShadowType.ALWAYS = 0
+
+        var noShadow = defaultDecor with { HasShadow = false, CastShadows = 1 }; // ShadowType.NEVER = 1
+        Assert.False(noShadow.HasShadow);
+        Assert.Equal((byte)1, noShadow.CastShadows);
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_ExtractsPerThingWorldTransforms()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        // Build a synthetic RPlan thingData (version 0x360, uncompressed integers).
+        var td = new List<byte>();
+        td.Add(0xAA); // Thing header marker
+        I32(td, 42);  // uid
+        I32(td, 0);   // parent = null
+        I32(td, 0);   // groupHead = null
+        I32(td, 0);   // oldEmitter = null
+        td.Add(0); td.Add(0); // createdBy
+        td.Add(0); td.Add(0); // changedBy
+        I32(td, 0);   // planGUID
+        td.Add(0);    // flags byte (v >= 0x341)
+        I32(td, 0);   // partsRevision
+        U64(td, (1UL << 3) | (1UL << 4)); // Part.RENDER_MESH | Part.POS
+
+        // PRenderMesh
+        I32(td, 1);    // refId
+        I32(td, 0);    // resource flags (v > 0x22e)
+        td.Add(2); I32(td, 77777); // MESH descriptor (guid=77777)
+        I32(td, 0);    // boneCount
+        I32(td, 0);    // ANIMATION resource flags (v > 0x22e)
+        td.Add(0);     // ANIMATION descriptor = null
+        F32(td, 0);    // animPos
+        F32(td, 1);    // animSpeed
+        td.Add(1);     // animLoop
+        F32(td, 0);    // loopStart
+        F32(td, 1);    // loopEnd
+        I32(td, -1);   // editorColor (v > 0x31a)
+        td.Add(0);     // castShadows
+        td.Add(0);     // RTTEnable
+        td.Add(3);     // visibilityFlags
+        F32(td, 1);    // poppetRenderScale
+
+        // PPos (v >= 0x341 omits localPosition)
+        I32(td, 2);    // refId
+        I32(td, 0);    // thingOfWhichIAmABone = null
+        I32(td, 0);    // animHash
+        WriteM44Translation(td, 12f, 34f, 56f);
+
+        var data = new List<byte>();
+        I32(data, 0x360);     // embedded revision head
+        I32(data, td.Count);  // thingData length
+        data.AddRange(td);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(77777u, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.DynamicMeshInstances);
+        Assert.Single(info.DynamicMeshInstances!);
+        Assert.Equal(77777u, info.DynamicMeshInstances![0].MeshRef.Guid);
+        Assert.Equal(12.0, info.DynamicMeshInstances[0].WorldTransform.OffsetX, 3);
+        Assert.Equal(34.0, info.DynamicMeshInstances[0].WorldTransform.OffsetY, 3);
+        Assert.Equal(56.0, info.DynamicMeshInstances[0].WorldTransform.OffsetZ, 3);
     }
 
     [Fact]

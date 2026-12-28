@@ -35,6 +35,7 @@ namespace LbpArchiveToolkit.Utils
         public byte PrimitiveType { get; init; } = PrimitiveTriangles;
         public Point3D[] Positions { get; init; } = [];
         public Vector3D[] Normals { get; init; } = [];
+        public Vector3D[] Tangents { get; init; } = [];
         public Point[] Uv0 { get; init; } = [];
         public Point[] Uv1 { get; init; } = [];
         public Point[] UvDecal { get; init; } = [];
@@ -159,15 +160,21 @@ namespace LbpArchiveToolkit.Utils
                     positions[i] = new Point3D(x, y, z);
                 }
 
-                // Decode 24-bit packed normals from skinning stream (offset +4 per 16-byte vertex).
+                // Decode 24-bit packed normals (+4) and tangents (+8) from skinning stream per cwlib RMesh.java:
+                //   u8 w2, w1, w0, b1, u24 norm, u8 b2, u24 tangent, u8 b3, u24 smoothnormal, u8 b4
                 var normals = new Vector3D[numVerts];
+                var tangents = new Vector3D[numVerts];
                 if (skinStream.Length == streamSize)
                 {
                     for (int i = 0; i < numVerts; i++)
                     {
-                        int o = i * 16 + 4;
-                        int packed = (skinStream[o] << 16) | (skinStream[o + 1] << 8) | skinStream[o + 2];
-                        normals[i] = LbpBinaryReader.UnpackNormal24(packed);
+                        int o = i * 16;
+                        int packedN = (skinStream[o + 4] << 16) | (skinStream[o + 5] << 8) | skinStream[o + 6];
+                        normals[i] = LbpBinaryReader.UnpackNormal24(packedN);
+
+                        int packedT = (skinStream[o + 8] << 16) | (skinStream[o + 9] << 8) | skinStream[o + 10];
+                        var t = LbpBinaryReader.UnpackNormal24(packedT);
+                        tangents[i] = t.LengthSquared > 1e-8 ? t : new Vector3D(0, 0, 0);
                     }
                 }
                 else
@@ -237,6 +244,7 @@ namespace LbpArchiveToolkit.Utils
                     PrimitiveType = primitiveType,
                     Positions = positions,
                     Normals = normals,
+                    Tangents = tangents,
                     Uv0 = uvs,
                     Uv1 = uv1s,
                     UvDecal = decalUvs,
@@ -382,6 +390,8 @@ namespace LbpArchiveToolkit.Utils
 
             var skinnedPositions = new Point3D[NumVerts];
             var skinnedNormals = new Vector3D[NumVerts];
+            bool hasTangents = Tangents.Length == NumVerts;
+            var skinnedTangents = hasTangents ? new Vector3D[NumVerts] : [];
             int expectedSkinBytes = NumVerts * 16;
 
             if (SkinStream.Length == expectedSkinBytes)
@@ -404,6 +414,7 @@ namespace LbpArchiveToolkit.Utils
 
                     var srcPos = Positions[i];
                     var srcNorm = Normals[i];
+                    var srcTan = hasTangents ? Tangents[i] : default;
 
                     if (rw0 == 0xFF)
                     {
@@ -411,6 +422,12 @@ namespace LbpArchiveToolkit.Utils
                         var n = skinMatrices[j0].Transform(srcNorm);
                         if (n.LengthSquared > 1e-12) n.Normalize();
                         skinnedNormals[i] = n;
+                        if (hasTangents && srcTan.LengthSquared > 1e-8)
+                        {
+                            var t = skinMatrices[j0].Transform(srcTan);
+                            if (t.LengthSquared > 1e-12) t.Normalize();
+                            skinnedTangents[i] = t;
+                        }
                     }
                     else
                     {
@@ -422,6 +439,12 @@ namespace LbpArchiveToolkit.Utils
                             var n = skinMatrices[j0].Transform(srcNorm);
                             if (n.LengthSquared > 1e-12) n.Normalize();
                             skinnedNormals[i] = n;
+                            if (hasTangents && srcTan.LengthSquared > 1e-8)
+                            {
+                                var t = skinMatrices[j0].Transform(srcTan);
+                                if (t.LengthSquared > 1e-12) t.Normalize();
+                                skinnedTangents[i] = t;
+                            }
                         }
                         else
                         {
@@ -449,6 +472,20 @@ namespace LbpArchiveToolkit.Utils
                                 n0.Z * w0 + n1.Z * w1 + n2.Z * w2 + n3.Z * w3);
                             if (n.LengthSquared > 1e-12) n.Normalize();
                             skinnedNormals[i] = n;
+
+                            if (hasTangents && srcTan.LengthSquared > 1e-8)
+                            {
+                                var t0 = skinMatrices[j0].Transform(srcTan);
+                                var t1 = skinMatrices[j1].Transform(srcTan);
+                                var t2 = skinMatrices[j2].Transform(srcTan);
+                                var t3 = skinMatrices[j3].Transform(srcTan);
+                                var t = new Vector3D(
+                                    t0.X * w0 + t1.X * w1 + t2.X * w2 + t3.X * w3,
+                                    t0.Y * w0 + t1.Y * w1 + t2.Y * w2 + t3.Y * w3,
+                                    t0.Z * w0 + t1.Z * w1 + t2.Z * w2 + t3.Z * w3);
+                                if (t.LengthSquared > 1e-12) t.Normalize();
+                                skinnedTangents[i] = t;
+                            }
                         }
                     }
                 }
@@ -462,6 +499,12 @@ namespace LbpArchiveToolkit.Utils
                     var n = rootMatrix.Transform(Normals[i]);
                     if (n.LengthSquared > 1e-12) n.Normalize();
                     skinnedNormals[i] = n;
+                    if (hasTangents && Tangents[i].LengthSquared > 1e-8)
+                    {
+                        var t = rootMatrix.Transform(Tangents[i]);
+                        if (t.LengthSquared > 1e-12) t.Normalize();
+                        skinnedTangents[i] = t;
+                    }
                 }
             }
 
@@ -475,6 +518,7 @@ namespace LbpArchiveToolkit.Utils
                 PrimitiveType = PrimitiveType,
                 Positions = skinnedPositions,
                 Normals = skinnedNormals,
+                Tangents = skinnedTangents,
                 Uv0 = Uv0,
                 Uv1 = Uv1,
                 UvDecal = UvDecal,
@@ -679,8 +723,12 @@ namespace LbpArchiveToolkit.Utils
         public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, bool useDecalUv = false) =>
             BuildWpfMesh(prim, useDecalUv ? -1 : 0);
 
-        public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, int uvChannel)
+        public MeshGeometry3D? BuildWpfMesh(LbpMeshPrimitive prim, int uvChannel) =>
+            BuildWpfMeshWithTangents(prim, out _, uvChannel);
+
+        public MeshGeometry3D? BuildWpfMeshWithTangents(LbpMeshPrimitive prim, out Vector3D[]? packedTangents, int uvChannel = 0)
         {
+            packedTangents = null;
             int[] tris = ExpandTriangles(prim);
             if (tris.Length < 3) return null;
 
@@ -690,6 +738,8 @@ namespace LbpArchiveToolkit.Utils
                 1 when Uv1.Length == NumVerts => Uv1,
                 _ => Uv0
             };
+            bool hasTangents = Tangents.Length == NumVerts;
+            var tanList = hasTangents ? new List<Vector3D>() : null;
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -705,6 +755,7 @@ namespace LbpArchiveToolkit.Utils
                     mesh.Positions.Add(Positions[srcIdx]);
                     mesh.Normals.Add(Normals[srcIdx]);
                     mesh.TextureCoordinates.Add(uvSource[srcIdx]);
+                    tanList?.Add(Tangents[srcIdx]);
                 }
 
                 mesh.TriangleIndices.Add(dstIdx);
@@ -712,6 +763,8 @@ namespace LbpArchiveToolkit.Utils
 
             if (mesh.TriangleIndices.Count < 3) return null;
             mesh.Freeze();
+            if (tanList != null)
+                packedTangents = [.. tanList];
             return mesh;
         }
 

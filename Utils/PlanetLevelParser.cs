@@ -17,6 +17,13 @@ namespace LbpArchiveToolkit.Utils
         sbyte Brightness,
         int LayerIndex);
 
+    public sealed record PlanetEyetoyData(
+        LbpResourceRef? FrameRef,
+        LbpResourceRef? MaskRef,
+        Matrix3D Matrix,
+        float[] ColorCorrection,
+        LbpResourceRef? BackgroundRef);
+
     public sealed record PlanetBodyData(
         string ScriptName,
         LbpResourceRef? MeshRef,
@@ -24,7 +31,8 @@ namespace LbpArchiveToolkit.Utils
         List<PlanetDecorationInfo> Decorations,
         List<PlanetRegionOverride> MaterialOverrides,
         IReadOnlyList<Matrix3D>? BoneLocalPoses = null,
-        int EditorColor = -1)
+        int EditorColor = -1,
+        IReadOnlyList<PlanetEyetoyData>? EyetoyData = null)
     {
         public Dictionary<uint, PlanetRegionOverride> OverridesByRegion { get; } =
             BuildRegionMap(MaterialOverrides);
@@ -73,7 +81,37 @@ namespace LbpArchiveToolkit.Utils
         PlanetLevelSettingsData? MainSettings,
         IReadOnlyList<PlanetLevelSettingsData> Presets,
         string BackdropAmbience,
-        LbpResourceRef? BackdropMeshRef);
+        LbpResourceRef? BackdropMeshRef)
+    {
+        /// <summary>
+        /// Returns the active planet lighting settings. Many real LBP2/LBP3 planet archives leave
+        /// <see cref="MainSettings"/> at the unedited <c>LevelSettings</c> C++ default
+        /// (ambient=(0.20,0.30,0.40), sun=(1.00,0.90,0.80), fog=1000..4000) while storing the real
+        /// Pod/planet lighting inside <see cref="Presets"/>[0].
+        /// </summary>
+        public PlanetLevelSettingsData? GetEffectiveSettings()
+        {
+            if (MainSettings == null)
+                return Presets.Count > 0 ? Presets[0] : null;
+            if (Presets.Count > 0 && IsDefaultLevelSettings(MainSettings))
+                return Presets[0];
+            return MainSettings;
+        }
+
+        public static bool IsDefaultLevelSettings(PlanetLevelSettingsData s)
+        {
+            static bool Near(float a, float b, float eps = 0.03f) => Math.Abs(a - b) <= eps;
+
+            return Near((float)s.SunPosition.X, 0.87f, 0.05f) &&
+                   Near((float)s.SunPosition.Y, 0.99f, 0.05f) &&
+                   Near((float)s.SunPosition.Z, 0.59f, 0.05f) &&
+                   Near(s.SunColor.R, 1.00f) && Near(s.SunColor.G, 0.90f) && Near(s.SunColor.B, 0.80f) &&
+                   Near(s.AmbientColor.R, 0.20f) && Near(s.AmbientColor.G, 0.30f) && Near(s.AmbientColor.B, 0.40f) &&
+                   Near(s.RimColor.R, 0.30f) && Near(s.RimColor.G, 0.20f) && Near(s.RimColor.B, 0.10f) &&
+                   Near(s.RimColor2.R, 0.30f) && Near(s.RimColor2.G, 0.40f) && Near(s.RimColor2.B, 0.50f) &&
+                   Near(s.FogNear, 1000f, 10f) && Near(s.FogFar, 4000f, 10f);
+        }
+    }
 
     public sealed record PlanetLevelData(
         int RevisionHead,
@@ -169,7 +207,7 @@ namespace LbpArchiveToolkit.Utils
 
             try
             {
-                var visitedRenderMeshes = new Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)>();
+                var visitedRenderMeshes = new Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor, byte CastShadows)>();
                 earth = TryParseNamedPlanetBody(container, Earth2Marker, "earth2", LbpCommonMeshes.EarthMeshGuid, visitedRenderMeshes, searchStart: 0);
                 moon = TryParseNamedPlanetBody(container, Moon2Marker, "moon2", LbpCommonMeshes.MoonMeshGuid, visitedRenderMeshes, searchStart: 0);
                 exactSuccess = earth != null || moon != null;
@@ -219,7 +257,7 @@ namespace LbpArchiveToolkit.Utils
             byte[] marker,
             string bodyName,
             uint defaultMeshGuid,
-            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visitedRenderMeshes,
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor, byte CastShadows)> visitedRenderMeshes,
             int searchStart)
         {
             byte[] data = container.Data;
@@ -241,13 +279,14 @@ namespace LbpArchiveToolkit.Utils
             };
 
             var stickers = new List<PlanetDecalInfo>();
+            List<PlanetEyetoyData>? eyetoyData = null;
             var decorations = new List<PlanetDecorationInfo>();
             var overrides = new List<PlanetRegionOverride>();
             LbpResourceRef? meshRef = new(defaultMeshGuid, string.Empty, LbpResourceContainer.ResTypeMesh);
 
             if (hasStickers)
             {
-                stickers = ReadPStickers(r, version, subVersion, container.BranchId, container.BranchRevision);
+                (stickers, eyetoyData) = ReadPStickersWithEyetoy(r, version, subVersion, container.BranchId, container.BranchRevision);
             }
 
             if (hasDecorations)
@@ -265,7 +304,7 @@ namespace LbpArchiveToolkit.Utils
 
             var boneLocalPoses = TryExtractBoneLocalPoses(container, namePos, bodyName, out int editorColor);
 
-            return new PlanetBodyData(bodyName, meshRef, stickers, decorations, overrides, boneLocalPoses, editorColor);
+            return new PlanetBodyData(bodyName, meshRef, stickers, decorations, overrides, boneLocalPoses, editorColor, eyetoyData);
         }
 
         private static Matrix3D[]? TryExtractBoneLocalPoses(
@@ -524,7 +563,7 @@ namespace LbpArchiveToolkit.Utils
             return null;
         }
 
-        private static void SkipThingTailFlags(
+        internal static void SkipThingTailFlags(
             LbpBinaryReader r,
             int version,
             int subVersion,
@@ -552,7 +591,7 @@ namespace LbpArchiveToolkit.Utils
             }
         }
 
-        private static ulong ReadPartFlagsU64(LbpBinaryReader r, byte[] data)
+        internal static ulong ReadPartFlagsU64(LbpBinaryReader r, byte[] data)
         {
             if (r.CompressedIntegers)
                 return r.ReadUleb128();
@@ -658,14 +697,22 @@ namespace LbpArchiveToolkit.Utils
             return v;
         }
 
-        private static List<PlanetDecalInfo> ReadPStickers(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
+        private static List<PlanetDecalInfo> ReadPStickers(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0) =>
+            ReadPStickersWithEyetoy(r, version, subVersion, branchId, branchRev).Decals;
+
+        private static (List<PlanetDecalInfo> Decals, List<PlanetEyetoyData>? EyetoyData) ReadPStickersWithEyetoy(
+            LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
         {
             int refId = r.ReadI32();
-            if (refId == 0) return [];
-            return ReadPStickersBody(r, version, subVersion, branchId, branchRev);
+            if (refId == 0) return ([], null);
+            return ReadPStickersBodyWithEyetoy(r, version, subVersion, branchId, branchRev);
         }
 
-        private static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
+        private static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0) =>
+            ReadPStickersBodyWithEyetoy(r, version, subVersion, branchId, branchRev).Decals;
+
+        private static (List<PlanetDecalInfo> Decals, List<PlanetEyetoyData>? EyetoyData) ReadPStickersBodyWithEyetoy(
+            LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
         {
             int decalCount = r.ReadI32();
             if (decalCount < 0 || decalCount > 4096)
@@ -701,26 +748,32 @@ namespace LbpArchiveToolkit.Utils
             }
 
             // eyetoyData (>= 0x15d)
+            List<PlanetEyetoyData>? eyetoyList = null;
             if (version >= 0x15d)
             {
                 int etCount = r.ReadI32();
                 if (etCount < 0 || etCount > 256)
                     throw new InvalidOperationException($"Invalid eyetoyData count: {etCount}");
+                if (etCount > 0)
+                    eyetoyList = new List<PlanetEyetoyData>(etCount);
                 for (int i = 0; i < etCount; i++)
                 {
                     if (version >= 0x15e)
                     {
-                        _ = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
-                        _ = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
-                        _ = r.ReadM44();
-                        r.Position += 24; // ColorCorrection (6 floats)
-                        if (version > 0x39f)
-                            _ = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
+                        var frameRef = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
+                        var maskRef = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture);
+                        var mat = r.ReadM44();
+                        var cc = new float[6];
+                        for (int c = 0; c < 6; c++) cc[c] = r.ReadF32(); // ColorCorrection (6 floats)
+                        LbpResourceRef? bgRef = version > 0x39f
+                            ? r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeTexture)
+                            : null;
+                        eyetoyList!.Add(new PlanetEyetoyData(frameRef, maskRef, mat, cc, bgRef));
                     }
                 }
             }
 
-            return decals;
+            return (decals, eyetoyList);
         }
 
         private static PlanetDecalInfo? ReadDecal(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0)
@@ -777,7 +830,7 @@ namespace LbpArchiveToolkit.Utils
             int subVersion,
             short branchId,
             short branchRev,
-            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visitedRenderMeshes)
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor, byte CastShadows)> visitedRenderMeshes)
         {
             int refId = r.ReadI32();
             if (refId == 0) return [];
@@ -789,7 +842,7 @@ namespace LbpArchiveToolkit.Utils
             var list = new List<PlanetDecorationInfo>(count);
             for (int i = 0; i < count; i++)
             {
-                var (meshRef, editorColor) = ReadPRenderMeshRef(r, version, visitedRenderMeshes);
+                var (meshRef, editorColor, castShadows) = ReadPRenderMeshRef(r, version, visitedRenderMeshes);
                 var offset = r.ReadM44();
                 int parentBone = r.ReadI32();
                 int parentTriVert = r.ReadI32();
@@ -802,7 +855,7 @@ namespace LbpArchiveToolkit.Utils
 
                 if (version >= 0x214) _ = r.ReadI16(); // placedBy
                 bool reversed = r.ReadBool();
-                if (subVersion >= 0xc4) _ = r.ReadBool(); // hasShadow
+                bool hasShadow = subVersion < 0xc4 || r.ReadBool(); // hasShadow (default true before subVersion 0xc4)
                 if (subVersion >= 0x16c) _ = r.ReadBool(); // isQuest
                 if (version >= 0x215) _ = r.ReadI32(); // playModeFrame
                 uint planGuid = version >= 0x25b ? r.ReadU32() : 0u;
@@ -822,20 +875,22 @@ namespace LbpArchiveToolkit.Utils
                         decorationScale,
                         reversed,
                         planGuid,
-                        editorColor));
+                        editorColor,
+                        hasShadow,
+                        castShadows));
                 }
             }
 
             return list;
         }
 
-        private static (LbpResourceRef? MeshRef, int EditorColor) ReadPRenderMeshRef(
+        private static (LbpResourceRef? MeshRef, int EditorColor, byte CastShadows) ReadPRenderMeshRef(
             LbpBinaryReader r,
             int version,
-            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor)> visited)
+            Dictionary<int, (LbpResourceRef? MeshRef, int EditorColor, byte CastShadows)> visited)
         {
             int refId = r.ReadI32();
-            if (refId == 0) return (null, -1);
+            if (refId == 0) return (null, -1, 0);
             if (visited.TryGetValue(refId, out var existing))
                 return existing;
 
@@ -867,7 +922,7 @@ namespace LbpArchiveToolkit.Utils
                 editorColor = (0xFF << 24) | (rv << 16) | (g << 8) | b;
             }
 
-            _ = r.ReadByte(); // castShadows
+            byte castShadows = r.ReadByte(); // ShadowType: 0=ALWAYS, 1=NEVER, 2=IF_ON_SCREEN
             _ = r.ReadBool(); // RTTEnable
             _ = r.ReadByte(); // visibilityFlags
             _ = r.ReadF32();  // poppetRenderScale
@@ -878,7 +933,7 @@ namespace LbpArchiveToolkit.Utils
                 _ = r.ReadF32(); // parentDistanceSide
             }
 
-            var result = (meshRef, editorColor);
+            var result = (meshRef, editorColor, castShadows);
             visited[refId] = result;
             return result;
         }

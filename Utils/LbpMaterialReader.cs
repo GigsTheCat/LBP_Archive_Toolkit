@@ -55,11 +55,24 @@ namespace LbpArchiveToolkit.Utils
         float OffsetY,
         MaterialParamAnim? Anim1,
         MaterialParamAnim? Anim2,
-        int SubType = 0)
+        int SubType = 0,
+        float M00 = 1.0f,
+        float M01 = 0.0f,
+        float M10 = 0.0f,
+        float M11 = 1.0f)
     {
         public bool HasUvAnimation =>
             (Anim1?.HasKeyframes == true) || (Anim2?.HasKeyframes == true);
     }
+
+    public readonly record struct MaterialUvAffine(
+        bool HasUv,
+        float M00,
+        float M01,
+        float OffsetX,
+        float M10,
+        float M11,
+        float OffsetY);
 
     public sealed record MaterialGraphNode(
         int Type,
@@ -83,7 +96,9 @@ namespace LbpArchiveToolkit.Utils
         bool HasColor,
         byte ColorR,
         byte ColorG,
-        byte ColorB);
+        byte ColorB,
+        float ShearXY = 0.0f,
+        float ShearYX = 0.0f);
 
     public readonly record struct MaterialAnimSample(
         bool HasUv,
@@ -130,6 +145,12 @@ namespace LbpArchiveToolkit.Utils
         private const int BrdfPortRimLight = 5;
         private const int BrdfPortReflect = 6;
         private const int BrdfPortSt7 = 7;
+        private const int BrdfPortAniso = 170;
+        private const int BrdfPortTrans = 171;
+        private const int BrdfPortColorCorrection = 172;
+        private const int BrdfPortFuzz = 173;
+        private const int BrdfPortBrdfReflectance = 174;
+        private const int BrdfPortToonRamp = 175;
         private const int GfxFlagTwoSided = 0x1;
         private const int GfxFlagSpecular = 0x40;
         private const int GfxFlagNormalMap = 0x80;
@@ -155,6 +176,19 @@ namespace LbpArchiveToolkit.Utils
         public bool HasRimLightPort { get; init; }
         public bool HasReflectPort { get; init; }
         public bool HasSt7Port { get; init; }
+        public bool HasAnisoPort { get; init; }
+        public bool HasFuzzPort { get; init; }
+        public bool HasColorCorrectionPort { get; init; }
+        public bool HasToonRampPort { get; init; }
+        public int AnisoTextureSlot { get; init; } = -1;
+        public int ColorCorrectionTextureSlot { get; init; } = -1;
+        public int ToonRampTextureSlot { get; init; } = -1;
+        public LbpResourceRef? AnisoTextureRef =>
+            AnisoTextureSlot >= 0 && AnisoTextureSlot < Textures.Length ? Textures[AnisoTextureSlot] : null;
+        public LbpResourceRef? ColorCorrectionTextureRef =>
+            ColorCorrectionTextureSlot >= 0 && ColorCorrectionTextureSlot < Textures.Length ? Textures[ColorCorrectionTextureSlot] : null;
+        public LbpResourceRef? ToonRampTextureRef =>
+            ToonRampTextureSlot >= 0 && ToonRampTextureSlot < Textures.Length ? Textures[ToonRampTextureSlot] : null;
         /// <summary>Constant linear RGB color wired into BrdfPort.UNKNOWN (ST7: color += ambcol * ST7).</summary>
         public PlanetColorRgba? St7Color { get; init; }
         /// <summary>True when a FRESNEL node is wired into ST7 (e.g. LBP2 proc_frost.gmat).</summary>
@@ -192,6 +226,8 @@ namespace LbpArchiveToolkit.Utils
         public List<MaterialParamAnim> ColorAnimations { get; init; } = [];
         public bool IsDiffuseColorAnimated { get; init; }
         public bool IsEmissiveColorAnimated { get; init; }
+        /// <summary>True when SELF_ILLUM multiplies an animated mask texture distinct from the diffuse texture (e.g. launchshirt_to.gmat).</summary>
+        public bool HasEmissiveMaskAnimation { get; init; }
         public List<MaterialParamAnim> ParameterAnimations { get; init; } = [];
 
         public LbpTextureWrap GetWrapS(int slot) =>
@@ -320,11 +356,10 @@ namespace LbpArchiveToolkit.Utils
         public double ComputeSpecularPower()
         {
             if (!float.IsFinite(CosinePower) || CosinePower <= 0f)
-                return IsReflectiveOrGlassy ? 48.0 : 20.0;
+                return IsReflectiveOrGlassy ? 48.0 : 22.0;
 
-            double fromBlur = IsReflectiveOrGlassy ? (1.0 - Math.Clamp(ReflectionBlur, 0f, 1f)) * 40.0 : 0.0;
             // Match cwlib GfxAssembler ENV.COSINE_POWER = material.cosinePower * 22.0f.
-            return Math.Clamp(Math.Max(CosinePower * 22.0, 14.0 + fromBlur), 8.0, 256.0);
+            return Math.Clamp(CosinePower * 22.0, 1.0, 256.0);
         }
 
         public double ComputeSpecularIntensity()
@@ -361,14 +396,16 @@ namespace LbpArchiveToolkit.Utils
                 {
                     var match = TextureBoxes.FirstOrDefault(b => b.TextureUnit == slot && b.HasUvAnimation);
                     if (match != null) return match;
+                    // Do not steal UV animations from unrelated ports (e.g. SELF_ILLUM fade_scroll.tex on launchshirt_to.gmat).
+                    return null;
                 }
-                return TextureBoxes.FirstOrDefault(b => b.HasUvAnimation);
+                return DiffuseOutputBox >= 0 ? null : TextureBoxes.FirstOrDefault(b => b.HasUvAnimation);
             }
         }
 
         public bool HasUvAnimation => PrimaryAnimatedTextureBox != null;
         public bool HasColorAnimation => ColorAnimations.Any(a => a.HasKeyframes);
-        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation;
+        public bool HasAnimation => HasUvAnimation || HasDiffuse2UvAnimation || HasOpacityUvAnimation || HasNormalUvAnimation || HasColorAnimation || HasEmissiveMaskAnimation;
 
         public MaterialAnimSample SampleAnimation(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
@@ -429,14 +466,15 @@ namespace LbpArchiveToolkit.Utils
         }
 
         /// <summary>
-        /// Samples GPU UV scale/offset and emissive color pulse following cwlib's GfxAssembler.java
-        /// (<c>uv = (uv - anim.zw) * anim.xy</c> for subType 0, and 2x3 row-matrix for subType 1).
+        /// Samples GPU UV scale/shear/offset and emissive color pulse following cwlib's GfxAssembler.java
+        /// (<c>uv * scale + offset</c> for static subType 0, <c>(uv - anim.zw) * anim.xy</c> for single-anim
+        /// subType 0, and full 2x3 row-matrix for subType 1 / dual-anim subType 0).
         /// </summary>
         public MaterialUvTransformSample SampleUvTransform(double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             var uvBox = PrimaryAnimatedTextureBox ?? PrimaryTextureBox;
             int wrapSlot = uvBox?.TextureUnit ?? PrimaryTextureSlot;
-            var (hasUv, outSx, outSy, outOx, outOy) = SampleBoxUvTransform(
+            var affine = SampleBoxUvAffine(
                 uvBox, GetWrapS(wrapSlot), GetWrapT(wrapSlot), timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             bool hasColor = false;
@@ -452,21 +490,35 @@ namespace LbpArchiveToolkit.Utils
                 hasColor = true;
             }
 
-            return new MaterialUvTransformSample(hasUv, outSx, outSy, outOx, outOy, hasColor, cr, cg, cb);
+            return new MaterialUvTransformSample(
+                affine.HasUv, affine.M00, affine.M11, affine.OffsetX, affine.OffsetY,
+                hasColor, cr, cg, cb, affine.M01, affine.M10);
         }
 
-        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleOpacityUvTransform(
+        public MaterialUvAffine SampleOpacityUvAffine(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             var opBox = OpacityAnimatedTextureBox ?? OpacityTextureBox;
             if (opBox != null)
-                return SampleBoxUvTransform(opBox, OpacityWrapS, OpacityWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+                return SampleBoxUvAffine(opBox, OpacityWrapS, OpacityWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
-            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+            return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
         }
 
-        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleDiffuse2UvTransform(
+        private static (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) ToScaleOffsetTuple(in MaterialUvAffine a)
+        {
+            bool hasRotation = Math.Abs(a.M01) > 1e-5f || Math.Abs(a.M10) > 1e-5f;
+            float sx = hasRotation ? MathF.Sqrt(a.M00 * a.M00 + a.M01 * a.M01) : a.M00;
+            float sy = hasRotation ? MathF.Sqrt(a.M10 * a.M10 + a.M11 * a.M11) : a.M11;
+            return (a.HasUv, sx, sy, a.OffsetX, a.OffsetY);
+        }
+
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleOpacityUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
+            ToScaleOffsetTuple(SampleOpacityUvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
+
+        public MaterialUvAffine SampleDiffuse2UvAffine(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             var d2Box = Diffuse2AnimatedTextureBox ??
@@ -474,34 +526,48 @@ namespace LbpArchiveToolkit.Utils
                     ? TextureBoxes.LastOrDefault(b => b.TextureUnit == Diffuse2TextureSlot)
                     : Diffuse2TextureBox);
             if (d2Box != null)
-                return SampleBoxUvTransform(d2Box, Diffuse2WrapS, Diffuse2WrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+                return SampleBoxUvAffine(d2Box, Diffuse2WrapS, Diffuse2WrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
-            return (false, overrideUvScaleX, overrideUvScaleY, 0f, 0f);
+            float ovSx = float.IsFinite(overrideUvScaleX) && Math.Abs(overrideUvScaleX) > 0.01f ? overrideUvScaleX : 1.0f;
+            float ovSy = float.IsFinite(overrideUvScaleY) && Math.Abs(overrideUvScaleY) > 0.01f ? overrideUvScaleY : 1.0f;
+            return new MaterialUvAffine(false, ovSx, 0f, 0f, 0f, ovSy, 0f);
         }
 
-        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleNormalUvTransform(
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleDiffuse2UvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
+            ToScaleOffsetTuple(SampleDiffuse2UvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
+
+        public MaterialUvAffine SampleNormalUvAffine(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             var normBox = NormalAnimatedTextureBox ?? NormalTextureBox;
             if (normBox != null)
-                return SampleBoxUvTransform(normBox, NormalWrapS, NormalWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+                return SampleBoxUvAffine(normBox, NormalWrapS, NormalWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
-            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+            return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
         }
 
-        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleSpecularUvTransform(
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleNormalUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
+            ToScaleOffsetTuple(SampleNormalUvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
+
+        public MaterialUvAffine SampleSpecularUvAffine(
             double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f)
         {
             var specBox = SpecularTextureBox;
             if (specBox != null)
-                return SampleBoxUvTransform(specBox, SpecularWrapS, SpecularWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
+                return SampleBoxUvAffine(specBox, SpecularWrapS, SpecularWrapT, timeSeconds, overrideUvScaleX, overrideUvScaleY);
 
             var fallback = SampleUvTransform(timeSeconds, overrideUvScaleX, overrideUvScaleY);
-            return (fallback.HasUv, fallback.ScaleX, fallback.ScaleY, fallback.OffsetX, fallback.OffsetY);
+            return new MaterialUvAffine(fallback.HasUv, fallback.ScaleX, fallback.ShearXY, fallback.OffsetX, fallback.ShearYX, fallback.ScaleY, fallback.OffsetY);
         }
 
-        private static (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleBoxUvTransform(
+        public (bool HasUv, float ScaleX, float ScaleY, float OffsetX, float OffsetY) SampleSpecularUvTransform(
+            double timeSeconds, float overrideUvScaleX = 1.0f, float overrideUvScaleY = 1.0f) =>
+            ToScaleOffsetTuple(SampleSpecularUvAffine(timeSeconds, overrideUvScaleX, overrideUvScaleY));
+
+        private static MaterialUvAffine SampleBoxUvAffine(
             MaterialTextureBoxInfo? uvBox,
             LbpTextureWrap wrapS,
             LbpTextureWrap wrapT,
@@ -513,16 +579,19 @@ namespace LbpArchiveToolkit.Utils
             double ovSy = float.IsFinite(overrideUvScaleY) && Math.Abs(overrideUvScaleY) > 0.01f ? overrideUvScaleY : 1.0;
 
             if (uvBox == null)
-                return (false, (float)ovSx, (float)ovSy, 0f, 0f);
+                return new MaterialUvAffine(false, (float)ovSx, 0f, 0f, 0f, (float)ovSy, 0f);
 
-            float sx = uvBox.ScaleX;
-            float sy = uvBox.ScaleY;
+            float m00 = uvBox.SubType == 1 ? uvBox.M00 : uvBox.ScaleX;
+            float m01 = uvBox.SubType == 1 ? uvBox.M01 : 0f;
             float ox = uvBox.OffsetX;
+            float m10 = uvBox.SubType == 1 ? uvBox.M10 : 0f;
+            float m11 = uvBox.SubType == 1 ? uvBox.M11 : uvBox.ScaleY;
             float oy = uvBox.OffsetY;
 
             bool hasA1 = uvBox.Anim1?.HasKeyframes == true;
             bool hasA2 = uvBox.Anim2?.HasKeyframes == true;
-            bool isRowMatrix = false;
+            bool isRowMatrix = uvBox.SubType == 1;
+            bool isSingleAnimSubType0 = false;
 
             if (hasA1 || hasA2)
             {
@@ -539,17 +608,20 @@ namespace LbpArchiveToolkit.Utils
                         isRowMatrix = true;
                         var r0 = uvBox.Anim1!.Sample(frame);
                         var r1 = uvBox.Anim2!.Sample(frame);
-                        sx = MathF.Sqrt(r0.X * r0.X + r0.Y * r0.Y);
-                        sy = MathF.Sqrt(r1.X * r1.X + r1.Y * r1.Y);
+                        m00 = r0.X;
+                        m01 = r0.Y;
                         ox = r0.Z;
+                        m10 = r1.X;
+                        m11 = r1.Y;
                         oy = r1.Z;
                     }
                     else
                     {
+                        isSingleAnimSubType0 = true;
                         var sampled = primary.Sample(frame);
                         byte mask = primary.ComponentsAnimated;
-                        if ((mask & 1) != 0) sx = sampled.X;
-                        if ((mask & 2) != 0) sy = sampled.Y;
+                        if ((mask & 1) != 0) m00 = sampled.X;
+                        if ((mask & 2) != 0) m11 = sampled.Y;
                         if ((mask & 4) != 0) ox = sampled.Z;
                         if ((mask & 8) != 0) oy = sampled.W;
                     }
@@ -560,30 +632,49 @@ namespace LbpArchiveToolkit.Utils
                     if (hasA1)
                     {
                         var r0 = uvBox.Anim1!.Sample(frame);
-                        sx = MathF.Sqrt(r0.X * r0.X + r0.Y * r0.Y);
+                        m00 = r0.X;
+                        m01 = r0.Y;
                         ox = r0.Z;
                     }
                     if (hasA2)
                     {
                         var r1 = uvBox.Anim2!.Sample(frame);
-                        sy = MathF.Sqrt(r1.X * r1.X + r1.Y * r1.Y);
+                        m10 = r1.X;
+                        m11 = r1.Y;
                         oy = r1.Z;
                     }
                 }
             }
 
-            float boxSx = float.IsFinite(sx) && Math.Abs(sx) > 0.01f ? sx : 1.0f;
-            float boxSy = float.IsFinite(sy) && Math.Abs(sy) > 0.01f ? sy : 1.0f;
+            if (!isRowMatrix)
+            {
+                if (!float.IsFinite(m00) || Math.Abs(m00) <= 0.01f) m00 = 1.0f;
+                if (!float.IsFinite(m11) || Math.Abs(m11) <= 0.01f) m11 = 1.0f;
+                m01 = 0f;
+                m10 = 0f;
+            }
+            else
+            {
+                if (!float.IsFinite(m00)) m00 = 1.0f;
+                if (!float.IsFinite(m01)) m01 = 0.0f;
+                if (!float.IsFinite(m10)) m10 = 0.0f;
+                if (!float.IsFinite(m11)) m11 = 1.0f;
+            }
+
             float offX = float.IsFinite(ox) ? ox : 0.0f;
             float offY = float.IsFinite(oy) ? oy : 0.0f;
 
-            float outSx = (float)Math.Clamp(boxSx * ovSx, -64.0, 64.0);
-            float outSy = (float)Math.Clamp(boxSy * ovSy, -64.0, 64.0);
+            float outM00 = (float)Math.Clamp(m00 * ovSx, -64.0, 64.0);
+            float outM01 = (float)Math.Clamp(m01 * ovSy, -64.0, 64.0);
+            float outM10 = (float)Math.Clamp(m10 * ovSx, -64.0, 64.0);
+            float outM11 = (float)Math.Clamp(m11 * ovSy, -64.0, 64.0);
 
-            // Matches GfxAssembler: ((uv - anim.zw) * anim.xy) for subType 0 single-anim,
-            // and dot(float3(uv, 1.0), row.xyz) for row-matrix animations.
-            float shiftX = isRowMatrix ? offX : -offX * boxSx;
-            float shiftY = isRowMatrix ? offY : -offY * boxSy;
+            // Exact match to cwlib's GfxAssembler.java:
+            //   - static subType 0:     uv * scale + offset
+            //   - single-anim subType 0: (uv - anim.zw) * anim.xy  (offset = -anim.zw * anim.xy)
+            //   - subType 1 / dual-anim: dot(float3(uv, 1.0), row.xyz)
+            float shiftX = isSingleAnimSubType0 ? -offX * m00 : offX;
+            float shiftY = isSingleAnimSubType0 ? -offY * m11 : offY;
 
             // Only wrap modulo 1.0 when the sampler repeats; clamped/border animations (such as
             // particle/spark streaks sweeping off a ribbon) must keep their raw offset.
@@ -591,7 +682,7 @@ namespace LbpArchiveToolkit.Utils
             bool wrapV = wrapT is LbpTextureWrap.Wrap or LbpTextureWrap.Mirror;
             float outOx = wrapU ? (float)((shiftX % 1.0 + 1.0) % 1.0) : shiftX;
             float outOy = wrapV ? (float)((shiftY % 1.0 + 1.0) % 1.0) : shiftY;
-            return (true, outSx, outSy, outOx, outOy);
+            return new MaterialUvAffine(true, outM00, outM01, outOx, outM10, outM11, outOy);
         }
 
         private static byte ToByte(float v) =>
@@ -954,6 +1045,14 @@ namespace LbpArchiveToolkit.Utils
                     }
                     return new EvalVec4(v0, v1, v2, v3);
                 }
+                case BoxTypeFresnel:
+                {
+                    // Static approximation for view-independent diffuse graph baking.
+                    float exp = float.IsFinite(node.P0) && node.P0 > 0.01f ? Math.Clamp(node.P0, 0.1f, 8.0f) : 1.0f;
+                    float f = MathF.Pow(0.5f, exp);
+                    compCount = 1;
+                    return new EvalVec4(f, f, f, f);
+                }
                 case BoxTypeExponent:
                 {
                     var inp = EvalCompiledLink(nodes, in node.In0, u, v, depth, in tc, out bool ok0, out compCount);
@@ -1096,6 +1195,13 @@ namespace LbpArchiveToolkit.Utils
                 bool hasRimLightPort = false;
                 bool hasReflectPort = false;
                 bool hasSt7Port = false;
+                bool hasAnisoPort = false;
+                bool hasFuzzPort = false;
+                bool hasColorCorrectionPort = false;
+                bool hasToonRampPort = false;
+                int anisoTextureSlot = -1;
+                int colorCorrectionTextureSlot = -1;
+                int toonRampTextureSlot = -1;
                 PlanetColorRgba? st7Color = null;
                 bool st7UsesFresnel = false;
                 float st7FresnelPower = 1.0f;
@@ -1123,6 +1229,7 @@ namespace LbpArchiveToolkit.Utils
                 int diffuse2UvChannel = 0;
                 bool isDiffuseColorAnimated = false;
                 bool isEmissiveColorAnimated = false;
+                bool hasEmissiveMaskAnimation = false;
                 int[] diffuseTextureSlots = [];
 
                 // Parse node graph and parameter animations best-effort so static textures stay
@@ -1180,23 +1287,29 @@ namespace LbpArchiveToolkit.Utils
                             {
                                 boxTexUnits[i] = prm[5];
                                 float sx, sy, ox, oy;
+                                float m00 = 1.0f, m01 = 0.0f, m10 = 0.0f, m11 = 1.0f;
                                 if (subType == 0)
                                 {
                                     sx = BitConverter.Int32BitsToSingle(prm[0]);
                                     sy = BitConverter.Int32BitsToSingle(prm[1]);
                                     ox = BitConverter.Int32BitsToSingle(prm[2]);
                                     oy = BitConverter.Int32BitsToSingle(prm[3]);
+                                    m00 = sx;
+                                    m11 = sy;
                                 }
                                 else
                                 {
-                                    float c0x = BitConverter.Int32BitsToSingle(prm[0]);
-                                    float c0y = BitConverter.Int32BitsToSingle(prm[1]);
-                                    float c1x = BitConverter.Int32BitsToSingle(prm[3]);
-                                    float c1y = BitConverter.Int32BitsToSingle(prm[6]);
-                                    sx = MathF.Sqrt(c0x * c0x + c0y * c0y);
-                                    sy = MathF.Sqrt(c1x * c1x + c1y * c1y);
+                                    // Row-major 2x3 matrix matching GfxAssembler.java:
+                                    //   u' = dot(float3(uv, 1), float3(prm[0], prm[1], prm[2]))
+                                    //   v' = dot(float3(uv, 1), float3(prm[3], prm[6], prm[7]))
+                                    m00 = BitConverter.Int32BitsToSingle(prm[0]);
+                                    m01 = BitConverter.Int32BitsToSingle(prm[1]);
                                     ox = BitConverter.Int32BitsToSingle(prm[2]);
+                                    m10 = BitConverter.Int32BitsToSingle(prm[3]);
+                                    m11 = BitConverter.Int32BitsToSingle(prm[6]);
                                     oy = BitConverter.Int32BitsToSingle(prm[7]);
+                                    sx = MathF.Sqrt(m00 * m00 + m10 * m10);
+                                    sy = MathF.Sqrt(m01 * m01 + m11 * m11);
                                 }
 
                                 textureBoxes.Add(new MaterialTextureBoxInfo(
@@ -1208,7 +1321,11 @@ namespace LbpArchiveToolkit.Utils
                                     OffsetY: oy,
                                     Anim1: anim1,
                                     Anim2: anim2,
-                                    SubType: subType));
+                                    SubType: subType,
+                                    M00: m00,
+                                    M01: m01,
+                                    M10: m10,
+                                    M11: m11));
                             }
                             else if (boxType == BoxTypeColor)
                             {
@@ -1572,6 +1689,8 @@ namespace LbpArchiveToolkit.Utils
                                             selfIlluminationTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
                                             isEmissiveColorAnimated = true;
+                                        if (!hasEmissiveMaskAnimation && HasUpstreamAnimatedTexture(boxFrom, diffuseTextureSlot))
+                                            hasEmissiveMaskAnimation = true;
                                         InspectEmissiveTint(boxFrom);
                                         break;
                                     case BrdfPortRimLight:
@@ -1587,7 +1706,51 @@ namespace LbpArchiveToolkit.Utils
                                         hasSt7Port = true;
                                         InspectSt7Chain(boxFrom);
                                         break;
+                                    case BrdfPortAniso:
+                                        hasAnisoPort = true;
+                                        if (anisoTextureSlot < 0)
+                                            anisoTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                    case BrdfPortFuzz:
+                                        hasFuzzPort = true;
+                                        break;
+                                    case BrdfPortColorCorrection:
+                                        hasColorCorrectionPort = true;
+                                        if (colorCorrectionTextureSlot < 0)
+                                            colorCorrectionTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
+                                    case BrdfPortToonRamp:
+                                        hasToonRampPort = true;
+                                        if (toonRampTextureSlot < 0)
+                                            toonRampTextureSlot = FindUpstreamTextureUnit(boxFrom);
+                                        break;
                                 }
+                            }
+
+                            bool HasUpstreamAnimatedTexture(int startBox, int excludeTexUnit)
+                            {
+                                var stack = new Stack<int>();
+                                var visited = new HashSet<int>();
+                                stack.Push(startBox);
+                                visited.Add(startBox);
+                                while (stack.Count > 0)
+                                {
+                                    int cur = stack.Pop();
+                                    if (boxTypes[cur] == BoxTypeTextureSample &&
+                                        boxTexUnits[cur] != excludeTexUnit &&
+                                        parsedNodes[cur].HasAnimation)
+                                    {
+                                        return true;
+                                    }
+                                    var inc = incomingByBox[cur];
+                                    if (inc == null) continue;
+                                    foreach (var (prev, _) in inc)
+                                    {
+                                        if (visited.Add(prev))
+                                            stack.Push(prev);
+                                    }
+                                }
+                                return false;
                             }
 
                             void InspectSt7Chain(int startBox)
@@ -1809,6 +1972,13 @@ namespace LbpArchiveToolkit.Utils
                     HasRimLightPort = hasRimLightPort,
                     HasReflectPort = hasReflectPort,
                     HasSt7Port = hasSt7Port,
+                    HasAnisoPort = hasAnisoPort,
+                    HasFuzzPort = hasFuzzPort,
+                    HasColorCorrectionPort = hasColorCorrectionPort,
+                    HasToonRampPort = hasToonRampPort,
+                    AnisoTextureSlot = anisoTextureSlot,
+                    ColorCorrectionTextureSlot = colorCorrectionTextureSlot,
+                    ToonRampTextureSlot = toonRampTextureSlot,
                     St7Color = st7Color,
                     St7UsesFresnel = st7UsesFresnel,
                     St7FresnelPower = st7FresnelPower,
@@ -1840,6 +2010,7 @@ namespace LbpArchiveToolkit.Utils
                     ColorAnimations = colorAnimations,
                     IsDiffuseColorAnimated = isDiffuseColorAnimated,
                     IsEmissiveColorAnimated = isEmissiveColorAnimated,
+                    HasEmissiveMaskAnimation = hasEmissiveMaskAnimation,
                     ParameterAnimations = parameterAnimations
                 };
             }

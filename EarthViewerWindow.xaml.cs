@@ -336,7 +336,7 @@ namespace LbpArchiveToolkit
 
         private void ApplyPlanetLighting()
         {
-            var settings = _viewModel.UsePlanetLighting ? _viewModel.PlanetBackdrop?.MainSettings : null;
+            var settings = _viewModel.UsePlanetLighting ? _viewModel.PlanetBackdrop?.GetEffectiveSettings() : null;
             _d3dRenderer?.SetLighting(settings);
             var group = new Model3DGroup();
 

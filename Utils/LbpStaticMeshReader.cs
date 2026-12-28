@@ -23,6 +23,9 @@ namespace LbpArchiveToolkit.Utils
         public Point[] Uv1 { get; init; } = [];
         public ushort[] RawIndices { get; init; } = [];
         public List<StaticMeshPrimitiveInfo> Primitives { get; init; } = [];
+        public LbpResourceRef? LightmapRef { get; init; }
+        public LbpResourceRef? RisemapRef { get; init; }
+        public LbpResourceRef? FallmapRef { get; init; }
         public Point3D BoundsMin { get; init; }
         public Point3D BoundsMax { get; init; }
         public double MaxVertexRadius { get; init; }
@@ -117,6 +120,9 @@ namespace LbpArchiveToolkit.Utils
                     Uv1 = uv1s,
                     RawIndices = indices,
                     Primitives = info.Primitives,
+                    LightmapRef = info.LightmapRef,
+                    RisemapRef = info.RisemapRef,
+                    FallmapRef = info.FallmapRef,
                     BoundsMin = new Point3D(minX, minY, minZ),
                     BoundsMax = new Point3D(maxX, maxY, maxZ),
                     MaxVertexRadius = maxR
