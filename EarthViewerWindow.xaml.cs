@@ -96,7 +96,9 @@ namespace LbpArchiveToolkit
             _viewModel.PlanetTextureUpdated += OnPlanetTextureUpdated;
             _viewModel.GlobeModelUpdated += RebuildGlobeModel;
             _viewModel.StickerOverlayUpdated += RebuildStickerOverlay;
+            _viewModel.MoonStickerOverlayUpdated += RebuildMoonStickerOverlay;
             _viewModel.MoonModelUpdated += RebuildMoonModel;
+            _viewModel.MoonDecorationsUpdated += RebuildMoonDecorations;
             _viewModel.DecorationsUpdated += RebuildDecorations;
             _viewModel.AvatarUpdated += RebuildPolaroid;
             _viewModel.LightingUpdated += ApplyPlanetLighting;
@@ -570,10 +572,11 @@ namespace LbpArchiveToolkit
         {
             _backdropAnimatedMaterials.Clear();
             var assets = _viewModel.LoadedBackdropAssets;
-            if (!_viewModel.ShowBackground || assets.Count == 0)
+            var lights = _viewModel.LoadedBackdropSpriteLights;
+            if (!_viewModel.ShowBackground || (assets.Count == 0 && lights.Count == 0))
             {
                 backdropVisual.Content = null;
-                _d3dRenderer?.SetBackdropAssets([]);
+                _d3dRenderer?.SetBackdropAssets([], null);
                 starfieldCanvas.Opacity = 1.0;
                 RequestRender();
                 return;
@@ -581,7 +584,7 @@ namespace LbpArchiveToolkit
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.SetBackdropAssets(assets);
+                _d3dRenderer.SetBackdropAssets(assets, lights, _viewModel.LoadedBackdropSpriteLightFalloffs, _viewModel.LoadedBackdropOffset);
                 starfieldCanvas.Opacity = 0.2;
                 RequestRender();
                 return;
@@ -618,13 +621,8 @@ namespace LbpArchiveToolkit
             var meshNormalize = new Transform3DGroup();
             meshNormalize.Children.Add(new TranslateTransform3D(-center.X, -center.Y, -center.Z));
             meshNormalize.Children.Add(new ScaleTransform3D(scale, scale, scale));
-            // Verified upright orientation for LBP backdrop meshes (det = +1 proper rotation):
-            //   raw +X -> -Z (straight ahead), raw +Y -> -X (left), raw +Z -> +Y (up).
-            meshNormalize.Children.Add(new MatrixTransform3D(new Matrix3D(
-                 0,  0, -1, 0,
-                -1,  0,  0, 0,
-                 0,  1,  0, 0,
-                 0,  0,  0, 1)));
+            // LBP world/backdrop meshes are already Y-up with the stage facing +Z (back wall toward -Z).
+            // No axis rotation needed.
             meshNormalize.Freeze();
             group.Transform = meshNormalize;
 
@@ -753,6 +751,8 @@ namespace LbpArchiveToolkit
             if (_useD3D11 && _d3dRenderer != null)
             {
                 _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50, editorColorArgb: _viewModel.RealMoonEditorColor);
+                RebuildMoonStickerOverlay();
+                RebuildMoonDecorations();
                 RequestRender();
                 return;
             }
@@ -770,6 +770,40 @@ namespace LbpArchiveToolkit
             _moonCameraTransform = new MatrixTransform3D(_lightsCameraTransform.Matrix);
             moonVisual.Transform = _moonCameraTransform;
             moonVisual.Content = wrapper;
+            RequestRender();
+        }
+
+        private void RebuildMoonStickerOverlay()
+        {
+            if (!_useD3D11 || _d3dRenderer == null) return;
+            if (!_viewModel.ShowStickers ||
+                !_viewModel.ShowMoon ||
+                _viewModel.RealMoonAsset == null ||
+                _viewModel.MoonStickerOverlayBitmap == null)
+            {
+                _d3dRenderer.SetMoonStickerOverlay(null);
+                RequestRender();
+                return;
+            }
+
+            _d3dRenderer.SetMoonStickerOverlay(_viewModel.MoonStickerOverlayBitmap);
+            RequestRender();
+        }
+
+        private void RebuildMoonDecorations()
+        {
+            if (!_useD3D11 || _d3dRenderer == null) return;
+            if (!_viewModel.ShowDecorations ||
+                !_viewModel.ShowMoon ||
+                _viewModel.RealMoonAsset == null ||
+                _viewModel.LoadedMoonDecorations.Count == 0)
+            {
+                _d3dRenderer.SetMoonDecorations([], null);
+                RequestRender();
+                return;
+            }
+
+            _d3dRenderer.SetMoonDecorations(_viewModel.LoadedMoonDecorations, _viewModel.RealMoonAsset, moonRadius: 0.50);
             RequestRender();
         }
 
@@ -1619,7 +1653,9 @@ namespace LbpArchiveToolkit
             _viewModel.PlanetTextureUpdated -= OnPlanetTextureUpdated;
             _viewModel.GlobeModelUpdated -= RebuildGlobeModel;
             _viewModel.StickerOverlayUpdated -= RebuildStickerOverlay;
+            _viewModel.MoonStickerOverlayUpdated -= RebuildMoonStickerOverlay;
             _viewModel.MoonModelUpdated -= RebuildMoonModel;
+            _viewModel.MoonDecorationsUpdated -= RebuildMoonDecorations;
             _viewModel.DecorationsUpdated -= RebuildDecorations;
             _viewModel.AvatarUpdated -= RebuildPolaroid;
             _viewModel.LightingUpdated -= ApplyPlanetLighting;

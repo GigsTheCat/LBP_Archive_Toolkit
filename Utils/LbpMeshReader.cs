@@ -18,7 +18,8 @@ namespace LbpArchiveToolkit.Utils
         string Name,
         int Parent,
         Matrix3D SkinPoseMatrix,
-        Matrix3D InvSkinPoseMatrix);
+        Matrix3D InvSkinPoseMatrix,
+        int AnimHash = 0);
 
     public readonly record struct LbpSoftbodySpring(short A, short B, float RestLength);
 
@@ -590,7 +591,7 @@ namespace LbpArchiveToolkit.Utils
                 {
                     string name = r.ReadFixedString(32); // MAX_BONE_NAME_LENGTH
                     _ = r.ReadI32();         // flags
-                    _ = r.ReadI32();         // animHash
+                    int animHash = r.ReadI32();
                     int parent = r.ReadS32();
                     _ = r.ReadS32();         // firstChild
                     _ = r.ReadS32();         // nextSibling
@@ -599,7 +600,7 @@ namespace LbpArchiveToolkit.Utils
                     _ = r.ReadV4();          // obbMin
                     _ = r.ReadV4();          // obbMax
 
-                    parsedBones[i] = new LbpMeshBone(name, parent, skinPose, invSkinPose);
+                    parsedBones[i] = new LbpMeshBone(name, parent, skinPose, invSkinPose, animHash);
 
                     int shapeVertCount = r.ReadI32();
                     if (shapeVertCount < 0 || shapeVertCount > 100_000) return false;

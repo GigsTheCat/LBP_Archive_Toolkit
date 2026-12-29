@@ -76,6 +76,7 @@
                     <CheckBox Content="Game badges" IsChecked="{Binding UseAuthenticBadges}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Use authentic LBP badge meshes (CommonMeshes) when local game data is configured."/>
                     <CheckBox Content="Avatar" IsChecked="{Binding ShowAvatar}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Show the creator's polaroid avatar photo above the Earth."/>
                     <CheckBox Content="Lighting" IsChecked="{Binding UsePlanetLighting}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply lighting parsed from the creator's planet PLevelSettings to the planet."/>
+                    <CheckBox Content="Backdrop" IsChecked="{Binding ShowBackground}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Load and render the creator's planet backdrop plan/mesh and sprite lights when local game data is configured."/>
                     <CheckBox Content="Auto-rotate" IsChecked="{Binding AutoRotate}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,4,2"/>
                 </WrapPanel>
             </DockPanel>

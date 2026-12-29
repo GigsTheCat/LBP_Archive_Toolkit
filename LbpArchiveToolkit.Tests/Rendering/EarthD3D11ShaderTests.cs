@@ -1122,6 +1122,170 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void LbpPlanReader_TryParseBackdrop_ExtractsSpriteLightsAndEditorColorAndChildThings()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        var td = new List<byte>();
+        // Thing 1: Child mesh (parentRef = 5) with custom editorColor 0xFF336699
+        td.Add(0xAA);
+        I32(td, 10);
+        I32(td, 5); // non-zero parentRef
+        I32(td, 0); // groupHead
+        I32(td, 0); // oldEmitter
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); // planGUID
+        td.Add(0);  // flags
+        I32(td, 0); // partsRevision
+        U64(td, (1UL << 3) | (1UL << 4));
+        I32(td, 1); // rmRef
+        I32(td, 0); td.Add(2); I32(td, 88888); // mesh GUID
+        I32(td, 0); // boneCount
+        I32(td, 0); td.Add(0); // anim
+        F32(td, 0); F32(td, 1); td.Add(1); F32(td, 0); F32(td, 1);
+        I32(td, unchecked((int)0xFF336699)); // editorColor
+        td.Add(0); td.Add(0); td.Add(3); F32(td, 1); // castShadows, RTT, visFlags=3, poppetScale
+        I32(td, 2); I32(td, 0); I32(td, 0); // PPos
+        WriteM44Translation(td, 5f, 10f, 15f);
+
+        // Thing 2: PSpriteLight (Part.POS | Part.SPRITE_LIGHT)
+        td.Add(0xAA);
+        I32(td, 11);
+        I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, (1UL << 4) | (1UL << 11));
+        I32(td, 3); I32(td, 0); I32(td, 0); // PPos
+        WriteM44Translation(td, 100f, 200f, -300f);
+        I32(td, 4); // slRef
+        F32(td, 1.0f); F32(td, 0.5f); F32(td, 0.25f); F32(td, 1.0f); // color
+        F32(td, 0f); F32(td, 0f); F32(td, 0f); F32(td, 0f); // colorOff (v >= 0x2fd)
+        F32(td, 2.5f); // multiplier
+        F32(td, 0f);   // multiplierOff (v >= 0x30a)
+        F32(td, 120f); // glowRadius
+        F32(td, 10f);  // farDist
+        F32(td, 4f);   // sourceSize
+
+        var data = new List<byte>();
+        I32(data, 0x360);
+        I32(data, td.Count);
+        data.AddRange(td);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(88888u, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.DynamicMeshInstances);
+        Assert.Single(info.DynamicMeshInstances!);
+        Assert.Equal(unchecked((int)0xFF336699), info.DynamicMeshInstances![0].EditorColor);
+
+        Assert.NotNull(info.SpriteLights);
+        Assert.Single(info.SpriteLights!);
+        Assert.Equal(100.0, info.SpriteLights![0].WorldPosition.X, 3);
+        Assert.Equal(200.0, info.SpriteLights[0].WorldPosition.Y, 3);
+        Assert.Equal(-300.0, info.SpriteLights[0].WorldPosition.Z, 3);
+        Assert.Equal(2.5f, info.SpriteLights[0].Multiplier, 3);
+        Assert.Equal(120f, info.SpriteLights[0].GlowRadius, 3);
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_HandlesPBodyAndInlineBoneThings()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        // Root Thing (implicit refId=1) with PBody(bit 0) | PRenderMesh(bit 3) | PPos(bit 4)
+        // and 1 inline boneThing (refId=4) referencing root (refId=1) via thingOfWhichIAmABone.
+        var td = new List<byte>();
+        td.Add(0xAA);
+        I32(td, 7); // uid
+        I32(td, 0); I32(td, 0); I32(td, 0); // parent, groupHead, oldEmitter
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0); // createdBy, changedBy
+        I32(td, 0); td.Add(0); I32(td, 0); // planGUID, flags, partsRev
+        U64(td, (1UL << 0) | (1UL << 3) | (1UL << 4));
+
+        // PBody (refId=2 -> implies selfThingRef=1)
+        I32(td, 2);
+        F32(td, 0); F32(td, 0); F32(td, 0); // posVel
+        F32(td, 0); // angVel
+        I32(td, 0); // frozen
+        I32(td, 0); // editingPlayer = null
+
+        // PRenderMesh (refId=3)
+        I32(td, 3);
+        I32(td, 0); td.Add(2); I32(td, 99999); // mesh GUID
+        I32(td, 1); // boneCount = 1 (inline child Thing refId=4)
+        {
+            I32(td, 4); // boneThing refId
+            td.Add(0xAA);
+            I32(td, 8); // bone uid
+            I32(td, 1); // parent = root (already seen)
+            I32(td, 0); I32(td, 0); // groupHead, oldEmitter
+            td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+            I32(td, 0); td.Add(0); I32(td, 0);
+            U64(td, 1UL << 4); // only PPos
+            I32(td, 5); // bone PPos refId
+            I32(td, 1); // thingOfWhichIAmABone = root (already seen)
+            I32(td, 123); // animHash
+            WriteM44Translation(td, 0f, 1f, 0f);
+        }
+        I32(td, 0); td.Add(0); // anim = null
+        F32(td, 0); F32(td, 1); td.Add(1); F32(td, 0); F32(td, 1);
+        I32(td, unchecked((int)0xFFAA5500)); // editorColor
+        td.Add(0); td.Add(0); td.Add(3); F32(td, 1);
+
+        // Root PPos (refId=6)
+        I32(td, 6); I32(td, 0); I32(td, 0);
+        WriteM44Translation(td, 42f, -12f, 88f);
+
+        var data = new List<byte>();
+        I32(data, 0x360);
+        I32(data, td.Count);
+        data.AddRange(td);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(99999u, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.DynamicMeshInstances);
+        Assert.Single(info.DynamicMeshInstances!);
+        Assert.Equal(99999u, info.DynamicMeshInstances![0].MeshRef.Guid);
+        Assert.Equal(unchecked((int)0xFFAA5500), info.DynamicMeshInstances[0].EditorColor);
+        Assert.Equal(42.0, info.DynamicMeshInstances[0].WorldTransform.OffsetX, 3);
+        Assert.Equal(-12.0, info.DynamicMeshInstances[0].WorldTransform.OffsetY, 3);
+        Assert.Equal(88.0, info.DynamicMeshInstances[0].WorldTransform.OffsetZ, 3);
+    }
+
+    [Fact]
     public void LbpMaterialData_SampleEmissiveUvAffine_UsesIndependentEmissiveBox()
     {
         var emAnim = new MaterialParamAnim(
@@ -1657,5 +1821,699 @@ public sealed class EarthD3D11ShaderTests
 
         Assert.True(threadError == null, $"EarthD3D11Renderer.HasActiveAnimations test failed: {threadError}");
         _ = skipReason;
+    }
+
+    [Fact]
+    public void LbpAnimationData_TryParsePacked_EvaluatesInterpolatedSkinMatrices()
+    {
+        static void I16(List<byte> b, short v) { b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F16(List<byte> b, float v)
+        {
+            ushort h = BitConverter.HalfToUInt16Bits((Half)v);
+            b.Add((byte)(h >> 8));
+            b.Add((byte)h);
+        }
+
+        // Build packed animData for 1 bone, 2 frames, rotating bone 0 around Z axis.
+        var animData = new List<byte>();
+        I32(animData, 0x12345678); // animHash
+        animData.Add(0xFF);        // parent = -1
+        animData.Add(0xFF);        // firstChild = -1
+        animData.Add(0xFF);        // nextSibling = -1
+        animData.Add(0);           // padding
+        animData.Add(0);           // rotBonesAnimated = [0]
+        animData.Add(0);           // align to 2 bytes
+
+        // Frame 0 rotation (identity) + Frame 1 rotation (~30 deg around Z: z=sin(15°)=0.2588)
+        short zRot = (short)Math.Round(Math.Sin(Math.PI / 12.0) * 0x7FFF);
+        I16(animData, 0); I16(animData, 0); I16(animData, 0);    // bone 0 frame 0
+        I16(animData, 0); I16(animData, 0); I16(animData, zRot); // bone 0 frame 1
+
+        // Position (0,0,0) and Scale (1,1,1) for frame 0
+        F16(animData, 0f); F16(animData, 0f); F16(animData, 0f);
+        F16(animData, 1f); F16(animData, 1f); F16(animData, 1f);
+
+        var data = new List<byte>();
+        I16(data, 2);   // numFrames
+        I16(data, 24);  // fps
+        I16(data, 0);   // loopStart
+        data.Add(0);    // morphCount
+        data.Add(1);    // boneCount
+        data.Add(1);    // rotAnims
+        data.Add(0);    // posAnims
+        data.Add(0);    // scaleAnims
+        data.Add(0);    // morphAnims
+        I16(data, 0);   // locatorKeys
+        I32(data, animData.Count);
+        data.AddRange(animData);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "ANM",
+            RevisionHead = 0x380,
+            CompressionFlags = 0,
+            Data = [.. data]
+        };
+
+        var anim = LbpAnimationData.TryParse(container);
+        Assert.NotNull(anim);
+        Assert.True(anim!.HasValidAnimation);
+        Assert.Equal((short)2, anim.NumFrames);
+
+        var meshBones = new[]
+        {
+            new LbpMeshBone("chandelier_root", -1, Matrix3D.Identity, Matrix3D.Identity, AnimHash: 0x12345678)
+        };
+        var mats = new System.Numerics.Matrix4x4[1];
+
+        anim.EvaluateSkinMatrices(meshBones, mats, timeSeconds: 0.0);
+        float m12At0 = mats[0].M12;
+
+        // Duration = 2 / 24s; evaluate halfway between frame 0 and frame 1 (t = 1/48s).
+        anim.EvaluateSkinMatrices(meshBones, mats, timeSeconds: 1.0 / 48.0);
+        float m12AtMid = mats[0].M12;
+
+        anim.EvaluateSkinMatrices(meshBones, mats, timeSeconds: 1.0 / 24.0);
+        float m12At1 = mats[0].M12;
+
+        Assert.InRange(m12At0, -0.001f, 0.001f);
+        Assert.True(m12At1 > 0.45f && m12At1 < 0.55f, $"Expected ~sin(30°)=0.5 at frame 1, got {m12At1}");
+        Assert.True(m12AtMid > m12At0 + 0.1f && m12AtMid < m12At1 - 0.1f, $"Expected interpolated value between frame 0 and 1, got {m12AtMid}");
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_ExtractsAnimAndSpriteLightFlickerAndSuppressesFalseGuidFlag()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        var td = new List<byte>();
+
+        // Thing 1: Animated PRenderMesh
+        td.Add(0xAA);
+        I32(td, 100);
+        I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, (1UL << 3) | (1UL << 4));
+        I32(td, 1); // rmRef
+        I32(td, 0); td.Add(2); I32(td, 55555); // mesh GUID
+        I32(td, 0); // boneCount
+        I32(td, 0); td.Add(2); I32(td, 66666); // anim GUID
+        F32(td, 0.25f); // animPos
+        F32(td, 1.5f);  // animSpeed
+        td.Add(1);      // animLoop
+        F32(td, 0.1f);  // loopStart
+        F32(td, 0.9f);  // loopEnd
+        I32(td, -1);    // editorColor
+        td.Add(0); td.Add(0); td.Add(3); F32(td, 1f);
+        I32(td, 2); I32(td, 0); I32(td, 0); // PPos
+        WriteM44Translation(td, 10f, 20f, 30f);
+
+        // Thing 2: Flickering PSpriteLight
+        td.Add(0xAA);
+        I32(td, 101);
+        I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, (1UL << 4) | (1UL << 11));
+        I32(td, 3); I32(td, 0); I32(td, 0); // PPos
+        WriteM44Translation(td, 1f, 2f, 3f);
+        I32(td, 4); // slRef
+        F32(td, 1.0f); F32(td, 0.8f); F32(td, 0.3f); F32(td, 1.0f); // color
+        F32(td, 0.6f); F32(td, 0.3f); F32(td, 0.1f); F32(td, 1.0f); // colorOff
+        F32(td, 2.0f); // multiplier
+        F32(td, 0.5f); // multiplierOff
+        F32(td, 80f);  // glowRadius
+        F32(td, 10f);  // farDist
+        F32(td, 5f);   // sourceSize
+        I32(td, 0);    // falloffTexture resource flags (v > 0x22e)
+        td.Add(0);     // falloffTexture = null
+        I32(td, 0);    // lookAt = null
+        td.Add(0);     // spotlight = false
+        F32(td, 0f);   // fogAmount
+        F32(td, 3.0f); // onSpeed
+        F32(td, 4.0f); // offSpeed
+        F32(td, 0.6f); // flickerProb
+        F32(td, 0.7f); // flickerAmount
+
+        // False 0xAA hit shaped like a plan GUID + -1 (0x19177fffffff)
+        td.Add(0xAA);
+        I32(td, 102);
+        I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, 0x00019177FFFFFFFFUL);
+
+        var data = new List<byte>();
+        I32(data, 0x360);
+        I32(data, td.Count);
+        data.AddRange(td);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(55555u, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.DynamicMeshInstances);
+        var inst = Assert.Single(info.DynamicMeshInstances!);
+        Assert.True(inst.AnimRef.HasValue);
+        Assert.Equal(66666u, inst.AnimRef!.Value.Guid);
+        Assert.Equal(0.25f, inst.AnimPos, 3);
+        Assert.Equal(1.5f, inst.AnimSpeed, 3);
+        Assert.True(inst.AnimLoop);
+        Assert.Equal(0.1f, inst.LoopStart, 3);
+        Assert.Equal(0.9f, inst.LoopEnd, 3);
+
+        Assert.NotNull(info.SpriteLights);
+        var light = Assert.Single(info.SpriteLights!);
+        Assert.True(light.ColorOff.HasValue);
+        Assert.Equal(0.5f, light.MultiplierOff, 3);
+        Assert.Equal(3.0f, light.OnSpeed, 3);
+        Assert.Equal(4.0f, light.OffSpeed, 3);
+        Assert.Equal(0.6f, light.FlickerProb, 3);
+        Assert.Equal(0.7f, light.FlickerAmount, 3);
+
+        Assert.Null(info.SkippedPartSummaries);
+    }
+
+    [Fact]
+    public void LbpAnimationData_TryParseLegacyCompressed_DecodesNegativeParentAndKeepsUnmatchedRootInThingSpace()
+    {
+        static void F32(List<byte> b, float v)
+        {
+            int bits = BitConverter.SingleToInt32Bits(v);
+            b.Add((byte)(bits >> 24)); b.Add((byte)(bits >> 16)); b.Add((byte)(bits >> 8)); b.Add((byte)bits);
+        }
+        static void I16(List<byte> b, short v) { b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void Uleb(List<byte> b, uint v)
+        {
+            while (v >= 0x80) { b.Add((byte)((v & 0x7F) | 0x80)); v >>= 7; }
+            b.Add((byte)v);
+        }
+        static void S32(List<byte> b, int v) => Uleb(b, unchecked((uint)((v << 1) ^ (v >> 31))));
+
+        // Legacy (< 0x378) compressed-integer RAnimation with 1 root bone (parent = -1 -> zigzag 1)
+        var data = new List<byte>();
+        Uleb(data, 1);         // boneCount
+        Uleb(data, 0x2222);    // animHash
+        S32(data, -1);         // parent
+        S32(data, -1);         // firstChild
+        S32(data, -1);         // nextSibling
+        Uleb(data, 2);         // numFrames
+        Uleb(data, 24);        // fps
+        Uleb(data, 0);         // morphCount
+        Uleb(data, 1); I16(data, 0); // rotBonesAnimated = [0]
+        Uleb(data, 0);         // posBonesAnimated
+        Uleb(data, 0);         // scaledBonesAnimated
+        Uleb(data, 0);         // morphsAnimated
+        // packedRotation (2 quats)
+        Uleb(data, 2);
+        F32(data, 0); F32(data, 0); F32(data, 0); F32(data, 1);
+        F32(data, 0); F32(data, 0); F32(data, 0); F32(data, 1);
+        // packedPosition (1 v4)
+        Uleb(data, 1);
+        F32(data, 0); F32(data, 0); F32(data, 0); F32(data, 1);
+        // packedScale (1 v4)
+        Uleb(data, 1);
+        F32(data, 1); F32(data, 1); F32(data, 1); F32(data, 1);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "ANM",
+            RevisionHead = 0x272,
+            CompressionFlags = LbpResourceContainer.CompressionIntegers,
+            Data = [.. data]
+        };
+
+        var anim = LbpAnimationData.TryParse(container);
+        Assert.NotNull(anim);
+        Assert.Equal((sbyte)-1, anim!.Bones[0].Parent);
+
+        // Unmatched root bone must keep InvSkinPoseMatrix (Thing-local space), NOT collapse to Identity.
+        var skinPose = Matrix3D.Identity;
+        skinPose.OffsetX = 29582;
+        var invSkinPose = Matrix3D.Identity;
+        invSkinPose.OffsetX = -29582;
+        var unmatchedMeshBones = new[] { new LbpMeshBone("other_root", -1, skinPose, invSkinPose, AnimHash: 0x9999) };
+        var mats = new System.Numerics.Matrix4x4[1];
+
+        Assert.False(anim.HasAnyMatchingBone(unmatchedMeshBones));
+        Assert.True(anim.EvaluateSkinMatrices(unmatchedMeshBones, mats, 0.0));
+        Assert.Equal(-29582f, mats[0].M41, 1);
+    }
+
+    [Fact]
+    public void LbpAnimationData_EvaluateSkinMatrices_TransformsAuthoringSpaceRootIntoThingLocalSpace()
+    {
+        // Mirrors Da Vinci's Hideout chandelier: raw mesh & animation root are in Maya world space
+        // around (-29552, 6408, 10344) with 90° X rotation; skinning must match ApplySkinning() in Thing-local space.
+        var rot90X = System.Numerics.Matrix4x4.CreateRotationX(MathF.PI * 0.5f);
+        var rootSkin = rot90X * System.Numerics.Matrix4x4.CreateTranslation(-29552f, 6408f, 10344f);
+        System.Numerics.Matrix4x4.Invert(rootSkin, out var rootInvSkin);
+
+        static Matrix3D ToWpf(System.Numerics.Matrix4x4 m) => new(
+            m.M11, m.M12, m.M13, m.M14,
+            m.M21, m.M22, m.M23, m.M24,
+            m.M31, m.M32, m.M33, m.M34,
+            m.M41, m.M42, m.M43, m.M44);
+
+        var q90X = System.Numerics.Quaternion.CreateFromAxisAngle(System.Numerics.Vector3.UnitX, MathF.PI * 0.5f);
+        var anim = new LbpAnimationData
+        {
+            Bones = [new LbpAnimBone(0x1111, -1, -1, -1)],
+            NumFrames = 2,
+            Fps = 30,
+            PackedRotation = [new(q90X.X, q90X.Y, q90X.Z, q90X.W)],
+            PackedPosition = [new(-29552f, 6408f, 10344f, 1f)],
+            PackedScale = [new(1f, 1f, 1f, 1f)]
+        };
+
+        var meshBones = new[]
+        {
+            new LbpMeshBone("chandelier_root", -1, ToWpf(rootSkin), ToWpf(rootInvSkin), AnimHash: 0x1111)
+        };
+        var mats = new System.Numerics.Matrix4x4[1];
+        Assert.True(anim.EvaluateSkinMatrices(meshBones, mats, 0.0));
+
+        var rawCenter = new System.Numerics.Vector3(-29582f, 6409f, 8849f);
+        var animatedCenter = System.Numerics.Vector3.Transform(rawCenter, mats[0]);
+        var staticCenter = System.Numerics.Vector3.Transform(rawCenter, rootInvSkin);
+
+        Assert.Equal(staticCenter.X, animatedCenter.X, 1);
+        Assert.Equal(staticCenter.Y, animatedCenter.Y, 1);
+        Assert.Equal(staticCenter.Z, animatedCenter.Z, 1);
+    }
+
+    [Fact]
+    public void LbpMaterialData_ReceiveSpriteLights_MatchesGfxMaterialFlag()
+    {
+        Assert.True(new LbpMaterialData { Flags = 0 }.ReceiveSpriteLights);
+        Assert.True(new LbpMaterialData { Flags = 0x400 }.ReceiveSpriteLights);
+        Assert.False(new LbpMaterialData { Flags = 0x100 | 0x200 }.ReceiveSpriteLights);
+        Assert.False(new LbpMaterialData { Flags = 0x200 }.ReceiveShadows);
+        Assert.True(new LbpMaterialData { Flags = 0x100 }.ReceiveShadows);
+    }
+
+    [Fact]
+    public void PlanetLevelParser_TryParseWorldBackdropOffset_ReadsLbp3Offset()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+
+        var data = new List<byte>();
+        data.Add(0xAA);
+        I32(data, 1);  // uid
+        I32(data, 0);  // parentRef = null
+        I32(data, 0);  // groupHead = null
+        I32(data, 0);  // oldEmitter = null
+        data.Add(0); data.Add(0); data.Add(0); data.Add(0); // createdBy, changedBy
+        I32(data, 0);  // planGUID
+        data.Add(0);   // flags byte (v >= 0x341)
+        I32(data, 0);  // partsRevision
+        U64(data, 1UL << 2); // Part.WORLD
+        I32(data, 1);  // worldRef
+        F32(data, 125.5f);
+        F32(data, -40.0f);
+        F32(data, 300.25f);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "LVL",
+            RevisionHead = (0x75 << 16) | 0x3F8, // LBP3 subVersion 0x75 >= 0x6d
+            CompressionFlags = 0,
+            Data = [.. data]
+        };
+
+        var offset = PlanetLevelParser.TryParseWorldBackdropOffset(container);
+        Assert.True(offset.HasValue);
+        Assert.Equal(125.5f, offset!.Value.X, 2);
+        Assert.Equal(-40.0f, offset.Value.Y, 2);
+        Assert.Equal(300.25f, offset.Value.Z, 2);
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_CapturesFalloffTextureAndResolvesSpotlightDirection()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        var td = new List<byte>();
+        // Target mesh Thing (uid = 200) at (0, -100, 0)
+        td.Add(0xAA);
+        I32(td, 200); I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, (1UL << 3) | (1UL << 4));
+        I32(td, 1); I32(td, 0); td.Add(2); I32(td, 44444); // mesh
+        I32(td, 0); // boneCount
+        I32(td, 0); td.Add(0); // anim
+        F32(td, 0); F32(td, 1); td.Add(1); F32(td, 0); F32(td, 1);
+        I32(td, -1); td.Add(0); td.Add(0); td.Add(3); F32(td, 1f);
+        I32(td, 2); I32(td, 0); I32(td, 0);
+        WriteM44Translation(td, 0f, -100f, 0f);
+
+        // Spotlight Thing at (0, 0, 0) looking at uid = 200 with falloffTexture GUID 7777
+        td.Add(0xAA);
+        I32(td, 201); I32(td, 0); I32(td, 0); I32(td, 0);
+        td.Add(0); td.Add(0); td.Add(0); td.Add(0);
+        I32(td, 0); td.Add(0); I32(td, 0);
+        U64(td, (1UL << 4) | (1UL << 11));
+        I32(td, 3); I32(td, 0); I32(td, 0);
+        WriteM44Translation(td, 0f, 0f, 0f);
+        I32(td, 4);
+        F32(td, 1f); F32(td, 0.9f); F32(td, 0.7f); F32(td, 1f);
+        F32(td, 0f); F32(td, 0f); F32(td, 0f); F32(td, 0f);
+        F32(td, 2.0f); F32(td, 0f); F32(td, 200f); F32(td, 50f); F32(td, 10f);
+        I32(td, 0); td.Add(2); I32(td, 7777); // falloffTexture GUID 7777
+        I32(td, 200); // lookAt Thing uid = 200
+        td.Add(1);    // spotlight = true
+        F32(td, 0.2f); // fogAmount
+        F32(td, 1f); F32(td, 1f); F32(td, 0f); F32(td, 0f);
+
+        var data = new List<byte>();
+        I32(data, 0x360);
+        I32(data, td.Count);
+        data.AddRange(td);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(44444u, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.SpriteLights);
+        var light = Assert.Single(info.SpriteLights!);
+        Assert.True(light.FalloffTexture.HasValue);
+        Assert.Equal(7777u, light.FalloffTexture!.Value.Guid);
+        Assert.True(light.IsSpotlight);
+        Assert.True(light.SpotDirection.HasValue);
+        Assert.Equal(0.0, light.SpotDirection!.Value.X, 3);
+        Assert.Equal(-1.0, light.SpotDirection!.Value.Y, 3);
+        Assert.Equal(0.0, light.SpotDirection!.Value.Z, 3);
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_HandlesInlineLookAtInSpriteLight()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void U64(List<byte> b, ulong v) { I32(b, (int)(v >> 32)); I32(b, (int)(v & 0xFFFFFFFF)); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteM44Translation(List<byte> b, float tx, float ty, float tz)
+        {
+            F32(b, 1); F32(b, 0); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 1); F32(b, 0); F32(b, 0);
+            F32(b, 0); F32(b, 0); F32(b, 1); F32(b, 0);
+            F32(b, tx); F32(b, ty); F32(b, tz); F32(b, 1);
+        }
+
+        // version 0x360 with an inline 0xAA Thing inside PSpriteLight.lookAt
+        var tdInline = new List<byte>();
+        tdInline.Add(0xAA);
+        I32(tdInline, 300); I32(tdInline, 0); I32(tdInline, 0); I32(tdInline, 0);
+        tdInline.Add(0); tdInline.Add(0); tdInline.Add(0); tdInline.Add(0);
+        I32(tdInline, 0); tdInline.Add(0); I32(tdInline, 0);
+        U64(tdInline, (1UL << 4) | (1UL << 11));
+        I32(tdInline, 1); I32(tdInline, 0); I32(tdInline, 0);
+        WriteM44Translation(tdInline, 10f, 20f, 30f);
+        I32(tdInline, 2); // slRef
+        F32(tdInline, 1f); F32(tdInline, 0.5f); F32(tdInline, 0.25f); F32(tdInline, 1f); // color
+        F32(tdInline, 0f); F32(tdInline, 0f); F32(tdInline, 0f); F32(tdInline, 0f); // colorOff
+        F32(tdInline, 2.0f); F32(tdInline, 0f); F32(tdInline, 150f); F32(tdInline, 40f); F32(tdInline, 8f);
+        I32(tdInline, 0); tdInline.Add(0); // falloffTexture = null
+        // Inline lookAt Thing (ref=50, 0xAA marker, v >= 0x341: uid, parent, groupHead, oldEmitter, createdBy, changedBy, planGUID, flags, partsRev, partFlags=0)
+        I32(tdInline, 50);
+        tdInline.Add(0xAA);
+        I32(tdInline, 301); // uid
+        I32(tdInline, 0); I32(tdInline, 0); I32(tdInline, 0); // parent, groupHead, oldEmitter
+        tdInline.Add(0); tdInline.Add(0); tdInline.Add(0); tdInline.Add(0); // createdBy, changedBy
+        I32(tdInline, 0); // planGUID
+        tdInline.Add(0);  // flags
+        I32(tdInline, 0); // partsRev
+        U64(tdInline, 0UL); // no parts
+        // Fields AFTER lookAt:
+        tdInline.Add(1);    // spotlight = true
+        F32(tdInline, 0.3f); // fogAmount
+        F32(tdInline, 4.5f); // onSpeed
+        F32(tdInline, 2.5f); // offSpeed
+        F32(tdInline, 0.4f); // flickerProb
+        F32(tdInline, 0.6f); // flickerAmount
+
+        var dataInline = new List<byte>();
+        I32(dataInline, 0x360);
+        I32(dataInline, tdInline.Count);
+        dataInline.AddRange(tdInline);
+        var containerInline = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x360,
+            CompressionFlags = 0,
+            Data = [.. dataInline]
+        };
+
+        var infoInline = LbpPlanReader.TryParseBackdrop(containerInline);
+        Assert.NotNull(infoInline.SpriteLights);
+        var l1 = Assert.Single(infoInline.SpriteLights!);
+        Assert.True(l1.IsSpotlight);
+        Assert.Equal(4.5f, l1.OnSpeed, 3);
+        Assert.Equal(2.5f, l1.OffSpeed, 3);
+        Assert.Equal(0.4f, l1.FlickerProb, 3);
+        Assert.Equal(0.6f, l1.FlickerAmount, 3);
+    }
+
+    [Fact]
+    public void LbpMaterialData_TryParse_ExtractsSelfIllumMixWithThingColor()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteEmptyAnim(List<byte> b)
+        {
+            F32(b, 0); F32(b, 0); F32(b, 0); F32(b, 0); // base
+            I32(b, 0); // components count
+            I32(b, 0); // name len
+            b.Add(0);  // mask
+        }
+        static void WriteBox(List<byte> b, int type, params int[] prm)
+        {
+            I32(b, type);
+            I32(b, 8);
+            for (int i = 0; i < 8; i++) I32(b, i < prm.Length ? prm[i] : 0);
+            F32(b, 0); F32(b, 0); F32(b, 0); F32(b, 0); // rect
+            I32(b, 0); // subType
+            WriteEmptyAnim(b);
+            WriteEmptyAnim(b);
+        }
+        static void WriteWire(List<byte> b, int from, int to, byte portFrom, byte portTo)
+        {
+            I32(b, from); I32(b, to);
+            b.Add(portFrom); b.Add(portTo);
+            b.Add(0); b.Add(0); b.Add(0); b.Add(0); b.Add(0); // swizzle[5]
+        }
+
+        // Mirrors gamedata/gmat/magic_bag_user.gmat (used by unthemed_antenna_glow.mol on GhostSnowMan318)
+        var d = new List<byte>();
+        I32(d, 0x709); // flags
+        F32(d, 0.5f);  // alphaTestLevel
+        d.Add(0); d.Add(0); d.Add(1); // alphaLayer, alphaMode, shadowCastMode
+        F32(d, 0.5f); F32(d, 1.0f); F32(d, 1.0f); F32(d, 0.01f); // bump, cosPow, reflBlur, refrIdx
+        for (int i = 0; i < 10; i++) I32(d, 0); // blobOffsets (v=0x3ad -> 10)
+        I32(d, 0); // ps3BinaryCode len
+        for (int i = 0; i < 8; i++) { I32(d, 0); d.Add(0); } // 8 null textures
+        I32(d, 0); // wrapS
+        I32(d, 0); // wrapT
+        I32(d, 4); // boxCount
+        WriteBox(d, 0); // [0] OUTPUT
+        WriteBox(d, 3); // [1] COLOR(0, 0, 0, 0)
+        WriteBox(d, 2); // [2] THING_COLOR
+        WriteBox(d, 12, BitConverter.SingleToInt32Bits(0.4f)); // [3] MIX(..., 0.4)
+        I32(d, 3); // wireCount
+        WriteWire(d, 1, 3, 0, 0); // COLOR -> MIX.0
+        WriteWire(d, 2, 3, 0, 1); // THING_COLOR -> MIX.1
+        WriteWire(d, 3, 0, 0, 4); // MIX -> OUTPUT.SELF_ILLUM
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "GMT",
+            RevisionHead = 0x3ad,
+            CompressionFlags = 0,
+            Data = [.. d]
+        };
+
+        var mat = LbpMaterialData.TryParse(container);
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasSelfIlluminationPort);
+        Assert.True(mat.EmissiveUsesThingColor);
+        Assert.True(mat.EmissiveColorTint.HasValue);
+        Assert.Equal(0.4f, mat.EmissiveColorTint!.Value.R, 3);
+        Assert.Equal(0.4f, mat.EmissiveColorTint.Value.G, 3);
+        Assert.Equal(0.4f, mat.EmissiveColorTint.Value.B, 3);
+    }
+
+    [Fact]
+    public void EarthD3D11Renderer_FogParams_MatchBrdfCgScalingAndStrength()
+    {
+        // Dense close fog (e.g. FogNear = 0, FogFar = 4000) reaches the planet at full strength (1.0).
+        var closeFog = EarthD3D11Renderer.ComputePlanetFogParams(0f, 4000f, 1.65f);
+        Assert.True(closeFog.HasFogRange);
+        Assert.Equal(0f, closeFog.FogNear, 4);
+        Assert.Equal(4.0f, closeFog.FogFar, 4);
+        Assert.Equal(1.0f, closeFog.FogStrength, 4);
+
+        // JimmyJ75-style fog (5593..38866) starts just beyond default camera distance 5.4.
+        var jimmy = EarthD3D11Renderer.ComputePlanetFogParams(5593f, 38866f, 1.65f);
+        Assert.True(jimmy.HasFogRange);
+        Assert.Equal(5.593f, jimmy.FogNear, 3);
+        Assert.Equal(38.866f, jimmy.FogFar, 3);
+        Assert.Equal(1.0f, jimmy.FogStrength, 4);
+
+        // Degenerate raw range (FogFar <= FogNear) disables fog instead of comparing raw Far to scaled Near.
+        var degen = EarthD3D11Renderer.ComputePlanetFogParams(5000f, 4000f, 1.65f);
+        Assert.False(degen.HasFogRange);
+        Assert.Equal(0f, degen.FogStrength, 4);
+
+        // Backdrop fog uses full strength and preserves close FogNear without a 6-unit floor.
+        var bdClose = EarthD3D11Renderer.ComputeBackdropFogParams(500f, 4000f, 0.001f, hasCustomFog: true);
+        Assert.Equal(0.5f, bdClose.FogNear, 4);
+        Assert.Equal(4.0f, bdClose.FogFar, 4);
+        Assert.Equal(1.0f, bdClose.FogStrength, 4);
+
+        var bdOff = EarthD3D11Renderer.ComputeBackdropFogParams(500f, 4000f, 0.001f, hasCustomFog: false);
+        Assert.Equal(0f, bdOff.FogStrength, 4);
+    }
+
+    [Fact]
+    public void LbpMaterialData_TryParse_ExtractsConstantOpacityColor()
+    {
+        static void I32(List<byte> b, int v) { b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        static void F32(List<byte> b, float v) => I32(b, BitConverter.SingleToInt32Bits(v));
+        static void WriteEmptyAnim(List<byte> b)
+        {
+            F32(b, 0); F32(b, 0); F32(b, 0); F32(b, 0);
+            I32(b, 0); I32(b, 0); b.Add(0);
+        }
+        static void WriteBox(List<byte> b, int type, params int[] prm)
+        {
+            I32(b, type);
+            I32(b, 8);
+            for (int i = 0; i < 8; i++) I32(b, i < prm.Length ? prm[i] : 0);
+            F32(b, 0); F32(b, 0); F32(b, 0); F32(b, 0);
+            I32(b, 0);
+            WriteEmptyAnim(b);
+            WriteEmptyAnim(b);
+        }
+
+        // Mirrors vic_lab_wall_lamp_glassy.gmat (Picture Frame - Lady glass pane):
+        // alphaMode = 4 (premultiplied alpha), COLOR(0.5, 0.5, 0.5, 0.5) -> OUTPUT.OPACITY
+        var d = new List<byte>();
+        I32(d, 0x708); // flags
+        F32(d, 0.05f); // alphaTestLevel
+        d.Add(0x80); d.Add(4); d.Add(1); // alphaLayer=0x80, alphaMode=4, shadowCastMode=1
+        F32(d, 0.5f); F32(d, 5.7f); F32(d, 3.0f); F32(d, 0.01f);
+        for (int i = 0; i < 10; i++) I32(d, 0); // blobOffsets (v=0x3a3 -> 10)
+        I32(d, 0); // ps3BinaryCode len
+        for (int i = 0; i < 8; i++) { I32(d, 0); d.Add(0); } // 8 null textures
+        I32(d, 0); I32(d, 0); // wrapS, wrapT
+        I32(d, 2); // boxCount
+        WriteBox(d, 0); // [0] OUTPUT
+        int half = BitConverter.SingleToInt32Bits(0.5f);
+        WriteBox(d, 3, half, half, half, half); // [1] COLOR(0.5, 0.5, 0.5, 0.5)
+        I32(d, 1); // wireCount
+        I32(d, 1); I32(d, 0); d.Add(0); d.Add(1); // box[1] -> OUTPUT.OPACITY (port 1)
+        d.Add(0); d.Add(0); d.Add(0); d.Add(0); d.Add(0); // swizzle
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "GMT",
+            RevisionHead = 0x3a3,
+            CompressionFlags = 0,
+            Data = [.. d]
+        };
+
+        var mat = LbpMaterialData.TryParse(container);
+        Assert.NotNull(mat);
+        Assert.True(mat!.HasOpacityPort);
+        Assert.Equal(-1, mat.OpacityTextureSlot);
+        Assert.True(mat.OpacityConstant.HasValue);
+        Assert.Equal(0.5f, mat.OpacityConstant!.Value, 3);
+    }
+
+    [Fact]
+    public void ShouldUseAdditiveRayPath_BypassesReflectiveAndSpecularNormalSurfaces()
+    {
+        // Mirrors proc_mup_attactogel_alpha.gmat (Ferkel's ocean with editorColor=0xFF000000)
+        var ocean = new LbpMaterialData
+        {
+            AlphaLayer = 0x80,
+            AlphaMode = 2,
+            HasReflectPort = true,
+            HasSpecularPort = true,
+            HasBumpPort = true,
+            HasOpacityPort = true,
+            HasSelfIlluminationPort = true
+        };
+        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(ocean, allowStickerOverlay: true));
+
+        var specBumpOnly = new LbpMaterialData
+        {
+            AlphaLayer = 0x80,
+            AlphaMode = 2,
+            HasSpecularPort = true,
+            HasBumpPort = true
+        };
+        Assert.False(EarthD3D11Renderer.ShouldUseAdditiveRayPath(specBumpOnly, allowStickerOverlay: false));
+    }
+
+    [Fact]
+    public void LbpMaterialData_Normal2AnimatedTextureBox_DistinguishesSameUnitNormalBoxes()
+    {
+        var animA = new MaterialParamAnim("b11", 4, new MaterialAnimKey(0, 1.6f, -1.66f, 0),
+            [new MaterialAnimKey(0, 1.6f, -1.66f, 0), new MaterialAnimKey(0, 1.6f, 0.34f, 0)]);
+        var animB = new MaterialParamAnim("b12", 4, new MaterialAnimKey(0, 0.5f, 0.25f, 0),
+            [new MaterialAnimKey(0, 0.5f, 0.25f, 0), new MaterialAnimKey(0, 0.5f, 1.25f, 0)]);
+
+        // Mirrors proc_cosmos_popov_white_glassy.gmat ("Freaky Clouds"): two boxes on unit 1.
+        var mat = new LbpMaterialData
+        {
+            NormalTextureSlot = 1,
+            Normal2TextureSlot = 1,
+            Textures = [null, new LbpResourceRef(144983, "", 1)],
+            TextureBoxes =
+            [
+                new MaterialTextureBoxInfo(1, 0, 1, 1, 0, 0, animA, null, SubType: 1, M00: 0, M01: 1.6f, M10: -1.6f, M11: 0),
+                new MaterialTextureBoxInfo(1, 0, 1, 1, 0, 0, animB, null, SubType: 1, M00: 0, M01: 0.5f, M10: -0.5f, M11: 0)
+            ]
+        };
+
+        Assert.True(mat.HasNormalUvAnimation);
+        Assert.True(mat.HasNormal2UvAnimation);
+        Assert.Equal("b11", mat.NormalAnimatedTextureBox!.Anim1!.Name);
+        Assert.Equal("b12", mat.Normal2AnimatedTextureBox!.Anim1!.Name);
     }
 }

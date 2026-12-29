@@ -2179,6 +2179,38 @@ public sealed class EarthViewerTests : IDisposable
         Assert.InRange(overlayGeom.TextureCoordinates[2].Y, 1.92 / 3.6 - 0.001, 1.92 / 3.6 + 0.001);
     }
 
+    [Fact]
+    public void PlanetLevelParser_ParsesJimmyJ75WithPGroupAndAllMoonBonePoses()
+    {
+        string? dir = FindSamplePlanetsDirectory();
+        if (dir == null) return;
+
+        var jimmy = PlanetLevelParser.Parse(File.ReadAllBytes(Path.Combine(dir, "JimmyJ75_planet_062525a5.bin")));
+        Assert.NotNull(jimmy);
+        Assert.True(jimmy!.UsedExactParse);
+        Assert.NotNull(jimmy.Earth);
+        Assert.Equal(LbpCommonMeshes.EarthMeshGuid, jimmy.Earth!.MeshRef!.Value.Guid);
+        Assert.Equal(14, jimmy.Earth.Stickers.Count);
+        Assert.Equal(28, jimmy.Earth.Decorations.Count);
+        Assert.NotNull(jimmy.Earth.BoneLocalPoses);
+        Assert.NotEmpty(jimmy.Earth.BoneLocalPoses!);
+
+        foreach (string file in Directory.GetFiles(dir, "*.bin"))
+        {
+            var parsed = PlanetLevelParser.Parse(File.ReadAllBytes(file));
+            Assert.NotNull(parsed);
+            Assert.NotNull(parsed!.Moon);
+            Assert.NotNull(parsed.Moon!.BoneLocalPoses);
+            Assert.NotEmpty(parsed.Moon.BoneLocalPoses!);
+        }
+
+        var v0rtex = PlanetLevelParser.Parse(File.ReadAllBytes(Path.Combine(dir, "v0rtex2002_planet_2d02e944.bin")));
+        Assert.Equal(26, v0rtex!.Moon!.Stickers.Count);
+
+        var apple = PlanetLevelParser.Parse(File.ReadAllBytes(Path.Combine(dir, "Apple-hime_planet_9ed32296.bin")));
+        Assert.Single(apple!.Moon!.Decorations);
+    }
+
     private static string? FindSamplePlanetsDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

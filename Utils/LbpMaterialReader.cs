@@ -237,6 +237,7 @@ namespace LbpArchiveToolkit.Utils
         private const int GfxFlagNormalMap = 0x80;
         private const int GfxFlagReceiveShadows = 0x100;
         private const int GfxFlagReceiveSun = 0x200;
+        private const int GfxFlagReceiveSpriteLights = 0x400;
         private const int GfxFlagAlphaClip = 0x800;
         private const double DefaultFramesPerSecond = 24.0;
 
@@ -250,6 +251,8 @@ namespace LbpArchiveToolkit.Utils
         public bool ReceiveShadows => Flags == 0 || (Flags & GfxFlagReceiveShadows) != 0;
         /// <summary>Matches cwlib GfxMaterialFlags.RECEIVE_SUN (0x200). Unset default Flags=0 keeps sun on for synthetic tests.</summary>
         public bool ReceiveSun => Flags == 0 || (Flags & GfxFlagReceiveSun) != 0;
+        /// <summary>Matches cwlib GfxMaterialFlags.RECEIVE_SPRITELIGHTS (0x400). Unset default Flags=0 keeps sprite lights on.</summary>
+        public bool ReceiveSpriteLights => Flags == 0 || (Flags & GfxFlagReceiveSpriteLights) != 0;
         public float BumpLevel { get; init; } = 0.2f;
         public float CosinePower { get; init; } = 1.0f;
         public float ReflectionBlur { get; init; } = 1.0f;
@@ -297,6 +300,8 @@ namespace LbpArchiveToolkit.Utils
         public int ReflectTextureSlot { get; init; } = -1;
         /// <summary>Explicit channel swizzle on the OPACITY wire (0=R, 1=G, 2=B, 3=A), or -1 when unswizzled.</summary>
         public int OpacityChannel { get; init; } = -1;
+        /// <summary>Static opacity scalar when OPACITY is wired to a constant COLOR/CONSTANT/MIX node with no texture.</summary>
+        public float? OpacityConstant { get; init; }
         /// <summary>Constant linear RGB tint wired into the SPECULAR port (e.g. colored metallic bells).</summary>
         public PlanetColorRgba? SpecularColorTint { get; init; }
         /// <summary>Static MIX/MULTIPLY attenuation factor applied to the REFLECT texture (1.0 when unwired/direct).</summary>
@@ -382,10 +387,18 @@ namespace LbpArchiveToolkit.Utils
         public LbpTextureWrap NormalWrapT => NormalTextureSlot >= 0 ? GetWrapT(NormalTextureSlot) : PrimaryWrapT;
 
         public MaterialTextureBoxInfo? Normal2TextureBox =>
-            Normal2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot) : null;
+            Normal2TextureSlot >= 0
+                ? (Normal2TextureSlot == NormalTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == Normal2TextureSlot)
+                    : TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot))
+                : null;
 
         public MaterialTextureBoxInfo? Normal2AnimatedTextureBox =>
-            Normal2TextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot && b.HasUvAnimation) : null;
+            Normal2TextureSlot >= 0
+                ? (Normal2TextureSlot == NormalTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == Normal2TextureSlot && b.HasUvAnimation)
+                    : TextureBoxes.FirstOrDefault(b => b.TextureUnit == Normal2TextureSlot && b.HasUvAnimation))
+                : null;
 
         public bool HasNormal2UvAnimation => Normal2AnimatedTextureBox != null;
 
@@ -1416,6 +1429,7 @@ namespace LbpArchiveToolkit.Utils
                 int selfIlluminationMaskTextureSlot = -1;
                 int reflectTextureSlot = -1;
                 int opacityChannel = -1;
+                float? opacityConstant = null;
                 PlanetColorRgba? specularColorTint = null;
                 float reflectMixWeight = 1.0f;
                 PlanetColorRgba? diffuseColorTint = null;
@@ -1838,42 +1852,153 @@ namespace LbpArchiveToolkit.Utils
                                 };
                             }
 
-                            void InspectEmissiveTint(int startBox)
+                            (bool Valid, bool HasStatic, PlanetColorRgba StaticColor, bool HasThing, PlanetColorRgba ThingScale)
+                                EvalEmissiveTint(int box, int depth)
                             {
-                                var stack = new Stack<int>();
-                                var visited = new HashSet<int>();
-                                stack.Push(startBox);
-                                visited.Add(startBox);
-                                while (stack.Count > 0)
+                                if (depth > 8 || box < 0 || box >= boxCount)
+                                    return (false, false, default, false, default);
+
+                                int bt = boxTypes[box];
+                                if (bt == BoxTypeThingColor)
+                                    return (true, false, default, true, new PlanetColorRgba(1f, 1f, 1f, 1f));
+
+                                if (bt == BoxTypeColor && boxColors[box].HasValue)
+                                    return (true, true, boxColors[box]!.Value, false, default);
+
+                                if (bt == BoxTypeConstant)
                                 {
-                                    int cur = stack.Pop();
-                                    if (boxTypes[cur] == BoxTypeThingColor)
+                                    var np = parsedNodes[box].Params;
+                                    if (np.Length > 0)
                                     {
-                                        emissiveUsesThingColor = true;
-                                        continue;
+                                        float s = BitConverter.Int32BitsToSingle(np[0]);
+                                        if (float.IsFinite(s))
+                                            return (true, true, new PlanetColorRgba(s, s, s, 1f), false, default);
                                     }
-                                    if (boxTypes[cur] == BoxTypeColor && boxColors[cur].HasValue)
+                                    return (false, false, default, false, default);
+                                }
+
+                                var inc = incomingByBox[box];
+                                if (bt == BoxTypeMultiply && inc != null)
+                                {
+                                    bool anyValid = false;
+                                    bool hasStatic = false;
+                                    bool hasThing = false;
+                                    var sCol = new PlanetColorRgba(1f, 1f, 1f, 1f);
+                                    var tCol = new PlanetColorRgba(1f, 1f, 1f, 1f);
+                                    foreach (var (prev, _) in inc)
                                     {
-                                        var c = boxColors[cur]!.Value;
-                                        emissiveColorTint = emissiveColorTint.HasValue
-                                            ? new PlanetColorRgba(
-                                                emissiveColorTint.Value.R * c.R,
-                                                emissiveColorTint.Value.G * c.G,
-                                                emissiveColorTint.Value.B * c.B,
-                                                emissiveColorTint.Value.A * c.A)
-                                            : c;
-                                        continue;
-                                    }
-                                    if (boxTypes[cur] == BoxTypeMultiply)
-                                    {
-                                        var inc = incomingByBox[cur];
-                                        if (inc == null) continue;
-                                        foreach (var (prev, _) in inc)
+                                        var ev = EvalEmissiveTint(prev, depth + 1);
+                                        if (!ev.Valid) continue;
+                                        anyValid = true;
+                                        if (ev.HasThing && !ev.HasStatic)
                                         {
-                                            if (visited.Add(prev))
-                                                stack.Push(prev);
+                                            hasThing = true;
+                                            tCol = new PlanetColorRgba(tCol.R * ev.ThingScale.R, tCol.G * ev.ThingScale.G, tCol.B * ev.ThingScale.B, tCol.A * ev.ThingScale.A);
+                                        }
+                                        else if (ev.HasStatic && !ev.HasThing)
+                                        {
+                                            hasStatic = true;
+                                            sCol = new PlanetColorRgba(sCol.R * ev.StaticColor.R, sCol.G * ev.StaticColor.G, sCol.B * ev.StaticColor.B, sCol.A * ev.StaticColor.A);
+                                        }
+                                        else if (ev.HasThing && ev.HasStatic)
+                                        {
+                                            hasThing = true;
+                                            float r0 = ev.StaticColor.R + ev.ThingScale.R;
+                                            float g0 = ev.StaticColor.G + ev.ThingScale.G;
+                                            float b0 = ev.StaticColor.B + ev.ThingScale.B;
+                                            tCol = new PlanetColorRgba(tCol.R * r0, tCol.G * g0, tCol.B * b0, 1f);
                                         }
                                     }
+                                    if (!anyValid)
+                                        return (false, false, default, false, default);
+                                    if (hasThing && hasStatic)
+                                    {
+                                        return (true, false, default, true, new PlanetColorRgba(
+                                            tCol.R * sCol.R, tCol.G * sCol.G, tCol.B * sCol.B, 1f));
+                                    }
+                                    return (true, hasStatic, sCol, hasThing, tCol);
+                                }
+
+                                if (bt == BoxTypeMix && inc != null)
+                                {
+                                    int in0 = -1, in1 = -1, in2 = -1;
+                                    foreach (var (prev, prevPortTo) in inc)
+                                    {
+                                        if (prevPortTo == 0) in0 = prev;
+                                        else if (prevPortTo == 1) in1 = prev;
+                                        else if (prevPortTo == 2) in2 = prev;
+                                    }
+                                    if (in0 >= 0 && in1 >= 0 && in2 < 0)
+                                    {
+                                        var ev0 = EvalEmissiveTint(in0, depth + 1);
+                                        var ev1 = EvalEmissiveTint(in1, depth + 1);
+                                        if (ev0.Valid && ev1.Valid)
+                                        {
+                                            var np = parsedNodes[box].Params;
+                                            float w = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 0.5f;
+                                            w = float.IsFinite(w) ? Math.Clamp(w, 0f, 1f) : 0.5f;
+                                            float invW = 1f - w;
+                                            bool hasStatic = ev0.HasStatic || ev1.HasStatic;
+                                            bool hasThing = ev0.HasThing || ev1.HasThing;
+                                            var sCol = new PlanetColorRgba(
+                                                (ev0.HasStatic ? ev0.StaticColor.R : 0f) * invW + (ev1.HasStatic ? ev1.StaticColor.R : 0f) * w,
+                                                (ev0.HasStatic ? ev0.StaticColor.G : 0f) * invW + (ev1.HasStatic ? ev1.StaticColor.G : 0f) * w,
+                                                (ev0.HasStatic ? ev0.StaticColor.B : 0f) * invW + (ev1.HasStatic ? ev1.StaticColor.B : 0f) * w,
+                                                (ev0.HasStatic ? ev0.StaticColor.A : 1f) * invW + (ev1.HasStatic ? ev1.StaticColor.A : 1f) * w);
+                                            var tCol = new PlanetColorRgba(
+                                                (ev0.HasThing ? ev0.ThingScale.R : 0f) * invW + (ev1.HasThing ? ev1.ThingScale.R : 0f) * w,
+                                                (ev0.HasThing ? ev0.ThingScale.G : 0f) * invW + (ev1.HasThing ? ev1.ThingScale.G : 0f) * w,
+                                                (ev0.HasThing ? ev0.ThingScale.B : 0f) * invW + (ev1.HasThing ? ev1.ThingScale.B : 0f) * w,
+                                                1f);
+                                            return (true, hasStatic, sCol, hasThing, tCol);
+                                        }
+                                    }
+                                }
+
+                                return (false, false, default, false, default);
+                            }
+
+                            void InspectEmissiveTint(int startBox)
+                            {
+                                var ev = EvalEmissiveTint(startBox, 0);
+                                if (!ev.Valid) return;
+
+                                bool hasNonZeroStatic = ev.HasStatic &&
+                                    (ev.StaticColor.R > 1e-4f || ev.StaticColor.G > 1e-4f || ev.StaticColor.B > 1e-4f);
+
+                                if (ev.HasThing)
+                                {
+                                    emissiveUsesThingColor = true;
+                                    var combined = hasNonZeroStatic
+                                        ? new PlanetColorRgba(
+                                            ev.StaticColor.R + ev.ThingScale.R,
+                                            ev.StaticColor.G + ev.ThingScale.G,
+                                            ev.StaticColor.B + ev.ThingScale.B,
+                                            1f)
+                                        : new PlanetColorRgba(ev.ThingScale.R, ev.ThingScale.G, ev.ThingScale.B, 1f);
+                                    bool isIdentity = MathF.Abs(combined.R - 1f) < 1e-4f &&
+                                                      MathF.Abs(combined.G - 1f) < 1e-4f &&
+                                                      MathF.Abs(combined.B - 1f) < 1e-4f;
+                                    if (!isIdentity || emissiveColorTint.HasValue)
+                                    {
+                                        emissiveColorTint = emissiveColorTint.HasValue
+                                            ? new PlanetColorRgba(
+                                                emissiveColorTint.Value.R * combined.R,
+                                                emissiveColorTint.Value.G * combined.G,
+                                                emissiveColorTint.Value.B * combined.B,
+                                                emissiveColorTint.Value.A * combined.A)
+                                            : combined;
+                                    }
+                                }
+                                else if (ev.HasStatic)
+                                {
+                                    emissiveColorTint = emissiveColorTint.HasValue
+                                        ? new PlanetColorRgba(
+                                            emissiveColorTint.Value.R * ev.StaticColor.R,
+                                            emissiveColorTint.Value.G * ev.StaticColor.G,
+                                            emissiveColorTint.Value.B * ev.StaticColor.B,
+                                            emissiveColorTint.Value.A * ev.StaticColor.A)
+                                        : ev.StaticColor;
                                 }
                             }
 
@@ -1898,6 +2023,33 @@ namespace LbpArchiveToolkit.Utils
                                             opacityTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         if (opacityChannel < 0)
                                             opacityChannel = ParseSwizzleChannel(swizzle);
+                                        if (opacityTextureSlot < 0 && !opacityConstant.HasValue)
+                                        {
+                                            var oc = InspectConstantColorChain(boxFrom);
+                                            if (oc.HasValue)
+                                            {
+                                                int ch = opacityChannel >= 0 ? opacityChannel : (alphaMode == 4 ? 0 : 3);
+                                                float val = ch switch
+                                                {
+                                                    0 => oc.Value.R,
+                                                    1 => oc.Value.G,
+                                                    2 => oc.Value.B,
+                                                    _ => oc.Value.A
+                                                };
+                                                if (float.IsFinite(val))
+                                                    opacityConstant = Math.Clamp(val, 0f, 1f);
+                                            }
+                                            else if (boxTypes[boxFrom] == BoxTypeConstant)
+                                            {
+                                                var np = parsedNodes[boxFrom].Params;
+                                                if (np.Length > 0)
+                                                {
+                                                    float s = BitConverter.Int32BitsToSingle(np[0]);
+                                                    if (float.IsFinite(s))
+                                                        opacityConstant = Math.Clamp(s, 0f, 1f);
+                                                }
+                                            }
+                                        }
                                         break;
                                     case BrdfPortSpecular:
                                         hasSpecularPort = true;
@@ -1920,6 +2072,36 @@ namespace LbpArchiveToolkit.Utils
                                                 {
                                                     normal2TextureSlot = u;
                                                     break;
+                                                }
+                                            }
+                                            // Also detect two distinct TEXTURE_SAMPLE boxes sharing the same unit
+                                            // (e.g. proc_cosmos_popov_white_glassy.gmat's dual-scrolling b11 * b12 normal maps).
+                                            if (normal2TextureSlot < 0)
+                                            {
+                                                int sameUnitBoxes = 0;
+                                                var nq = new Queue<int>();
+                                                var nvis = new HashSet<int>();
+                                                nq.Enqueue(boxFrom);
+                                                nvis.Add(boxFrom);
+                                                while (nq.Count > 0)
+                                                {
+                                                    int cur = nq.Dequeue();
+                                                    if (boxTypes[cur] == BoxTypeTextureSample && boxTexUnits[cur] == normalTextureSlot)
+                                                    {
+                                                        sameUnitBoxes++;
+                                                        if (sameUnitBoxes >= 2)
+                                                        {
+                                                            normal2TextureSlot = normalTextureSlot;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (incomingByBox[cur] is { } ninc)
+                                                    {
+                                                        foreach (var (prev, _) in ninc)
+                                                        {
+                                                            if (nvis.Add(prev)) nq.Enqueue(prev);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2272,6 +2454,7 @@ namespace LbpArchiveToolkit.Utils
                     SelfIlluminationMaskTextureSlot = selfIlluminationMaskTextureSlot,
                     ReflectTextureSlot = reflectTextureSlot,
                     OpacityChannel = opacityChannel,
+                    OpacityConstant = opacityConstant,
                     SpecularColorTint = specularColorTint,
                     ReflectMixWeight = reflectMixWeight,
                     DiffuseColorTint = diffuseColorTint,

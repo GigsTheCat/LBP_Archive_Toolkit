@@ -59,6 +59,8 @@ namespace LbpArchiveToolkit.Rendering
             public Matrix4x4 ShadowViewProj;
             public Vector4 ShadowParams;
             public Vector4 FogCcParams;
+            public Vector4 AoShadowParams;
+            public Vector4 BackdropFog;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -98,6 +100,47 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 EmissiveMaskParams;
             public Vector4 Normal2UvTransform;
             public Vector4 Normal2Params;
+            public Vector4 BrdfFlags;
+        }
+
+        private const int MaxShaderSpriteLights = 8;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SpriteLightConstants
+        {
+            public Vector4 Pos0, Pos1, Pos2, Pos3, Pos4, Pos5, Pos6, Pos7;
+            public Vector4 Col0, Col1, Col2, Col3, Col4, Col5, Col6, Col7;
+            public Vector4 Dir0, Dir1, Dir2, Dir3, Dir4, Dir5, Dir6, Dir7;
+
+            public void Set(int index, Vector4 pos, Vector4 col, Vector4 dir)
+            {
+                switch (index)
+                {
+                    case 0: Pos0 = pos; Col0 = col; Dir0 = dir; break;
+                    case 1: Pos1 = pos; Col1 = col; Dir1 = dir; break;
+                    case 2: Pos2 = pos; Col2 = col; Dir2 = dir; break;
+                    case 3: Pos3 = pos; Col3 = col; Dir3 = dir; break;
+                    case 4: Pos4 = pos; Col4 = col; Dir4 = dir; break;
+                    case 5: Pos5 = pos; Col5 = col; Dir5 = dir; break;
+                    case 6: Pos6 = pos; Col6 = col; Dir6 = dir; break;
+                    case 7: Pos7 = pos; Col7 = col; Dir7 = dir; break;
+                }
+            }
+
+            public void SetColor(int index, Vector4 col)
+            {
+                switch (index)
+                {
+                    case 0: Col0 = col; break;
+                    case 1: Col1 = col; break;
+                    case 2: Col2 = col; break;
+                    case 3: Col3 = col; break;
+                    case 4: Col4 = col; break;
+                    case 5: Col5 = col; break;
+                    case 6: Col6 = col; break;
+                    case 7: Col7 = col; break;
+                }
+            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -145,6 +188,43 @@ namespace LbpArchiveToolkit.Rendering
             public required EarthSoftbodySolver Solver { get; init; }
             public required Matrix4x4 LocalWorld { get; init; }
             public required List<(GpuMesh Mesh, int[] SrcIndices)> Targets { get; init; }
+        }
+
+        private sealed class SkelAnimTarget
+        {
+            public required GpuMesh Mesh { get; init; }
+            public required Vector3[] RestPositions { get; init; }
+            public required Vector3[] RestNormals { get; init; }
+            public required Vector4[] RestTangents { get; init; }
+            public required int[] J0 { get; init; }
+            public required int[] J1 { get; init; }
+            public required int[] J2 { get; init; }
+            public required int[] J3 { get; init; }
+            public required Vector4[] Weights { get; init; }
+        }
+
+        private sealed class SkelAnimBinding
+        {
+            public required LbpCommonMeshes.BackdropAnimationInfo AnimInfo { get; init; }
+            public required LbpMeshBone[] Bones { get; init; }
+            public required Matrix4x4[] SkinMatrices { get; init; }
+            public required List<SkelAnimTarget> Targets { get; init; }
+        }
+
+        private sealed class SpriteLightBinding
+        {
+            public required DrawItem Draw { get; init; }
+            public required Vector4 BaseColorOn { get; init; }
+            public required Vector4 BaseColorOff { get; init; }
+            public required Vector4 EmissiveOn { get; init; }
+            public required Vector4 EmissiveOff { get; init; }
+            public required float OnSpeed { get; init; }
+            public required float OffSpeed { get; init; }
+            public required float FlickerProb { get; init; }
+            public required float FlickerAmount { get; init; }
+            public required float Phase { get; init; }
+            public int ShaderSlot { get; init; } = -1;
+            public float ShaderGain { get; init; }
         }
 
         internal sealed class DrawItem
@@ -198,6 +278,7 @@ namespace LbpArchiveToolkit.Rendering
             public float ReflectMixWeight { get; init; } = 1.0f;
             public bool UseDiffuseAlpha { get; init; } = true;
             public bool AllowStickerOverlay { get; init; }
+            public bool IsMoon { get; init; }
             public bool UseSeamlessBlend { get; init; }
             public float SurfaceSoftness { get; init; }
             public TextureAddressMode AddressU { get; init; } = TextureAddressMode.Wrap;
@@ -227,7 +308,10 @@ namespace LbpArchiveToolkit.Rendering
             public bool HasShadow { get; init; } = true;
             public byte CastShadows { get; init; }
             public bool ReceiveShadows { get; init; } = true;
+            public bool MatReceiveShadows { get; init; } = true;
             public bool ReceiveSun { get; init; } = true;
+            public bool ReceiveSpriteLights { get; init; } = true;
+            public bool IsBackdrop { get; init; }
             public byte MaterialShadowCastMode { get; init; } = 1;
             public LbpMaterialData? MaterialData { get; init; }
             public float OverrideUvScaleX { get; init; } = 1f;
@@ -291,7 +375,11 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly ID3D11Buffer _frameCb;
         private readonly ID3D11Buffer _objectCb;
+        private readonly ID3D11Buffer _spriteLightCb;
         private readonly ID3D11Buffer _atmoCb;
+        private SpriteLightConstants _spriteLightData;
+        private int _shaderSpriteLightCount;
+        private bool _spriteLightCbDirty = true;
 
         private readonly ID3D11SamplerState _samplerWrap;
         private readonly ID3D11SamplerState _samplerClamp;
@@ -326,9 +414,12 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly List<DrawItem> _globeDraws = [];
         private readonly List<DrawItem> _moonDraws = [];
+        private readonly List<DrawItem> _moonDecorDraws = [];
         private readonly List<DrawItem> _decorDraws = [];
         private readonly List<SoftbodyBinding> _softbodyBindings = [];
         private readonly List<DrawItem> _backdropDraws = [];
+        private readonly List<SkelAnimBinding> _skelAnimBindings = [];
+        private readonly List<SpriteLightBinding> _spriteLightBindings = [];
         private readonly List<DrawItem> _polaroidDraws = [];
         private readonly List<DrawItem> _badgeDraws = [];
         private readonly List<BadgeHitHandle> _badgeHandles = [];
@@ -348,6 +439,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly List<GpuTexture> _ownedGlobeTextures = [];
         private readonly List<GpuTexture> _ownedMoonTextures = [];
+        private readonly List<GpuTexture> _ownedMoonDecorTextures = [];
         private readonly List<GpuTexture> _ownedDecorTextures = [];
         private readonly List<GpuTexture> _ownedBackdropTextures = [];
         private readonly List<GpuTexture> _ownedPolaroidTextures = [];
@@ -355,6 +447,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly List<GpuMesh> _ownedGlobeMeshes = [];
         private readonly List<GpuMesh> _ownedMoonMeshes = [];
+        private readonly List<GpuMesh> _ownedMoonDecorMeshes = [];
         private readonly List<GpuMesh> _ownedDecorMeshes = [];
         private readonly List<GpuMesh> _ownedBackdropMeshes = [];
         private readonly List<GpuMesh> _ownedPolaroidMeshes = [];
@@ -426,6 +519,8 @@ namespace LbpArchiveToolkit.Rendering
 
         private GpuTexture? _stickerAtlasTex;
         private bool _stickerAtlasIsMultiTile;
+        private GpuTexture? _moonStickerAtlasTex;
+        private bool _moonStickerAtlasIsMultiTile;
         private readonly GpuMesh _atmoSphereMesh;
         private Vector3 _moonCenter = new(2.70f, 0.56f, -1.95f);
         private float _moonRadius = 0.50f;
@@ -441,7 +536,14 @@ namespace LbpArchiveToolkit.Rendering
         private Vector4 _rimColor2 = new(0.22f, 0.34f, 0.58f, 120.0f);
         private Vector4 _fogColor = new(0.16f, 0.25f, 0.42f, 0.0f);
         private Vector4 _fogCcParams = new(0.0f, 0.0f, 0.333f, 0.0f);
+        private Vector4 _aoShadowParams = new(1.0f, 0.0f, 0.0f, 0.0f);
+        private float _rawFogNear;
+        private float _rawFogFar;
+        private float _backdropScale = 0.008f;
+        private bool _hasCustomFog;
         private Vector3 _atmoColor = new(0.36f, 0.74f, 1.0f);
+        private GpuTexture? _spriteGlowTex;
+        private GpuMesh? _spriteQuadMesh;
         private bool _disposed;
 
         public D3DImage SurfaceImage => _d3dImage;
@@ -454,12 +556,13 @@ namespace LbpArchiveToolkit.Rendering
             _anyShadowReceivers =
                 AnyReceivesShadows(_globeDraws) ||
                 AnyReceivesShadows(_moonDraws) ||
+                AnyReceivesShadows(_moonDecorDraws) ||
                 AnyReceivesShadows(_decorDraws) ||
                 AnyReceivesShadows(_backdropDraws) ||
                 AnyReceivesShadows(_polaroidDraws) ||
                 AnyReceivesShadows(_badgeDraws);
 
-            if (_softbodyBindings.Count > 0)
+            if (_softbodyBindings.Count > 0 || _skelAnimBindings.Count > 0 || _spriteLightBindings.Count > 0)
             {
                 HasActiveAnimations = true;
                 return;
@@ -486,6 +589,7 @@ namespace LbpArchiveToolkit.Rendering
             HasActiveAnimations =
                 AnyAnimated(_globeDraws) ||
                 AnyAnimated(_moonDraws) ||
+                AnyAnimated(_moonDecorDraws) ||
                 AnyAnimated(_decorDraws) ||
                 AnyAnimated(_backdropDraws) ||
                 AnyAnimated(_badgeDraws);
@@ -630,6 +734,7 @@ namespace LbpArchiveToolkit.Rendering
             // Constant buffers
             _frameCb = _device.CreateBuffer((uint)Marshal.SizeOf<FrameConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
             _objectCb = _device.CreateBuffer((uint)Marshal.SizeOf<ObjectConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+            _spriteLightCb = _device.CreateBuffer((uint)Marshal.SizeOf<SpriteLightConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
             _atmoCb = _device.CreateBuffer((uint)Marshal.SizeOf<AtmoConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             // Samplers (anisotropic filtering for crisp angled textures!)
@@ -903,7 +1008,12 @@ namespace LbpArchiveToolkit.Rendering
                 _rimColor2 = new Vector4(0.38f, 0.62f, 0.84f, 120.0f);
                 _fogColor = new Vector4(0.10f, 0.16f, 0.30f, 0.0f);
                 _fogCcParams = new Vector4(0.0f, 0.0f, 0.333f, 0.0f);
+                _aoShadowParams = new Vector4(1.0f, 0.0f, 0.0f, 0.0f);
+                _rawFogNear = 0f;
+                _rawFogFar = 0f;
+                _hasCustomFog = false;
                 _atmoColor = new Vector3(0.36f, 0.74f, 1.0f);
+                _shadowMapDirty = true;
                 return;
             }
 
@@ -929,25 +1039,72 @@ namespace LbpArchiveToolkit.Rendering
             var ambRgb = ToLinClamp(settings.AmbientColor, 0.80f, 0.12f, 1.05f);
             _ambientColor = new Vector4(ambRgb, exposure);
 
-            float fogNear = float.IsFinite(settings.FogNear) && settings.FogNear > 0f ? Math.Clamp(settings.FogNear * 0.008f, 8f, 60f) : 24f;
-            float fogFar = float.IsFinite(settings.FogFar) && settings.FogFar > fogNear ? Math.Clamp(settings.FogFar * 0.008f, fogNear + 12f, 180f) : 110f;
+            float rawFogNear = float.IsFinite(settings.FogNear) && settings.FogNear >= 0f ? settings.FogNear : -1f;
+            float rawFogFar = float.IsFinite(settings.FogFar) && settings.FogFar >= 0f ? settings.FogFar : -1f;
+            var (fogNear, fogFar, fogStrength, hasFogRange) = ComputePlanetFogParams(rawFogNear, rawFogFar, _globeRadius);
 
             var rim1 = ToLinClamp(settings.RimColor, 0.85f, 0.04f, 0.95f);
             var rim2 = ToLinClamp(settings.RimColor2, 0.85f, 0.04f, 0.95f);
             _rimColor = new Vector4(rim1, fogNear);
             _rimColor2 = new Vector4(rim2, fogFar);
 
-            var fogRgb = ToLinClamp(settings.FogColor, 1.0f, 0.0f, 1.0f);
-            _fogColor = new Vector4(fogRgb, 0.32f);
+            // Preserve HDR fog color headroom (e.g. > 1.0) matching brdf.cg; clamp negative values to 0.
+            var fogRgb = ToLinClamp(settings.FogColor, 1.0f, 0.0f, 4.0f);
+            _fogColor = new Vector4(fogRgb, fogStrength);
             _fogCcParams = new Vector4(
                 float.IsFinite(settings.ZEffectAmount) ? settings.ZEffectAmount : 0f,
                 float.IsFinite(settings.ZEffectBright) ? settings.ZEffectBright : 0f,
                 float.IsFinite(settings.ZEffectContrast) ? settings.ZEffectContrast : 0.333f,
                 0f);
 
+            _rawFogNear = hasFogRange ? rawFogNear : 0f;
+            _rawFogFar = hasFogRange ? rawFogFar : 0f;
+            _hasCustomFog = hasFogRange;
+
+            float aoScale = float.IsFinite(settings.BakedAOScale) ? settings.BakedAOScale : 1.0f;
+            float aoBias = float.IsFinite(settings.BakedAOBias) ? settings.BakedAOBias : 0.0f;
+            if (MathF.Abs(aoScale) < 1e-4f && MathF.Abs(aoBias) < 1e-4f)
+            {
+                aoScale = 1.0f;
+                aoBias = 0.0f;
+            }
+            _aoShadowParams = new Vector4(aoScale, aoBias, 0f, 0f);
+
             var defaultAtmo = new Vector3(0.36f, 0.74f, 1.0f);
-            _atmoColor = Vector3.Lerp(defaultAtmo, fogRgb, 0.55f);
+            var atmoFogRgb = new Vector3(Math.Clamp(fogRgb.X, 0f, 1f), Math.Clamp(fogRgb.Y, 0f, 1f), Math.Clamp(fogRgb.Z, 0f, 1f));
+            _atmoColor = Vector3.Lerp(defaultAtmo, atmoFogRgb, 0.55f);
             _shadowMapDirty = true;
+        }
+
+        // LBP Earth radius is ~1650 world units; map raw LevelSettings fog distances into scene units
+        // matching brdf.cg's full-strength linear fog ramp (0..1).
+        internal const float LbpEarthWorldRadius = 1650f;
+
+        internal static (float FogNear, float FogFar, float FogStrength, bool HasFogRange) ComputePlanetFogParams(
+            float rawFogNear, float rawFogFar, float globeRadius)
+        {
+            bool hasFogRange = float.IsFinite(rawFogNear) && float.IsFinite(rawFogFar) &&
+                               rawFogNear >= 0f && rawFogFar > rawFogNear;
+            if (!hasFogRange)
+                return (24f, 110f, 0f, false);
+
+            float scale = (float.IsFinite(globeRadius) && globeRadius > 0f ? globeRadius : 1.65f) / LbpEarthWorldRadius;
+            float fogNear = rawFogNear * scale;
+            float fogFar = rawFogFar * scale;
+            return (fogNear, fogFar, 1.0f, true);
+        }
+
+        internal static (float FogNear, float FogFar, float FogStrength) ComputeBackdropFogParams(
+            float rawFogNear, float rawFogFar, float backdropScale, bool hasCustomFog)
+        {
+            if (!hasCustomFog || !float.IsFinite(rawFogNear) || !float.IsFinite(rawFogFar) ||
+                rawFogNear < 0f || rawFogFar <= rawFogNear)
+                return (24f, 110f, 0f);
+
+            float scale = float.IsFinite(backdropScale) && backdropScale > 0f ? backdropScale : 0.008f;
+            float bFogNear = Math.Clamp(rawFogNear * scale, 0f, 180f);
+            float bFogFar = Math.Clamp(rawFogFar * scale, bFogNear + 0.01f, 260f);
+            return (bFogNear, bFogFar, 1.0f);
         }
 
         public void SetGlobeProcedural(BitmapSource texture, double radius)
@@ -1062,6 +1219,12 @@ namespace LbpArchiveToolkit.Rendering
             _stickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
         }
 
+        public void SetMoonStickerOverlay(BitmapSource? stickerAtlas)
+        {
+            _moonStickerAtlasTex?.Dispose();
+            _moonStickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
+        }
+
         public void SetMoonAsset(LbpCommonMeshes.LoadedLbpMeshAsset? asset, double targetRadius = 0.50, int editorColorArgb = -1)
         {
             ClearList(_moonDraws, _ownedMoonMeshes, _ownedMoonTextures);
@@ -1069,9 +1232,14 @@ namespace LbpArchiveToolkit.Rendering
             _moonRadius = (float)targetRadius;
             if (asset == null)
             {
+                _moonStickerAtlasIsMultiTile = false;
+                ClearList(_moonDecorDraws, _ownedMoonDecorMeshes, _ownedMoonDecorTextures);
                 UpdateHasActiveAnimations();
                 return;
             }
+
+            var moonDecalBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(asset);
+            _moonStickerAtlasIsMultiTile = moonDecalBounds.Left < -0.01 || moonDecalBounds.Top < -0.01 || moonDecalBounds.Right > 1.01 || moonDecalBounds.Bottom > 1.01;
 
             double scale = targetRadius / Math.Max(1e-5, asset.BoundsRadius);
             var world = Matrix4x4.CreateTranslation(-(float)asset.BoundsCenter.X, -(float)asset.BoundsCenter.Y, -(float)asset.BoundsCenter.Z)
@@ -1079,7 +1247,37 @@ namespace LbpArchiveToolkit.Rendering
                       * Matrix4x4.CreateTranslation(_moonCenter);
 
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
-            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonMeshes, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb, meshCache: meshCache);
+            AddAssetDraws(asset, world, new Vector3(0.71f, 0.73f, 0.78f), _moonDraws, _ownedMoonMeshes, _ownedMoonTextures, allowStickerOverlay: false, checkSeamlessTiling: true, surfaceSoftness: 0.15f, editorColorArgb: editorColorArgb, meshCache: meshCache, isMoon: true);
+            UpdateHasActiveAnimations();
+        }
+
+        public void SetMoonDecorations(
+            IReadOnlyList<ViewModels.EarthViewerViewModel.LoadedEarthDecoration> decors,
+            LbpCommonMeshes.LoadedLbpMeshAsset? moonAsset,
+            double moonRadius = 0.50)
+        {
+            ClearList(_moonDecorDraws, _ownedMoonDecorMeshes, _ownedMoonDecorTextures);
+            if (moonAsset == null || decors.Count == 0)
+            {
+                UpdateHasActiveAnimations();
+                return;
+            }
+
+            double scale = moonRadius / Math.Max(1e-5, moonAsset.BoundsRadius);
+            var moonWorld = Matrix4x4.CreateTranslation(-(float)moonAsset.BoundsCenter.X, -(float)moonAsset.BoundsCenter.Y, -(float)moonAsset.BoundsCenter.Z)
+                          * Matrix4x4.CreateScale((float)scale)
+                          * Matrix4x4.CreateTranslation(_moonCenter);
+            var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
+
+            for (int i = 0; i < decors.Count; i++)
+            {
+                var d = decors[i];
+                var parentBonePose = LbpCommonMeshes.GetBoneLocalPose(moonAsset, d.Info.ParentBone);
+                var decorMatrix = ToMat4(LbpCommonMeshes.BuildDecorationMatrix(d.Asset, d.Info.Offset, parentBonePose));
+                var world = decorMatrix * moonWorld;
+                AddAssetDraws(d.Asset, world, new Vector3(0.78f, 0.82f, 0.88f), _moonDecorDraws, _ownedMoonDecorMeshes, _ownedMoonDecorTextures, allowStickerOverlay: false, checkSeamlessTiling: false, surfaceSoftness: 0.72f, editorColorArgb: d.Info.EditorColor, preBakedDiffuses: d.BakedDiffuseOverrides, hasShadow: d.Info.HasShadow, castShadows: d.Info.CastShadows, meshCache: meshCache);
+            }
+
             UpdateHasActiveAnimations();
         }
 
@@ -1146,49 +1344,320 @@ namespace LbpArchiveToolkit.Rendering
             UpdateHasActiveAnimations();
         }
 
-        public void SetBackdropAssets(IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> assets)
+        public void SetBackdropAssets(
+            IReadOnlyList<LbpCommonMeshes.LoadedLbpMeshAsset> assets,
+            IReadOnlyList<LbpSpriteLightInfo>? spriteLights = null,
+            IReadOnlyDictionary<string, DecodedStickerImage>? spriteLightFalloffs = null,
+            Vector3 backdropOffset = default)
         {
             ClearList(_backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures);
-            if (assets.Count == 0)
+            _skelAnimBindings.Clear();
+            _spriteLightBindings.Clear();
+            _spriteLightData = default;
+            _shaderSpriteLightCount = 0;
+            _spriteLightCbDirty = true;
+            if (assets.Count == 0 && (spriteLights == null || spriteLights.Count == 0))
             {
+                _backdropScale = 0.008f;
                 UpdateHasActiveAnimations();
                 return;
             }
 
+            // Transform all 8 AABB corners by WorldTransform so rotated/scaled multi-mesh plans
+            // compute accurate bounds instead of assuming axis-aligned unscaled BoundsRadius.
             double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
             double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
             foreach (var asset in assets)
             {
-                var c = asset.WorldTransform.HasValue
-                    ? asset.WorldTransform.Value.Transform(asset.BoundsCenter)
-                    : asset.BoundsCenter;
+                var c = asset.BoundsCenter;
                 double r = Math.Max(1e-5, asset.BoundsRadius);
-                if (c.X - r < minX) minX = c.X - r;
-                if (c.Y - r < minY) minY = c.Y - r;
-                if (c.Z - r < minZ) minZ = c.Z - r;
-                if (c.X + r > maxX) maxX = c.X + r;
-                if (c.Y + r > maxY) maxY = c.Y + r;
-                if (c.Z + r > maxZ) maxZ = c.Z + r;
+                var wt = asset.WorldTransform;
+                for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2)
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    var corner = new Point3D(c.X + sx * r, c.Y + sy * r, c.Z + sz * r);
+                    if (wt.HasValue) corner = wt.Value.Transform(corner);
+                    if (corner.X < minX) minX = corner.X;
+                    if (corner.Y < minY) minY = corner.Y;
+                    if (corner.Z < minZ) minZ = corner.Z;
+                    if (corner.X > maxX) maxX = corner.X;
+                    if (corner.Y > maxY) maxY = corner.Y;
+                    if (corner.Z > maxZ) maxZ = corner.Z;
+                }
+            }
+
+            if (!double.IsFinite(minX))
+            {
+                minX = minY = minZ = -10;
+                maxX = maxY = maxZ = 10;
             }
 
             var center = new Vector3((float)((minX + maxX) * 0.5), (float)((minY + maxY) * 0.5), (float)((minZ + maxZ) * 0.5));
             double maxExtent = Math.Max(1e-5, new Vector3D(maxX - minX, maxY - minY, maxZ - minZ).Length * 0.5);
             float scale = (float)(56.0 / maxExtent);
+            _backdropScale = scale;
 
-            var rot = new Matrix4x4(
-                 0,  0, -1, 0,
-                -1,  0,  0, 0,
-                 0,  1,  0, 0,
-                 0,  0,  0, 1);
-            var norm = Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateScale(scale) * rot;
+            // LBP world/backdrop meshes are already Y-up with the stage facing +Z (back wall toward -Z).
+            var clampedOffset = new Vector3(
+                float.IsFinite(backdropOffset.X) ? Math.Clamp(backdropOffset.X * scale, -40f, 40f) : 0f,
+                float.IsFinite(backdropOffset.Y) ? Math.Clamp(backdropOffset.Y * scale, -40f, 40f) : 0f,
+                float.IsFinite(backdropOffset.Z) ? Math.Clamp(backdropOffset.Z * scale, -40f, 40f) : 0f);
+            var rot = Matrix4x4.Identity;
+            var norm = Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateScale(scale) * Matrix4x4.CreateTranslation(clampedOffset) * rot;
 
             var meshCache = new Dictionary<MeshCacheKey, GpuMesh>(new MeshCacheKeyComparer());
             foreach (var asset in assets)
             {
                 var world = asset.WorldTransform.HasValue ? ToMat4(asset.WorldTransform.Value) * norm : norm;
-                AddAssetDraws(asset, world, new Vector3(0.16f, 0.19f, 0.28f), _backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures, allowStickerOverlay: false, meshCache: meshCache);
+                bool isSkelAnimated = asset.Animation?.Animation.HasValidAnimation == true &&
+                                      asset.RawMeshData != null &&
+                                      asset.RawMeshData.Bones.Length > 0 &&
+                                      asset.RawMeshData.SkinStream.Length == asset.RawMeshData.NumVerts * 16 &&
+                                      asset.Animation.Animation.HasAnyMatchingBone(asset.RawMeshData.Bones);
+                List<(GpuMesh Mesh, int[] SrcIndices)>? animTargets = isSkelAnimated ? [] : null;
+                AddAssetDraws(
+                    asset,
+                    world,
+                    new Vector3(0.16f, 0.19f, 0.28f),
+                    _backdropDraws,
+                    _ownedBackdropMeshes,
+                    _ownedBackdropTextures,
+                    allowStickerOverlay: false,
+                    editorColorArgb: asset.EditorColor,
+                    softbodyTargets: animTargets,
+                    meshCache: meshCache,
+                    isBackdrop: true);
+
+                if (animTargets is { Count: > 0 } && isSkelAnimated && asset.Animation != null && asset.RawMeshData != null)
+                {
+                    var raw = asset.RawMeshData;
+                    var bones = raw.Bones;
+                    int rootIdx = 0;
+                    for (int bi = 0; bi < bones.Length; bi++)
+                    {
+                        if (bones[bi].Parent == -1) { rootIdx = bi; break; }
+                    }
+
+                    var skin = raw.SkinStream;
+                    var compiledTargets = new List<SkelAnimTarget>(animTargets.Count);
+                    foreach (var (mesh, srcIndices) in animTargets)
+                    {
+                        if (!mesh.IsDynamic || mesh.CpuVertices == null) continue;
+                        int vCount = Math.Min(mesh.CpuVertices.Length, srcIndices.Length);
+                        var restPos = new Vector3[vCount];
+                        var restNorm = new Vector3[vCount];
+                        var restTan = new Vector4[vCount];
+                        var j0 = new int[vCount];
+                        var j1 = new int[vCount];
+                        var j2 = new int[vCount];
+                        var j3 = new int[vCount];
+                        var weights = new Vector4[vCount];
+                        bool hasRawTan = raw.Tangents.Length == raw.NumVerts;
+
+                        for (int vi = 0; vi < vCount; vi++)
+                        {
+                            int si = srcIndices[vi];
+                            if ((uint)si >= (uint)raw.NumVerts) continue;
+                            restPos[vi] = ToVec3(raw.Positions[si]);
+                            restNorm[vi] = ToVec3(raw.Normals[si]);
+                            restTan[vi] = hasRawTan
+                                ? new Vector4((float)raw.Tangents[si].X, (float)raw.Tangents[si].Y, (float)raw.Tangents[si].Z, mesh.CpuVertices[vi].Tangent.W)
+                                : mesh.CpuVertices[vi].Tangent;
+
+                            int o = si * 16;
+                            int bj0 = skin[o + 3];
+                            int bj1 = skin[o + 7];
+                            int bj2 = skin[o + 11];
+                            int bj3 = skin[o + 15];
+                            j0[vi] = (uint)bj0 < (uint)bones.Length ? bj0 : rootIdx;
+                            j1[vi] = (uint)bj1 < (uint)bones.Length ? bj1 : rootIdx;
+                            j2[vi] = (uint)bj2 < (uint)bones.Length ? bj2 : rootIdx;
+                            j3[vi] = (uint)bj3 < (uint)bones.Length ? bj3 : rootIdx;
+
+                            byte rw0 = skin[o + 2];
+                            byte rw1 = skin[o + 1];
+                            byte rw2 = skin[o + 0];
+                            if (rw0 == 0xFF)
+                            {
+                                weights[vi] = new Vector4(1f, 0f, 0f, 0f);
+                            }
+                            else
+                            {
+                                int rw3 = Math.Max(0, 0xFF - rw2 - rw1 - rw0);
+                                float sum = rw0 + rw1 + rw2 + rw3;
+                                weights[vi] = sum > 0f
+                                    ? new Vector4(rw0 / sum, rw1 / sum, rw2 / sum, rw3 / sum)
+                                    : new Vector4(1f, 0f, 0f, 0f);
+                            }
+                        }
+
+                        compiledTargets.Add(new SkelAnimTarget
+                        {
+                            Mesh = mesh,
+                            RestPositions = restPos,
+                            RestNormals = restNorm,
+                            RestTangents = restTan,
+                            J0 = j0,
+                            J1 = j1,
+                            J2 = j2,
+                            J3 = j3,
+                            Weights = weights
+                        });
+                    }
+
+                    if (compiledTargets.Count > 0)
+                    {
+                        _skelAnimBindings.Add(new SkelAnimBinding
+                        {
+                            AnimInfo = asset.Animation,
+                            Bones = bones,
+                            SkinMatrices = new Matrix4x4[bones.Length],
+                            Targets = compiledTargets
+                        });
+                    }
+                }
+            }
+
+            // Render PSpriteLight glow emitters as camera-facing additive radial billboards
+            // and pick the top 8 brightest/largest lights for per-pixel backdrop illumination.
+            if (spriteLights is { Count: > 0 })
+            {
+                var rankedLights = new List<(int Index, float Score)>(spriteLights.Count);
+                for (int li = 0; li < spriteLights.Count; li++)
+                {
+                    var l = spriteLights[li];
+                    rankedLights.Add((li, l.Multiplier * MathF.Max(1f, l.GlowRadius + l.SourceSize)));
+                }
+                rankedLights.Sort((a, b) => b.Score.CompareTo(a.Score));
+                var slotByLightIndex = new Dictionary<int, int>(MaxShaderSpriteLights);
+                int slotCount = Math.Min(MaxShaderSpriteLights, rankedLights.Count);
+                for (int si = 0; si < slotCount; si++)
+                    slotByLightIndex[rankedLights[si].Index] = si;
+                _shaderSpriteLightCount = slotCount;
+
+                EnsureSpriteGlowResources();
+                if (_spriteQuadMesh != null && _spriteGlowTex != null)
+                {
+                    var groupTexSet = new HashSet<GpuTexture>(_ownedBackdropTextures);
+                    for (int li = 0; li < spriteLights.Count; li++)
+                    {
+                        var light = spriteLights[li];
+                        var wp = Vector3.Transform(ToVec3(light.WorldPosition), norm);
+                        float glowRad = Math.Clamp((light.GlowRadius + light.SourceSize) * scale * 0.75f, 0.35f, 22.0f);
+                        var lightWorld = Matrix4x4.CreateScale(glowRad) * Matrix4x4.CreateTranslation(wp);
+                        float gain = Math.Clamp(light.Multiplier * 0.55f, 0.08f, 2.5f);
+                        float r = Math.Clamp(light.Color.R, 0f, 4f);
+                        float g = Math.Clamp(light.Color.G, 0f, 4f);
+                        float b = Math.Clamp(light.Color.B, 0f, 4f);
+                        var baseOn = new Vector4(r, g, b, Math.Clamp(gain * 0.65f, 0.08f, 1.0f));
+                        var emOn = new Vector4(r, g, b, gain * 0.35f);
+
+                        int shaderSlot = slotByLightIndex.TryGetValue(li, out int assigned) ? assigned : -1;
+                        float shaderGain = Math.Clamp(light.Multiplier * 0.65f, 0.05f, 3.0f);
+                        if (shaderSlot >= 0)
+                        {
+                            float lightRange = Math.Clamp((light.GlowRadius + light.SourceSize) * scale * 2.8f, 3.0f, 65.0f);
+                            var spotDirVec = Vector4.Zero;
+                            if (light.IsSpotlight && light.SpotDirection.HasValue)
+                            {
+                                var sd = Vector3.Normalize(ToVec3(light.SpotDirection.Value));
+                                spotDirVec = new Vector4(sd, 0.707f); // ~45° half-angle spotlight cone
+                            }
+                            _spriteLightData.Set(shaderSlot, new Vector4(wp, lightRange), new Vector4(r * shaderGain, g * shaderGain, b * shaderGain, 0f), spotDirVec);
+                        }
+
+                        GpuTexture glowTex = _spriteGlowTex;
+                        if (light.FalloffTexture.HasValue && spriteLightFalloffs != null &&
+                            spriteLightFalloffs.TryGetValue(light.FalloffTexture.Value.DisplayKey, out var falloffImg))
+                        {
+                            var customTex = GetOrCreateTextureFromBgra(falloffImg, _ownedBackdropTextures, groupTexSet);
+                            if (customTex != null) glowTex = customTex;
+                        }
+
+                        var drawItem = new DrawItem
+                        {
+                            Mesh = _spriteQuadMesh,
+                            LocalWorld = lightWorld,
+                            DiffuseTex = glowTex,
+                            BaseColor = baseOn,
+                            EmissiveColor = emOn,
+                            AddressU = TextureAddressMode.Clamp,
+                            AddressV = TextureAddressMode.Clamp,
+                            IsTransparent = true,
+                            IsAdditive = true,
+                            IsTwoSided = true,
+                            HasShadow = false,
+                            ReceiveShadows = false,
+                            IsBackdrop = true
+                        };
+                        _backdropDraws.Add(drawItem);
+
+                        if (light.FlickerAmount > 0.001f || light.ColorOff.HasValue)
+                        {
+                            float gainOff = light.ColorOff.HasValue
+                                ? Math.Clamp(light.MultiplierOff * 0.55f, 0f, 2.5f)
+                                : gain * Math.Clamp(1f - light.FlickerAmount * 0.85f, 0.05f, 1f);
+                            var cOff = light.ColorOff ?? light.Color;
+                            float ro = Math.Clamp(cOff.R, 0f, 4f);
+                            float go = Math.Clamp(cOff.G, 0f, 4f);
+                            float bo = Math.Clamp(cOff.B, 0f, 4f);
+                            _spriteLightBindings.Add(new SpriteLightBinding
+                            {
+                                Draw = drawItem,
+                                BaseColorOn = baseOn,
+                                BaseColorOff = new Vector4(ro, go, bo, Math.Clamp(gainOff * 0.65f, 0f, 1.0f)),
+                                EmissiveOn = emOn,
+                                EmissiveOff = new Vector4(ro, go, bo, gainOff * 0.35f),
+                                OnSpeed = Math.Clamp(light.OnSpeed, 0.1f, 30f),
+                                OffSpeed = Math.Clamp(light.OffSpeed, 0.1f, 30f),
+                                FlickerProb = Math.Clamp(light.FlickerProb, 0f, 1f),
+                                FlickerAmount = Math.Clamp(light.FlickerAmount, 0f, 1f),
+                                Phase = li * 2.317f + wp.X * 0.13f + wp.Y * 0.07f,
+                                ShaderSlot = shaderSlot,
+                                ShaderGain = shaderGain
+                            });
+                        }
+                    }
+                }
+                _spriteLightCbDirty = true;
             }
             UpdateHasActiveAnimations();
+        }
+
+        private void EnsureSpriteGlowResources()
+        {
+            if (_spriteQuadMesh != null && _spriteGlowTex != null) return;
+            var quad = EarthGeometryHelper.BuildOrientedQuad(
+                new Point3D(0, 0, 0),
+                new Vector3D(0, 0, 1),
+                new Vector3D(1, 0, 0),
+                new Vector3D(0, 1, 0),
+                1.0,
+                1.0);
+            _spriteQuadMesh = CreateGpuMeshFromWpf(quad);
+
+            const int dim = 64;
+            var px = new byte[dim * dim * 4];
+            float half = (dim - 1) * 0.5f;
+            for (int y = 0; y < dim; y++)
+            {
+                float dy = (y - half) / half;
+                for (int x = 0; x < dim; x++)
+                {
+                    float dx = (x - half) / half;
+                    float dist = MathF.Sqrt(dx * dx + dy * dy);
+                    float falloff = Math.Clamp(1.0f - dist, 0f, 1f);
+                    float glow = falloff * falloff * (3.0f - 2.0f * falloff);
+                    byte v = (byte)Math.Clamp((int)MathF.Round(glow * 255f), 0, 255);
+                    int i = (y * dim + x) * 4;
+                    px[i + 0] = v;
+                    px[i + 1] = v;
+                    px[i + 2] = v;
+                    px[i + 3] = v;
+                }
+            }
+            _spriteGlowTex = CreateTextureFromBgra(px, dim, dim);
         }
 
         public void SetPolaroid(
@@ -1724,6 +2193,16 @@ namespace LbpArchiveToolkit.Rendering
                 softbodyUpdated = UpdateSoftbodyMeshes(timeSeconds);
             }
 
+            if (_skelAnimBindings.Count > 0)
+            {
+                UpdateBackdropAnimations(timeSeconds);
+            }
+
+            if (_spriteLightBindings.Count > 0)
+            {
+                UpdateSpriteLightFlicker(timeSeconds);
+            }
+
             // Pass 0: Directional shadow map (globe + shadow-casting decorations).
             // Cached across frames when camera/sun direction, globe/decor geometry, and softbodies are unchanged.
             bool hasShadowMap = _globeDraws.Count > 0 && _anyShadowReceivers;
@@ -1769,6 +2248,8 @@ namespace LbpArchiveToolkit.Rendering
                 _lastHasShadowMap = false;
             }
 
+            var (bFogNear, bFogFar, bFogStr) = ComputeBackdropFogParams(_rawFogNear, _rawFogFar, _backdropScale, _hasCustomFog);
+
             var frameData = new FrameConstants
             {
                 ViewProj = Matrix4x4.Transpose(viewProj),
@@ -1783,9 +2264,17 @@ namespace LbpArchiveToolkit.Rendering
                 CamUp = new Vector4(up, _height),
                 ShadowViewProj = Matrix4x4.Transpose(shadowViewProj),
                 ShadowParams = new Vector4(hasShadowMap ? 1f : 0f, 1f / ShadowMapSize, 0.0022f, 0.72f),
-                FogCcParams = _fogCcParams
+                FogCcParams = _fogCcParams,
+                AoShadowParams = _aoShadowParams,
+                BackdropFog = new Vector4(bFogNear, bFogFar, bFogStr, _shaderSpriteLightCount)
             };
             WriteConstantBuffer(_frameCb, ref frameData);
+
+            if (_shaderSpriteLightCount > 0 && _spriteLightCbDirty)
+            {
+                WriteConstantBuffer(_spriteLightCb, ref _spriteLightData);
+                _spriteLightCbDirty = false;
+            }
 
             _context.OMSetRenderTargets(_rtv, _dsv);
             _context.RSSetViewport(0, 0, _width, _height);
@@ -1810,6 +2299,8 @@ namespace LbpArchiveToolkit.Rendering
             _context.PSSetConstantBuffer(0, _frameCb);
             _context.VSSetConstantBuffer(1, _objectCb);
             _context.PSSetConstantBuffer(1, _objectCb);
+            if (_shaderSpriteLightCount > 0)
+                _context.PSSetConstantBuffer(2, _spriteLightCb);
             _context.PSSetSampler(0, _samplerWrap);
             _boundSamplers[0] = _samplerWrap;
             _context.PSSetSampler(1, _samplerClamp);
@@ -2005,6 +2496,133 @@ namespace LbpArchiveToolkit.Rendering
             return anyUpdated;
         }
 
+        private unsafe void UpdateBackdropAnimations(double timeSeconds)
+        {
+            for (int b = 0; b < _skelAnimBindings.Count; b++)
+            {
+                var binding = _skelAnimBindings[b];
+                var info = binding.AnimInfo;
+                var skinMatrices = binding.SkinMatrices;
+                if (!info.Animation.EvaluateSkinMatrices(
+                        binding.Bones,
+                        skinMatrices,
+                        timeSeconds,
+                        info.AnimPos,
+                        info.AnimSpeed,
+                        info.AnimLoop,
+                        info.LoopStart,
+                        info.LoopEnd))
+                {
+                    continue;
+                }
+
+                for (int t = 0; t < binding.Targets.Count; t++)
+                {
+                    var target = binding.Targets[t];
+                    var mesh = target.Mesh;
+                    var verts = mesh.CpuVertices;
+                    if (!mesh.IsDynamic || verts == null) continue;
+
+                    var restPos = target.RestPositions;
+                    var restNorm = target.RestNormals;
+                    var restTan = target.RestTangents;
+                    var j0 = target.J0;
+                    var j1 = target.J1;
+                    var j2 = target.J2;
+                    var j3 = target.J3;
+                    var ws = target.Weights;
+                    int count = Math.Min(verts.Length, restPos.Length);
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        var w = ws[i];
+                        Vector3 p, n, tv;
+                        if (w.X >= 0.999f)
+                        {
+                            var m = skinMatrices[j0[i]];
+                            p = Vector3.Transform(restPos[i], m);
+                            n = Vector3.TransformNormal(restNorm[i], m);
+                            tv = Vector3.TransformNormal(new Vector3(restTan[i].X, restTan[i].Y, restTan[i].Z), m);
+                        }
+                        else
+                        {
+                            var m0 = skinMatrices[j0[i]];
+                            var m1 = skinMatrices[j1[i]];
+                            var m2 = skinMatrices[j2[i]];
+                            var m3 = skinMatrices[j3[i]];
+                            var rp = restPos[i];
+                            var rn = restNorm[i];
+                            var rt = new Vector3(restTan[i].X, restTan[i].Y, restTan[i].Z);
+
+                            p = Vector3.Transform(rp, m0) * w.X
+                              + Vector3.Transform(rp, m1) * w.Y
+                              + Vector3.Transform(rp, m2) * w.Z
+                              + Vector3.Transform(rp, m3) * w.W;
+                            n = Vector3.TransformNormal(rn, m0) * w.X
+                              + Vector3.TransformNormal(rn, m1) * w.Y
+                              + Vector3.TransformNormal(rn, m2) * w.Z
+                              + Vector3.TransformNormal(rn, m3) * w.W;
+                            tv = Vector3.TransformNormal(rt, m0) * w.X
+                               + Vector3.TransformNormal(rt, m1) * w.Y
+                               + Vector3.TransformNormal(rt, m2) * w.Z
+                               + Vector3.TransformNormal(rt, m3) * w.W;
+                        }
+
+                        if (n.LengthSquared() > 1e-10f) n = Vector3.Normalize(n);
+                        if (tv.LengthSquared() > 1e-10f) tv = Vector3.Normalize(tv);
+                        verts[i].Position = p;
+                        verts[i].Normal = n;
+                        verts[i].Tangent = new Vector4(tv.X, tv.Y, tv.Z, restTan[i].W);
+                    }
+
+                    var mapped = _context.Map(mesh.VertexBuffer, MapMode.WriteDiscard);
+                    try
+                    {
+                        fixed (Vertex* src = verts)
+                        {
+                            long bytes = (long)verts.Length * Marshal.SizeOf<Vertex>();
+                            Buffer.MemoryCopy(src, (void*)mapped.DataPointer, bytes, bytes);
+                        }
+                    }
+                    finally
+                    {
+                        _context.Unmap(mesh.VertexBuffer);
+                    }
+                }
+            }
+        }
+
+        private void UpdateSpriteLightFlicker(double timeSeconds)
+        {
+            for (int i = 0; i < _spriteLightBindings.Count; i++)
+            {
+                var binding = _spriteLightBindings[i];
+                float t = (float)timeSeconds;
+                float speed = 0.5f * (binding.OnSpeed + binding.OffSpeed);
+                float p = binding.Phase;
+
+                // Blend gentle organic flame breathing with intermittent flicker dips.
+                float wave = 0.5f
+                           + 0.28f * MathF.Sin(t * (2.7f + speed * 1.1f) + p)
+                           + 0.14f * MathF.Sin(t * (7.3f + speed * 2.3f) + p * 1.7f)
+                           + 0.08f * MathF.Sin(t * (13.9f + speed * 3.1f) + p * 2.9f);
+                float dipChance = MathF.Max(0.05f, binding.FlickerProb);
+                float amount = MathF.Max(binding.FlickerAmount, binding.FlickerProb > 0f ? 0.35f : 0.18f);
+                float flicker = Math.Clamp(1f - (1f - Math.Clamp(wave, 0f, 1f)) * amount * (0.55f + 0.45f * dipChance), 0f, 1f);
+
+                var lerped = Vector4.Lerp(binding.BaseColorOff, binding.BaseColorOn, flicker);
+                binding.Draw.BaseColor = lerped;
+                binding.Draw.EmissiveColor = Vector4.Lerp(binding.EmissiveOff, binding.EmissiveOn, flicker);
+
+                if (binding.ShaderSlot >= 0)
+                {
+                    float gScale = binding.ShaderGain * Math.Clamp(lerped.W / MathF.Max(0.05f, binding.BaseColorOn.W), 0f, 1.5f);
+                    _spriteLightData.SetColor(binding.ShaderSlot, new Vector4(lerped.X * gScale, lerped.Y * gScale, lerped.Z * gScale, 0f));
+                    _spriteLightCbDirty = true;
+                }
+            }
+        }
+
         private void DrawShadowList(List<DrawItem> items, Matrix4x4 shadowViewProj)
         {
             uint stride = (uint)Marshal.SizeOf<Vertex>();
@@ -2061,12 +2679,14 @@ namespace LbpArchiveToolkit.Rendering
             AddOpaque(_polaroidDraws, false);
             AddOpaque(_decorDraws, false);
             AddOpaque(_globeDraws, false);
+            AddOpaque(_moonDecorDraws, true);
             AddOpaque(_moonDraws, true);
             AddOpaque(_backdropDraws, true);
 
             // Opaque glass & transparent: preserve back-to-front draw order
             AddGlassAndTransparent(_backdropDraws, true, true);
             AddGlassAndTransparent(_moonDraws, true, true);
+            AddGlassAndTransparent(_moonDecorDraws, true, true);
             AddGlassAndTransparent(_globeDraws, false, true);
             AddGlassAndTransparent(_decorDraws, false, true);
             AddGlassAndTransparent(_polaroidDraws, false, false);
@@ -2224,7 +2844,10 @@ namespace LbpArchiveToolkit.Rendering
                     }
                 }
 
-                bool bindSticker = item.AllowStickerOverlay && _stickerAtlasTex != null;
+                bool bindEarthSticker = item.AllowStickerOverlay && _stickerAtlasTex != null;
+                bool bindMoonSticker = item.IsMoon && _moonStickerAtlasTex != null;
+                bool bindSticker = bindEarthSticker || bindMoonSticker;
+                bool skipSecondaryUvChannel = item.AllowStickerOverlay || item.IsMoon;
                 float additiveFlag = item.IsSmokyAdditive ? 3f : (item.IsAdditive ? (item.IgnoreAlphaForAdditive ? 2f : 1f) : 0f);
 
                 var cb = new ObjectConstants
@@ -2252,13 +2875,13 @@ namespace LbpArchiveToolkit.Rendering
                         item.ReflectTex != null ? 1f : 0f,
                         item.UseDiffuseAlpha ? 1f : 0f,
                         item.AlphaMode,
-                        (!item.AllowStickerOverlay && item.DiffuseUvChannel == 1) ? 1f : 0f),
+                        (!skipSecondaryUvChannel && item.DiffuseUvChannel == 1) ? 1f : 0f),
                     SpecularColor = new Vector4(item.SpecularColor, item.ReflectMixWeight),
                     ExtraParams3 = new Vector4(
                         item.OpacityChannel,
                         item.HasConstSpecular ? 1f : 0f,
                         item.Diffuse2Tex != null ? 1f : 0f,
-                        (!item.AllowStickerOverlay && item.Diffuse2UvChannel == 1) ? 1f : 0f),
+                        (!skipSecondaryUvChannel && item.Diffuse2UvChannel == 1) ? 1f : 0f),
                     Diffuse2UvTransform = diff2UvXform,
                     EmissiveTexTint = new Vector4(emissiveTexTint, item.EmissiveMultiplyDiffuse2 ? 1f : 0f),
                     NormalUvTransform = normUvXform,
@@ -2279,20 +2902,25 @@ namespace LbpArchiveToolkit.Rendering
                     EmissiveParams = new Vector4(
                         emUvShear.X,
                         emUvShear.Y,
-                        (!item.AllowStickerOverlay && item.EmissiveUvChannel == 1) ? 1f : 0f,
+                        (!skipSecondaryUvChannel && item.EmissiveUvChannel == 1) ? 1f : 0f,
                         item.EmissiveMaskTex != null ? 1f : 0f),
                     EmissiveMaskUvTransform = emMaskUvXform,
                     EmissiveMaskParams = new Vector4(
                         emMaskUvShear.X,
                         emMaskUvShear.Y,
-                        (!item.AllowStickerOverlay && item.EmissiveMaskUvChannel == 1) ? 1f : 0f,
-                        0f),
+                        (!skipSecondaryUvChannel && item.EmissiveMaskUvChannel == 1) ? 1f : 0f,
+                        item.IsBackdrop ? 1f : 0f),
                     Normal2UvTransform = norm2UvXform,
                     Normal2Params = new Vector4(
                         norm2UvShear.X,
                         norm2UvShear.Y,
-                        (!item.AllowStickerOverlay && item.Normal2UvChannel == 1) ? 1f : 0f,
-                        item.Normal2Tex != null ? 1f : 0f)
+                        (!skipSecondaryUvChannel && item.Normal2UvChannel == 1) ? 1f : 0f,
+                        item.Normal2Tex != null ? 1f : 0f),
+                    BrdfFlags = new Vector4(
+                        item.MatReceiveShadows ? 1f : 0f,
+                        item.ReceiveSpriteLights ? 1f : 0f,
+                        0f,
+                        0f)
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -2343,7 +2971,11 @@ namespace LbpArchiveToolkit.Rendering
                     {
                         SetSrvIfChanged(1, item.NormalTex?.Srv);
                         SetSrvIfChanged(2, item.SpecularTex?.Srv);
-                        SetSrvIfChanged(3, bindSticker ? _stickerAtlasTex!.Srv : null);
+                        SetSrvIfChanged(3, bindEarthSticker ? _stickerAtlasTex!.Srv : (bindMoonSticker ? _moonStickerAtlasTex!.Srv : null));
+                        if (bindMoonSticker)
+                            SetSamplerIfChanged(2, _moonStickerAtlasIsMultiTile ? _samplerSticker : _samplerStickerWrapU);
+                        else if (bindEarthSticker)
+                            SetSamplerIfChanged(2, _stickerAtlasIsMultiTile ? _samplerSticker : _samplerStickerWrapU);
                         SetSrvIfChanged(6, item.ReflectTex?.Srv);
                         SetSrvIfChanged(9, item.LightmapTex?.Srv);
                         SetSrvIfChanged(10, item.ToonRampTex?.Srv);
@@ -2473,10 +3105,12 @@ namespace LbpArchiveToolkit.Rendering
         internal static bool ShouldUseAdditiveRayPath(LbpMaterialData? md, bool allowStickerOverlay)
         {
             if (md == null || !md.IsAdditiveBlend || md.IsAlphaClip) return false;
-            // Match brdf.cg: only GLASS materials (e.g. dcc_proc_window.gmat, LBP2 deco_icicles_refract.gmat)
-            // bypass the additive shortcut; non-glass alphaMode 3 earth layers (dcc_lanternpower.gmat on
-            // Apple-hime, dcc_proc_speed.gmat on v0rtex2002) genuinely render additively / invisible when dark.
-            return !md.IsGlass;
+            // Match brdf.cg: GLASS materials bypass the additive shortcut. Reflective or specular+normal-mapped
+            // surfaces (e.g. proc_mup_attactogel_alpha.gmat with editorColor=0xFF000000) also need PS_Main so
+            // NormalTex, SpecularTex, and ReflectTex still illuminate dark glossy waves instead of disappearing.
+            if (md.IsGlass) return false;
+            if (md.HasReflectPort || (md.HasSpecularPort && md.HasBumpPort)) return false;
+            return true;
         }
 
         private GpuMesh GetOrCreateStaticGpuMesh(
@@ -2553,7 +3187,9 @@ namespace LbpArchiveToolkit.Rendering
             bool hasShadow = true,
             byte castShadows = 0,
             List<(GpuMesh Mesh, int[] SrcIndices)>? softbodyTargets = null,
-            Dictionary<MeshCacheKey, GpuMesh>? meshCache = null)
+            Dictionary<MeshCacheKey, GpuMesh>? meshCache = null,
+            bool isBackdrop = false,
+            bool isMoon = false)
         {
             var groupTexSet = new HashSet<GpuTexture>(ownedTextures);
             GpuTexture? lightmapTex = asset.LightmapTexture.HasValue
@@ -2563,7 +3199,7 @@ namespace LbpArchiveToolkit.Rendering
             for (int primIdx = 0; primIdx < asset.Primitives.Count; primIdx++)
             {
                 var prim = asset.Primitives[primIdx];
-                System.Windows.Rect? decalBounds = allowStickerOverlay ? LbpCommonMeshes.GetEffectiveDecalUvBounds(asset) : null;
+                System.Windows.Rect? decalBounds = (allowStickerOverlay || isMoon) ? LbpCommonMeshes.GetEffectiveDecalUvBounds(asset) : null;
                 bool isDynamicSoftbody = softbodyTargets != null && prim.SourceVertexIndices != null && prim.SourceVertexIndices.Length > 0;
                 GpuMesh gpuMesh;
                 if (isDynamicSoftbody)
@@ -2651,7 +3287,7 @@ namespace LbpArchiveToolkit.Rendering
                     : null;
                 GpuTexture? norm2Tex = prim.Normal2Texture.HasValue
                     ? GetOrCreateTextureFromBgra(prim.Normal2Texture.Value, ownedTextures, groupTexSet)
-                    : null;
+                    : (md != null && md.Normal2TextureSlot >= 0 && md.Normal2TextureSlot == md.NormalTextureSlot ? normTex : null);
                 GpuTexture? specTex = prim.SpecularTexture.HasValue
                     ? GetOrCreateTextureFromBgra(prim.SpecularTexture.Value, ownedTextures, groupTexSet)
                     : null;
@@ -2782,10 +3418,14 @@ namespace LbpArchiveToolkit.Rendering
                 // raised continents in Pass 2.
                 bool isOpaqueGlobeLayer = allowStickerOverlay && !isAdditive && !isAlphaClippedAdditive && opTex == null;
                 bool isTransparent = !isOpaqueGlobeLayer && (isAdditive || isAlphaClippedAdditive || (!isAlphaClip && !isSolidGlass && (opTex != null || (md?.HasOpacityPort == true) || (md?.IsAlphaBlended == true))));
-                // Match LBP's brdf.cg/GfxAssembler: diffuse.a is only used when PROPERTIES & ALPHA is active
-                // (alpha-clip flag or separate opacity port), or for additive/unparsed materials.
-                // (Note: AlphaMode 1/4 alone does not read diffuse.a without ALPHA_CLIP.)
-                bool useDiffuseAlpha = isAdditive || isAlphaClip || isAlphaClippedAdditive || md == null;
+                // Match LBP's brdf.cg/GfxAssembler: diffuse.a is used when PROPERTIES & ALPHA is active
+                // (alpha-clip flag or separate opacity port), for additive/unparsed materials, or for
+                // translucent alphaLayer 0x80 materials (e.g. cosmos_capsule_glassy.gmat with DXT5 alpha 0..79)
+                // that carry no OPACITY port but store real translucency in diffuse.a.
+                bool useTranslucentDiffuseAlpha = md != null && md.AlphaLayer == 0x80 && md.AlphaMode is 1 or 4 &&
+                    opTex == null && !md.HasOpacityPort && prim.DiffuseTexture.HasValue &&
+                    HasMeaningfulAlpha(prim.DiffuseTexture.Value);
+                bool useDiffuseAlpha = isAdditive || isAlphaClip || isAlphaClippedAdditive || useTranslucentDiffuseAlpha || md == null;
 
                 // Keep solid glass/ice decorations crisp so subtle normal maps (e.g. blondehair_normal.tex)
                 // and specular reflections are not blurred into flat gray.
@@ -2819,6 +3459,14 @@ namespace LbpArchiveToolkit.Rendering
                         float eb = (argb & 0xFF) / 255f;
                         baseColor = new Vector4(baseColor.X * er, baseColor.Y * eg, baseColor.Z * eb, baseColor.W);
                     }
+                }
+
+                // Apply constant scalar OPACITY (e.g. vic_lab_wall_lamp_glassy.gmat's COLOR(0.5) over Picture Frame - Lady)
+                // when no opacity texture is wired, matching brdf.cg GetAlpha(). Skip for opaque earth2 globe layers so
+                // they do not bleed the transparent D3DImage clear buffer (starfield) through the planet surface.
+                if (!isOpaqueGlobeLayer && md?.HasOpacityPort == true && opTex == null && md.OpacityConstant is { } opConst)
+                {
+                    baseColor.W *= Math.Clamp(opConst, 0f, 1f);
                 }
 
                 var emissiveTexTint = Vector3.One;
@@ -2878,10 +3526,13 @@ namespace LbpArchiveToolkit.Rendering
                     AnisoTex = anisoTex,
                     RefractiveIndex = md != null && float.IsFinite(md.RefractiveIndex) ? Math.Clamp(md.RefractiveIndex, 0.01f, 3.0f) : 0.01f,
                     ReflectionBlurBias = md != null && float.IsFinite(md.ReflectionBlur) ? Math.Clamp(md.ReflectionBlur - 1.0f, 0.0f, 6.0f) : 0.0f,
-                    HasShadow = hasShadow,
+                    HasShadow = !isBackdrop && hasShadow,
                     CastShadows = castShadows,
-                    ReceiveShadows = md?.ReceiveShadows ?? true,
+                    ReceiveShadows = !isBackdrop && (md?.ReceiveShadows ?? true),
+                    MatReceiveShadows = md?.ReceiveShadows ?? true,
                     ReceiveSun = md?.ReceiveSun ?? true,
+                    ReceiveSpriteLights = md?.ReceiveSpriteLights ?? true,
+                    IsBackdrop = isBackdrop,
                     MaterialShadowCastMode = md?.ShadowCastMode ?? 1,
                     BaseColor = baseColor,
                     EmissiveColor = emissiveColor,
@@ -2932,6 +3583,7 @@ namespace LbpArchiveToolkit.Rendering
                     ReflectMixWeight = md != null ? Math.Clamp(md.ReflectMixWeight, 0f, 1f) : 1.0f,
                     UseDiffuseAlpha = useDiffuseAlpha,
                     AllowStickerOverlay = allowStickerOverlay,
+                    IsMoon = isMoon,
                     UseSeamlessBlend = useSeamless,
                     SurfaceSoftness = effectiveSoftness,
                     AddressU = addrU,
@@ -3253,15 +3905,21 @@ namespace LbpArchiveToolkit.Rendering
 
             ClearList(_globeDraws, _ownedGlobeMeshes, _ownedGlobeTextures);
             ClearList(_moonDraws, _ownedMoonMeshes, _ownedMoonTextures);
+            ClearList(_moonDecorDraws, _ownedMoonDecorMeshes, _ownedMoonDecorTextures);
             ClearList(_decorDraws, _ownedDecorMeshes, _ownedDecorTextures);
             _softbodyBindings.Clear();
             ClearList(_backdropDraws, _ownedBackdropMeshes, _ownedBackdropTextures);
+            _skelAnimBindings.Clear();
+            _spriteLightBindings.Clear();
             ClearList(_polaroidDraws, _ownedPolaroidMeshes, _ownedPolaroidTextures);
             ClearList(_badgeDraws, _ownedBadgeMeshes, _ownedBadgeTextures);
             _badgeHandles.Clear();
             UpdateHasActiveAnimations();
 
             _stickerAtlasTex?.Dispose(); _stickerAtlasTex = null;
+            _moonStickerAtlasTex?.Dispose(); _moonStickerAtlasTex = null;
+            _spriteGlowTex?.Dispose(); _spriteGlowTex = null;
+            _spriteQuadMesh?.Dispose(); _spriteQuadMesh = null;
             _atmoSphereMesh.Dispose();
 
             ReleaseRenderTargets();
@@ -3281,6 +3939,7 @@ namespace LbpArchiveToolkit.Rendering
             _samplerWrap.Dispose();
 
             _atmoCb.Dispose();
+            _spriteLightCb.Dispose();
             _objectCb.Dispose();
             _frameCb.Dispose();
 

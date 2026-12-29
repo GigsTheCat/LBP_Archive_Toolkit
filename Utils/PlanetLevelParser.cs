@@ -81,7 +81,12 @@ namespace LbpArchiveToolkit.Utils
         PlanetLevelSettingsData? MainSettings,
         IReadOnlyList<PlanetLevelSettingsData> Presets,
         string BackdropAmbience,
-        LbpResourceRef? BackdropMeshRef)
+        LbpResourceRef? BackdropMeshRef,
+        int BackgroundRepeatFlags = 0,
+        float BackgroundSkyHeight = 0f,
+        float BackdropOffsetX = 0f,
+        float BackdropOffsetY = 0f,
+        float BackdropOffsetZ = 0f)
     {
         /// <summary>
         /// Returns the active planet lighting settings. Many real LBP2/LBP3 planet archives leave
@@ -143,19 +148,21 @@ namespace LbpArchiveToolkit.Utils
         public const uint MoonLayerMinus1Region = 0xF505E7FCu;
         public const uint MoonLayerMinus2Region = 0xF505E800u;
 
+        private const int PartBodyBit = 0;
         private const int PartRenderMeshBit = 3;
         private const int PartPosBit = 4;
         private const int PartLevelSettingsBit = 10;
         private const int PartScriptNameBit = 12;
         private const int PartStickersBit = 15;
         private const int PartDecorationsBit = 16;
+        private const int PartGroupBit = 29;
         private const int PartMaterialOverrideBit = 35;
 
         private const ulong PlanetBodyMask =
             (1UL << PartRenderMeshBit) | (1UL << PartScriptNameBit) | (1UL << PartMaterialOverrideBit);
 
         private const ulong AllowedChildThingPartsMask =
-            (1UL << PartRenderMeshBit) | (1UL << PartPosBit) | (1UL << PartScriptNameBit) | (1UL << PartStickersBit);
+            (1UL << PartBodyBit) | (1UL << PartRenderMeshBit) | (1UL << PartPosBit) | (1UL << PartScriptNameBit) | (1UL << PartStickersBit) | (1UL << PartGroupBit);
 
         private sealed class MiniThing
         {
@@ -234,6 +241,19 @@ namespace LbpArchiveToolkit.Utils
             try
             {
                 backdrop = TryParseBackdrop(container);
+                if (backdrop != null && (container.RevisionHead >> 16) >= 0x6d)
+                {
+                    var offset = TryParseWorldBackdropOffset(container);
+                    if (offset.HasValue)
+                    {
+                        backdrop = backdrop with
+                        {
+                            BackdropOffsetX = offset.Value.X,
+                            BackdropOffsetY = offset.Value.Y,
+                            BackdropOffsetZ = offset.Value.Z
+                        };
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -271,7 +291,13 @@ namespace LbpArchiveToolkit.Utils
             ulong partFlags = FindPrecedingPartFlags(container, namePos);
             bool hasStickers = partFlags == 0 || (partFlags & (1UL << PartStickersBit)) != 0;
             bool hasDecorations = partFlags == 0 || (partFlags & (1UL << PartDecorationsBit)) != 0;
+            bool hasGroup = partFlags != 0 && (partFlags & (1UL << PartGroupBit)) != 0;
             bool hasMaterialOverride = partFlags == 0 || (partFlags & (1UL << PartMaterialOverrideBit)) != 0;
+            // Detect unknown intervening parts between PDecorations (16) and PMaterialOverride (35)
+            // so we don't misinterpret another part's bytes as PMaterialOverride.
+            const ulong knownInterveningMask = 1UL << PartGroupBit;
+            const ulong interveningRangeMask = ((1UL << PartMaterialOverrideBit) - 1UL) & ~((1UL << (PartDecorationsBit + 1)) - 1UL);
+            bool hasUnknownIntervening = partFlags != 0 && (partFlags & interveningRangeMask & ~knownInterveningMask) != 0;
 
             var r = new LbpBinaryReader(data, container.CompressionFlags)
             {
@@ -294,7 +320,12 @@ namespace LbpArchiveToolkit.Utils
                 decorations = ReadPDecorations(r, version, subVersion, container.BranchId, container.BranchRevision, visitedRenderMeshes);
             }
 
-            if (hasMaterialOverride && r.CanRead(1))
+            if (hasGroup && !hasUnknownIntervening)
+            {
+                SkipPGroupRef(r, version);
+            }
+
+            if (hasMaterialOverride && !hasUnknownIntervening && r.CanRead(1))
             {
                 var (parsedOverrides, parsedMesh) = ReadPMaterialOverride(r, version, subVersion);
                 overrides = parsedOverrides;
@@ -327,7 +358,7 @@ namespace LbpArchiveToolkit.Utils
                 int searchFrom = Math.Max(0, namePos - 1024);
 
                 const ulong preScriptAllowed =
-                    (1UL << PartRenderMeshBit) | (1UL << PartPosBit) | (1UL << PartScriptNameBit);
+                    (1UL << PartBodyBit) | (1UL << PartRenderMeshBit) | (1UL << PartPosBit) | (1UL << PartScriptNameBit);
                 const ulong preScriptMask = (1UL << (PartScriptNameBit + 1)) - 1;
 
                 for (int candidatePos = searchFrom; candidatePos < namePos; candidatePos++)
@@ -378,6 +409,9 @@ namespace LbpArchiveToolkit.Utils
                         int selfThingRef = firstPartRef - 1;
                         var rootThing = new MiniThing();
                         var visitedThings = new Dictionary<int, MiniThing> { [selfThingRef] = rootThing };
+                        var visitedThingRefSet = new HashSet<int> { selfThingRef };
+                        var visitedBodyPartRefs = new HashSet<int>();
+                        var visitedGroupPartRefs = new HashSet<int>();
                         var visitedRenderMeshes = new Dictionary<int, (MiniThing?[]? BoneThings, int EditorColor)>();
                         var visitedPositions = new Dictionary<int, Matrix3D>();
                         var visitedScriptNames = new Dictionary<int, string>();
@@ -392,6 +426,7 @@ namespace LbpArchiveToolkit.Utils
 
                             var child = new MiniThing();
                             visitedThings[refId] = child;
+                            visitedThingRefSet.Add(refId);
 
                             if (r.ReadByte() != 0xAA)
                                 throw new InvalidOperationException("Invalid child Thing marker.");
@@ -420,7 +455,7 @@ namespace LbpArchiveToolkit.Utils
                             if ((childFlags & ~AllowedChildThingPartsMask) != 0)
                                 throw new InvalidOperationException("Unsupported child Thing part.");
 
-                            ReadMiniThingParts(child, childFlags, PartStickersBit);
+                            ReadMiniThingParts(child, childFlags, PartGroupBit);
                             return child;
                         }
 
@@ -432,6 +467,11 @@ namespace LbpArchiveToolkit.Utils
 
                                 switch (bit)
                                 {
+                                    case PartBodyBit:
+                                    {
+                                        LbpPlanReader.SkipPBodyRef(r, version, subVersion, branchId, branchRev, visitedThingRefSet, visitedBodyPartRefs);
+                                        break;
+                                    }
                                     case PartRenderMeshBit:
                                     {
                                         int pmRef = r.ReadI32();
@@ -520,6 +560,11 @@ namespace LbpArchiveToolkit.Utils
                                         {
                                             _ = ReadPStickersBody(r, version, subVersion, branchId, branchRev);
                                         }
+                                        break;
+                                    }
+                                    case PartGroupBit:
+                                    {
+                                        SkipPGroupRef(r, version, visitedGroupPartRefs);
                                         break;
                                     }
                                     default:
@@ -708,7 +753,7 @@ namespace LbpArchiveToolkit.Utils
             return ReadPStickersBodyWithEyetoy(r, version, subVersion, branchId, branchRev);
         }
 
-        private static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0) =>
+        internal static List<PlanetDecalInfo> ReadPStickersBody(LbpBinaryReader r, int version, int subVersion, short branchId = 0, short branchRev = 0) =>
             ReadPStickersBodyWithEyetoy(r, version, subVersion, branchId, branchRev).Decals;
 
         private static (List<PlanetDecalInfo> Decals, List<PlanetEyetoyData>? EyetoyData) ReadPStickersBodyWithEyetoy(
@@ -938,6 +983,59 @@ namespace LbpArchiveToolkit.Utils
             return result;
         }
 
+        internal static void SkipPGroupRef(LbpBinaryReader r, int version, HashSet<int>? visitedPartRefs = null)
+        {
+            int refId = r.ReadI32();
+            if (refId == 0) return;
+            if (refId < 0 || refId > 1_000_000)
+                throw new InvalidOperationException("Invalid PGroup ref.");
+            if (visitedPartRefs != null && !visitedPartRefs.Add(refId))
+                return;
+
+            if (version >= 0x18e && version <= 0x1b0)
+                throw new InvalidOperationException("Legacy PGroup.things array unsupported.");
+
+            if (version >= 0x18e && version < 0x341)
+                _ = r.ReadBool(); // COPYRIGHT
+
+            if (version >= 0x18e)
+            {
+                // NetworkPlayerID (matching cwlib NetworkPlayerID.java / NetworkOnlineID.java)
+                bool lenPrefixed = version < 0x234;
+                if (lenPrefixed) _ = r.ReadI32(); // 16
+                r.Position += 16; // handle.data
+                _ = r.ReadByte(); // handle.term
+                if (lenPrefixed) _ = r.ReadI32(); // 3
+                r.Position += 3;  // handle.dummy
+                if (lenPrefixed) _ = r.ReadI32(); // 8
+                r.Position += 8;  // opt
+                if (lenPrefixed) _ = r.ReadI32(); // 8
+                r.Position += 8;  // reserved
+            }
+
+            if (version >= 0x25e || version == 0x252)
+                _ = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypePlan, isDescriptor: true);
+
+            if (version >= 0x25e && version < 0x341)
+                _ = r.ReadBool(); // EDITABLE
+
+            if (version >= 0x267)
+            {
+                _ = r.ReadI32(); // emitter Thing ref
+                _ = r.ReadI32(); // lifetime
+                _ = r.ReadI32(); // aliveFrames
+            }
+
+            if (version >= 0x26e && version < 0x341)
+                _ = r.ReadBool(); // PICKUP_ALL_MEMBERS
+
+            if (version >= 0x30f && version < 0x341)
+                _ = r.ReadBool(); // mainSelectableObject
+
+            if (version >= 0x341)
+                _ = r.ReadByte(); // flags
+        }
+
         private static (List<PlanetRegionOverride> Overrides, LbpResourceRef? MeshRef) ReadPMaterialOverride(
             LbpBinaryReader r,
             int version,
@@ -1033,7 +1131,7 @@ namespace LbpArchiveToolkit.Utils
         /// and extracts its <c>planGUID</c> (<c>PWorld.backdropPlan</c>) plus <c>PLevelSettings</c>
         /// lighting/fog parameters and presets (matching cwlib's PLevelSettings.java / LevelSettings.java).
         /// </summary>
-        private static PlanetBackdropData? TryParseBackdrop(LbpResourceContainer container)
+        internal static PlanetBackdropData? TryParseBackdrop(LbpResourceContainer container)
         {
             int version = container.Version;
             if (version < 0x2a1) return null; // 0xAA Thing marker added in v0x2a1
@@ -1044,7 +1142,7 @@ namespace LbpArchiveToolkit.Utils
             byte[] data = container.Data;
 
             const ulong preLevelSettingsMask = (1UL << PartLevelSettingsBit) - 1;
-            const ulong allowedPreLevelSettingsBits = 1UL << PartPosBit;
+            const ulong allowedPreLevelSettingsBits = (1UL << 0 /* BODY */) | (1UL << PartPosBit);
 
             for (int pos = 0; pos < data.Length - 24; pos++)
             {
@@ -1105,6 +1203,17 @@ namespace LbpArchiveToolkit.Utils
                     if ((partFlags & (1UL << PartLevelSettingsBit)) == 0) continue;
                     if ((partFlags & preLevelSettingsMask & ~allowedPreLevelSettingsBits) != 0) continue;
 
+                    if ((partFlags & (1UL << 0 /* BODY */)) != 0)
+                    {
+                        var vt = new HashSet<int>();
+                        var vp = new HashSet<int>();
+                        int peekPos = r.Position;
+                        int firstRef = r.ReadI32();
+                        r.Position = peekPos;
+                        if (firstRef > 1 && firstRef <= 1_000_000) vt.Add(firstRef - 1);
+                        LbpPlanReader.SkipPBodyRef(r, version, subVersion, branchId, branchRev, vt, vp);
+                    }
+
                     if ((partFlags & (1UL << PartPosBit)) != 0)
                     {
                         int posRef = r.ReadI32();
@@ -1158,21 +1267,77 @@ namespace LbpArchiveToolkit.Utils
                         ? r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeStaticMesh)
                         : null;
 
+                    int bgRepeatFlags = 0;
+                    float bgSkyHeight = 0f;
                     if (subVersion >= 0xaf)
                     {
-                        _ = r.ReadI32(); // backgroundRepeatFlags
-                        _ = r.ReadF32(); // backgroundSkyHeight
+                        bgRepeatFlags = r.ReadI32(); // backgroundRepeatFlags
+                        bgSkyHeight = r.ReadF32();   // backgroundSkyHeight
                     }
 
                     LbpResourceRef? planRef = planGuid != 0
                         ? new LbpResourceRef(planGuid, string.Empty, LbpResourceContainer.ResTypePlan)
                         : null;
 
-                    return new PlanetBackdropData(planRef, mainSettings, presets, ambience, backdropMesh);
+                    return new PlanetBackdropData(planRef, mainSettings, presets, ambience, backdropMesh, bgRepeatFlags, bgSkyHeight);
                 }
                 catch
                 {
                     // Not the backdrop Thing; keep scanning.
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Reads LBP3 <c>PWorld.backdropOffsetX/Y/Z</c> (<c>subVersion &gt;= 0x6d</c>) from the world Thing.
+        /// </summary>
+        internal static (float X, float Y, float Z)? TryParseWorldBackdropOffset(LbpResourceContainer container)
+        {
+            int version = container.Version;
+            int subVersion = container.RevisionHead >> 16;
+            if (version < 0x2a1 || subVersion < 0x6d) return null;
+
+            short branchId = container.BranchId;
+            short branchRev = container.BranchRevision;
+            byte[] data = container.Data;
+
+            for (int pos = 0; pos < data.Length - 24; pos++)
+            {
+                if (data[pos] != 0xAA) continue;
+                try
+                {
+                    var r = new LbpBinaryReader(data, container.CompressionFlags) { Position = pos };
+                    if (r.ReadByte() != 0xAA) continue;
+                    int uid = r.ReadI32();
+                    int parentRef = r.ReadI32();
+                    if (uid <= 0 || uid > 10_000_000 || parentRef != 0) continue;
+                    if (r.ReadI32() != 0 || r.ReadI32() != 0) continue; // groupHead, oldEmitter
+                    _ = r.ReadI16(); // createdBy
+                    _ = r.ReadI16(); // changedBy
+                    SkipThingTailFlags(r, version, subVersion, branchId, branchRev);
+
+                    int partsRev = r.ReadS32();
+                    if (partsRev < 0 || partsRev > 0x100) continue;
+                    ulong partFlags = ReadPartFlagsU64(r, data);
+                    if ((partFlags & (1UL << 2 /* WORLD */)) == 0) continue;
+                    if ((partFlags & 0b11UL) != 0) continue; // keep scan strict without PBody/PJoint before PWorld
+
+                    int worldRef = r.ReadI32();
+                    if (worldRef <= 0 || worldRef > 1_000_000) continue;
+
+                    float ox = r.ReadF32();
+                    float oy = r.ReadF32();
+                    float oz = r.ReadF32();
+                    if (!float.IsFinite(ox) || !float.IsFinite(oy) || !float.IsFinite(oz)) continue;
+                    if (MathF.Abs(ox) > 100_000f || MathF.Abs(oy) > 100_000f || MathF.Abs(oz) > 100_000f) continue;
+
+                    return (ox, oy, oz);
+                }
+                catch
+                {
+                    // Not the world Thing; keep scanning.
                 }
             }
 

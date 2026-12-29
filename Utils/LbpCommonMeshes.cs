@@ -60,6 +60,14 @@ namespace LbpArchiveToolkit.Utils
             System.Windows.Point[]? DecalUvs = null,
             System.Windows.Point[]? Uv1Uvs = null);
 
+        public sealed record BackdropAnimationInfo(
+            LbpAnimationData Animation,
+            float AnimPos = 0f,
+            float AnimSpeed = 1f,
+            bool AnimLoop = true,
+            float LoopStart = 0f,
+            float LoopEnd = 1f);
+
         public sealed record LoadedLbpMeshAsset(
             List<LoadedMeshPrimitive> Primitives,
             Point3D BoundsCenter,
@@ -71,7 +79,10 @@ namespace LbpArchiveToolkit.Utils
             DecodedStickerImage? RisemapTexture = null,
             DecodedStickerImage? FallmapTexture = null,
             Matrix3D? WorldTransform = null,
-            LbpSoftbodyData? SoftbodyData = null);
+            LbpSoftbodyData? SoftbodyData = null,
+            int EditorColor = -1,
+            LbpMeshData? RawMeshData = null,
+            BackdropAnimationInfo? Animation = null);
 
         public static System.Windows.Rect GetEffectiveDecalUvBounds(LoadedLbpMeshAsset asset)
         {
@@ -144,7 +155,7 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (token.IsCancellationRequested) return null;
 
-                var wpfGeom = meshData.BuildWpfMesh(prim, out var uv1Uvs);
+                var wpfGeom = meshData.BuildWpfMesh(prim, out var packedTangents, out var uv1Uvs);
                 if (wpfGeom == null) continue;
 
                 DecodedStickerImage? diffuseTex = null;
@@ -198,14 +209,19 @@ namespace LbpArchiveToolkit.Utils
                             if (slotTex.HasValue)
                                 diffuseGraphTextures[slot] = slotTex.Value;
                         }
-                        if (!matData.HasUvAnimation && diffuseGraphTextures.Count > 0)
+                        if (!matData.HasUvAnimation && !matData.UsesThingColor && diffuseGraphTextures.Count > 0)
                         {
                             preBakedDiffuse = matData.TryBakeDiffuse(diffuseGraphTextures, editorColorArgb: -1, maxBakeDim: 512);
                         }
                     }
                 }
 
-                loadedPrimitives.Add(new LoadedMeshPrimitive(wpfGeom, null, diffuseTex, 0, 1.0f, 1.0f, matData, specularTex, normalTex, opacityTex, emissiveTex, diffuseGraphTextures, preBakedDiffuse, reflectTex, DecalUvs: uv1Uvs, Uv1Uvs: uv1Uvs));
+                loadedPrimitives.Add(new LoadedMeshPrimitive(
+                    wpfGeom, null, diffuseTex, 0, 1.0f, 1.0f, matData,
+                    specularTex, normalTex, opacityTex, emissiveTex,
+                    diffuseGraphTextures, preBakedDiffuse, reflectTex,
+                    null, packedTangents, toonRampTex, anisoTex, emissiveMaskTex,
+                    null, normal2Tex, DecalUvs: uv1Uvs, Uv1Uvs: uv1Uvs));
             }
 
             if (loadedPrimitives.Count == 0) return null;
@@ -223,19 +239,25 @@ namespace LbpArchiveToolkit.Utils
             bool applySkinning = false,
             IReadOnlyList<Matrix3D>? boneLocalPoses = null,
             bool preBakeDiffuse = true,
-            int? meshPreferredGame = null)
+            int? meshPreferredGame = null,
+            bool includeRawMeshForAnimation = false)
         {
             byte[]? meshBytes = await AssetDownloader.FetchResourceBytesAsync(
                 meshRefHex, client, meshPreferredGame ?? preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
             if (meshBytes == null || token.IsCancellationRequested) return null;
 
-            var meshData = LbpMeshData.TryParse(meshBytes);
-            if (meshData == null || meshData.Primitives.Count == 0) return null;
+            var rawMeshData = LbpMeshData.TryParse(meshBytes);
+            if (rawMeshData == null || rawMeshData.Primitives.Count == 0) return null;
 
-            if (applySkinning && meshData.Bones.Length > 0)
+            var meshData = rawMeshData;
+            if (applySkinning && rawMeshData.Bones.Length > 0)
             {
-                meshData = meshData.ApplySkinning(boneLocalPoses);
+                meshData = rawMeshData.ApplySkinning(boneLocalPoses);
             }
+
+            bool keepRawForAnim = includeRawMeshForAnimation &&
+                rawMeshData.Bones.Length > 0 &&
+                rawMeshData.SkinStream.Length == rawMeshData.NumVerts * 16;
 
             var loadedPrimitives = new List<LoadedMeshPrimitive>(meshData.Primitives.Count);
 
@@ -243,7 +265,7 @@ namespace LbpArchiveToolkit.Utils
             {
                 if (token.IsCancellationRequested) return null;
 
-                bool needSourceIndices = meshData.SoftbodyData?.HasActiveSimulation == true;
+                bool needSourceIndices = keepRawForAnim || meshData.SoftbodyData?.HasActiveSimulation == true;
                 var wpfGeom = meshData.BuildWpfMeshWithTangents(
                     prim,
                     out var packedTangents,
@@ -329,7 +351,7 @@ namespace LbpArchiveToolkit.Utils
                             if (slotTex.HasValue)
                                 diffuseGraphTextures[slot] = slotTex.Value;
                         }
-                        if (preBakeDiffuse && !matData.HasUvAnimation && !matData.HasDualUvDiffuseMultiply && diffuseGraphTextures.Count > 0)
+                        if (preBakeDiffuse && !matData.HasUvAnimation && !matData.HasDualUvDiffuseMultiply && !matData.UsesThingColor && diffuseGraphTextures.Count > 0)
                         {
                             preBakedDiffuse = matData.TryBakeDiffuse(diffuseGraphTextures, editorColorArgb: -1, maxBakeDim: 512);
                         }
@@ -340,7 +362,7 @@ namespace LbpArchiveToolkit.Utils
             }
 
             if (loadedPrimitives.Count == 0) return null;
-            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds, SoftbodyData: meshData.SoftbodyData);
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds, SoftbodyData: meshData.SoftbodyData, RawMeshData: keepRawForAnim ? rawMeshData : null);
         }
 
         /// <summary>
@@ -683,6 +705,7 @@ namespace LbpArchiveToolkit.Utils
                         SelfIlluminationTextureSlot = mat.SelfIlluminationTextureSlot,
                         ReflectTextureSlot = mat.ReflectTextureSlot,
                         OpacityChannel = mat.OpacityChannel,
+                        OpacityConstant = mat.OpacityConstant,
                         SpecularColorTint = mat.SpecularColorTint,
                         ReflectMixWeight = mat.ReflectMixWeight,
                         DiffuseColorTint = mat.DiffuseColorTint,

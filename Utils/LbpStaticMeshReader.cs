@@ -19,6 +19,8 @@ namespace LbpArchiveToolkit.Utils
         public int NumVerts { get; init; }
         public Point3D[] Positions { get; init; } = [];
         public Vector3D[] Normals { get; init; } = [];
+        public Vector3D[] Tangents { get; init; } = [];
+        public Vector3D[] SmoothNormals { get; init; } = [];
         public Point[] Uv0 { get; init; } = [];
         public Point[] Uv1 { get; init; } = [];
         public ushort[] RawIndices { get; init; } = [];
@@ -63,6 +65,8 @@ namespace LbpArchiveToolkit.Utils
 
                 var positions = new Point3D[numVerts];
                 var normals = new Vector3D[numVerts];
+                var tangents = new Vector3D[numVerts];
+                var smoothNormals = new Vector3D[numVerts];
                 var uvs = new Point[numVerts];
                 var uv1s = new Point[numVerts];
 
@@ -79,11 +83,15 @@ namespace LbpArchiveToolkit.Utils
                     uint packedNorm = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(o + 12, 4));
                     float u = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 16, 2)));
                     float v = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 18, 2)));
+                    uint packedTan = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(o + 20, 4));
                     float u1 = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 24, 2)));
                     float v1 = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(o + 26, 2)));
+                    uint packedSmoothNorm = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(o + 28, 4));
 
                     positions[i] = new Point3D(x, y, z);
                     normals[i] = UnpackNormal32(packedNorm);
+                    tangents[i] = UnpackNormal32(packedTan);
+                    smoothNormals[i] = UnpackNormal32(packedSmoothNorm);
                     uvs[i] = new Point(float.IsFinite(u) ? u : 0.0, float.IsFinite(v) ? v : 0.0);
                     uv1s[i] = new Point(float.IsFinite(u1) ? u1 : 0.0, float.IsFinite(v1) ? v1 : 0.0);
 
@@ -116,6 +124,8 @@ namespace LbpArchiveToolkit.Utils
                     NumVerts = numVerts,
                     Positions = positions,
                     Normals = normals,
+                    Tangents = tangents,
+                    SmoothNormals = smoothNormals,
                     Uv0 = uvs,
                     Uv1 = uv1s,
                     RawIndices = indices,
@@ -136,18 +146,24 @@ namespace LbpArchiveToolkit.Utils
         }
 
         public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, bool useUv1 = false) =>
-            BuildWpfMesh(prim, out _, useUv1);
+            BuildWpfMesh(prim, out _, out _, useUv1);
 
-        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, out Point[]? uv1Uvs, bool useUv1 = false)
+        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, out Point[]? uv1Uvs, bool useUv1 = false) =>
+            BuildWpfMesh(prim, out _, out uv1Uvs, useUv1);
+
+        public MeshGeometry3D? BuildWpfMesh(StaticMeshPrimitiveInfo prim, out Vector3D[]? packedTangents, out Point[]? uv1Uvs, bool useUv1 = false)
         {
+            packedTangents = null;
             uv1Uvs = null;
             int start = Math.Clamp(prim.IndexStart, 0, RawIndices.Length);
             int count = Math.Clamp(prim.NumIndices, 0, RawIndices.Length - start);
             if (count < 3) return null;
 
             bool hasUv1 = Uv1.Length == NumVerts;
+            bool hasTangents = Tangents.Length == NumVerts;
             var uvSource = useUv1 && hasUv1 ? Uv1 : Uv0;
             var uv1List = !useUv1 && hasUv1 ? new List<Point>() : null;
+            var tanList = hasTangents ? new List<Vector3D>() : null;
             var mesh = new MeshGeometry3D();
             var remap = new Dictionary<int, int>();
 
@@ -174,6 +190,7 @@ namespace LbpArchiveToolkit.Utils
                     mesh.Normals.Add(Normals[srcIdx]);
                     mesh.TextureCoordinates.Add(uvSource[srcIdx]);
                     uv1List?.Add(Uv1[srcIdx]);
+                    tanList?.Add(Tangents[srcIdx]);
                 }
                 return dstIdx;
             }
@@ -224,6 +241,8 @@ namespace LbpArchiveToolkit.Utils
 
             if (mesh.TriangleIndices.Count < 3) return null;
             mesh.Freeze();
+            if (tanList != null)
+                packedTangents = [.. tanList];
             if (uv1List != null)
                 uv1Uvs = [.. uv1List];
             return mesh;

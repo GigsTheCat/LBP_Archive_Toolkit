@@ -28,6 +28,15 @@ namespace LbpArchiveToolkit.Rendering
                 float4x4 gShadowViewProj;
                 float4 gShadowParams;   // x = hasShadowMap, y = invShadowSize, z = depthBias, w = shadowStrength
                 float4 gFogCcParams;    // x = zEffectAmount, y = zEffectBright, z = zEffectContrast, w = unused
+                float4 gAoShadowParams; // x = bakedAOScale, y = bakedAOBias, z = unused, w = unused
+                float4 gBackdropFog;    // x = backdropFogNear, y = backdropFogFar, z = backdropFogStrength, w = spriteLightCount
+            };
+
+            cbuffer SpriteLightCB : register(b2)
+            {
+                float4 gSpriteLightPos[8]; // xyz = world pos, w = range
+                float4 gSpriteLightCol[8]; // rgb = color * intensity, w = unused
+                float4 gSpriteLightDir[8]; // xyz = spot direction, w = cosOuterCutoff (0 = point light)
             };
 
             cbuffer ObjectCB : register(b1)
@@ -57,9 +66,10 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gEmissiveUvTransform; // xy = scale, zw = offset (independent from diffuse UV for animated LED/emissive masks)
                 float4 gEmissiveParams;      // xy = shear (m01, m10), z = emissiveUvChannel (0 or 1), w = hasEmissiveMask (0..1)
                 float4 gEmissiveMaskUvTransform; // xy = scale, zw = offset (secondary SELF_ILLUM mask, e.g. cp_greenredstrip01 gradient_mask)
-                float4 gEmissiveMaskParams;      // xy = shear (m01, m10), z = emissiveMaskUvChannel (0 or 1), w = unused
+                float4 gEmissiveMaskParams;      // xy = shear (m01, m10), z = emissiveMaskUvChannel (0 or 1), w = isBackdrop (0..1)
                 float4 gNormal2UvTransform;      // xy = scale, zw = offset (secondary normal map, e.g. cp_proc_hazard_stripe_normal)
                 float4 gNormal2Params;           // xy = shear (m01, m10), z = normal2UvChannel (0 or 1), w = hasNormal2 (0..1)
+                float4 gBrdfFlags;               // x = matReceiveShadows (0x100), y = matReceiveSpriteLights (0x400), z = unused, w = unused
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -402,43 +412,94 @@ namespace LbpArchiveToolkit.Rendering
                 float NdotV = dot(N, V);
                 float RdotL = dot(R, L);
 
-                // Match cwlib brdf.cg LIGHTING_RAMP (BrdfPort.TOON_RAMP = 175)
+                // Match cwlib brdf.cg LIGHTING_RAMP (BrdfPort.TOON_RAMP = 175).
+                // brdf.cg uses toon_light pointing from sun->surface, so 0.5 - dot(toon_light, N)*0.5
+                // maps lit faces (L pointing toward sun, NdotL > 0) to 0.5 + NdotL*0.5.
                 if (gExtraBrdf.x > 0.5)
                 {
                     float toonDot = NdotL * 0.5;
-                    albedo *= SrgbToLinear(gToonRampTex.Sample(gSamplerClamp, float2(0.5 - toonDot, 0.5)).rgb);
+                    albedo *= SrgbToLinear(gToonRampTex.Sample(gSamplerClamp, float2(0.5 + toonDot, 0.5)).rgb);
                 }
 
-                // Baked RStaticMesh lightmap (shadow in .r, AO in .a per cwlib brdf.cg)
+                // Baked RStaticMesh lightmap (shadow in .r, AO in .a per cwlib brdf.cg: (aomap.w * aotweak.x) + aotweak.y)
                 float lmShadow = 1.0;
                 float lmAo = 1.0;
                 if (gRefractLightmap.z > 0.5)
                 {
                     float4 lmSample = gLightmapTex.Sample(gSamplerClamp, input.UvNormLm.zw);
                     lmShadow = clamp(lmSample.r, 0.25, 1.0);
-                    lmAo = lmSample.a > 0.01 ? clamp(lmSample.a, 0.35, 1.0) : 1.0;
+                    float lmAoRaw = lmSample.a > 0.01 ? lmSample.a : 1.0;
+                    lmAo = clamp((lmAoRaw * gAoShadowParams.x) + gAoShadowParams.y, 0.20, 1.0);
                 }
 
-                // Match cwlib brdf.cg GetLight():
-                //   ambient = ((N.y * 0.15) + 0.5) * ambcol
-                //   sun     = saturate(NdotL) * suncol (no wrap diffuse)
-                //   rim     = pow(saturate(0.9 - NdotV), 2.0) * lerp(rimcol, rimcol2, (N.y + 1.0) * 0.5)
-                //   prod    = light * light
-                float3 ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb * lmAo;
+                // Match cwlib brdf.cg GetLight() (lines 642-670):
+                //   RECEIVE_SHADOWS == 1: AO + shadow + NdotL sun + lerp(rimcol, rimcol2)
+                //   RECEIVE_SHADOWS == 0: no AO/shadow, full suncol, rimcol2 * ((N.y + 1) * 0.5)
+                float matReceiveShadows = gBrdfFlags.x;
                 float3 sunCol = gSunColor.rgb * gSunColor.a;
-                float shadowFactor = (gExtraBrdf.z > 0.5 && gExtraBrdf.w > 0.5 && NdotL > 0.0)
-                    ? SampleDirectionalShadow(input.WorldPos, NdotL)
-                    : 1.0;
-                float3 directSun = gExtraBrdf.w > 0.5 ? (saturate(NdotL) * lmShadow * shadowFactor * sunCol) : float3(0.0, 0.0, 0.0);
-
                 float rimBase = pow(saturate(0.9 - NdotV), 2.0);
-                float3 rimCol = lerp(gRimColor.rgb, gRimColor2.rgb, (N.y + 1.0) * 0.5);
                 float rimWeight = clamp(gFresnelParams.y, 0.2, 1.4);
                 float hasReflect = gExtraParams2.x;
                 float rimScale = hasReflect > 0.5 ? 0.50 : 0.85;
-                float3 rimLight = rimCol * (rimBase * rimWeight * lmShadow * rimScale);
+
+                float3 ambient;
+                float3 directSun;
+                float3 rimLight;
+                if (matReceiveShadows > 0.5)
+                {
+                    ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb * lmAo;
+                    float shadowFactor = (gExtraBrdf.z > 0.5 && gExtraBrdf.w > 0.5 && NdotL > 0.0)
+                        ? SampleDirectionalShadow(input.WorldPos, NdotL)
+                        : 1.0;
+                    directSun = gExtraBrdf.w > 0.5 ? (saturate(NdotL) * lmShadow * shadowFactor * lmAo * sunCol) : float3(0.0, 0.0, 0.0);
+                    float3 rimCol = lerp(gRimColor.rgb, gRimColor2.rgb, (N.y + 1.0) * 0.5);
+                    rimLight = rimCol * (rimBase * rimWeight * lmShadow * rimScale);
+                }
+                else
+                {
+                    ambient = ((N.y * 0.15) + 0.5) * gAmbientColor.rgb;
+                    directSun = gExtraBrdf.w > 0.5 ? sunCol : float3(0.0, 0.0, 0.0);
+                    rimLight = gRimColor2.rgb * ((N.y + 1.0) * 0.5) * (rimBase * rimWeight * rimScale);
+                }
 
                 float3 light = ambient + directSun + rimLight;
+                float spriteSpec = 0.0;
+                // Match cwlib brdf.cg lines 678-688 for nearby backdrop PSpriteLight illumination.
+                float isBackdrop = gEmissiveMaskParams.w;
+                int slCount = (int)round(gBackdropFog.w);
+                if (isBackdrop > 0.5 && slCount > 0 && gBrdfFlags.y > 0.5)
+                {
+                    float slAo = matReceiveShadows > 0.5 ? lmAo : 1.0;
+                    [loop]
+                    for (int si = 0; si < slCount && si < 8; si++)
+                    {
+                        float3 toLight = gSpriteLightPos[si].xyz - input.WorldPos;
+                        float distSq = dot(toLight, toLight);
+                        float rad = max(0.01, gSpriteLightPos[si].w);
+                        if (distSq < rad * rad)
+                        {
+                            float d = sqrt(distSq);
+                            float atten = saturate(1.0 - d / rad);
+                            atten *= atten;
+                            float3 ws = toLight / max(d, 0.001);
+                            float cosOuter = gSpriteLightDir[si].w;
+                            if (cosOuter > 0.001)
+                            {
+                                float cosAngle = dot(-ws, gSpriteLightDir[si].xyz);
+                                atten *= smoothstep(cosOuter, lerp(cosOuter, 1.0, 0.35), cosAngle);
+                            }
+                            if (atten > 0.0005)
+                            {
+                                float NdotS = dot(N, ws);
+                                float RdotS = saturate(dot(R, ws));
+                                float3 slCol = gSpriteLightCol[si].rgb * atten * slAo;
+                                light += max(NdotS + 0.2, 0.0) * slCol;
+                                if (NdotS > 0.0)
+                                    spriteSpec += pow(RdotS, 22.0) * dot(slCol, float3(0.299072, 0.586914, 0.114014));
+                            }
+                        }
+                    }
+                }
                 float3 prod = light * light;
 
                 // Specular lobe: exact Phong (pow(saturate(RdotL), CosinePower)) per cwlib brdf.cg
@@ -452,9 +513,9 @@ namespace LbpArchiveToolkit.Rendering
                 float3 specColor = specSample * specTint;
                 if (gExtraBrdf.y > 0.5)
                 {
-                    // Match cwlib brdf.cg ANISO (BrdfPort.ANISO = 170)
+                    // Match cwlib brdf.cg ANISO (BrdfPort.ANISO = 170): viewVec/lightVec point away from camera/sun.
                     float3 anisoDir = SampleTex(gAnisoTex, gSamplerWrap, input.Uv0, seamless).rgb;
-                    float HdotA = dot(normalize(N + anisoDir), V + L);
+                    float HdotA = dot(normalize(N + anisoDir), -(V + L));
                     float aniso = max(0.0, sin(radians((HdotA - 0.5) * 180.0)));
                     specColor *= aniso;
                 }
@@ -464,6 +525,7 @@ namespace LbpArchiveToolkit.Rendering
                     float power = max(1.0, gMatParams.y);
                     specLobe = pow(saturate(RdotL), power) * gMatParams.z * lerp(1.0, 0.75, softness);
                 }
+                specLobe += spriteSpec;
 
                 // Real LBP spherical reflection map (BrdfPort.REFLECT) with ReflectionBlur mip bias
                 // weighted by dot(prod, float3(0.299072, 0.586914, 0.114014)) per brdf.cg.
@@ -553,30 +615,39 @@ namespace LbpArchiveToolkit.Rendering
                 else
                 {
                     color = (albedo * prod) + lighting + emissive;
-                    // Match cwlib brdf.cg ST7 port (BrdfPort.UNKNOWN = 7): color += ambcol * ST7
-                    if (any(gSt7Params.xyz > 0.0) || gSt7Params.w > 0.0)
-                    {
-                        float3 st7 = gSt7Params.xyz;
-                        if (gSt7Params.w > 0.0)
-                        {
-                            float st7F = pow(saturate(1.0 - saturate(NdotV)), clamp(gSt7Params.w * 2.0, 0.8, 5.0));
-                            st7 += float3(st7F, st7F, st7F);
-                        }
-                        color += ambient * st7;
-                    }
                     // Match cwlib brdf.cg line 798: sqrt(abs(color * tintcol.rgb))
                     color = sqrt(abs(color * exposure));
                 }
 
-                // Distance fog with cwlib brdf.cg fog color-correction (fogccparams from LevelSettings.zEffect*)
-                if (gFogColor.a > 0.001 && camDist > gRimColor.a)
+                // Distance fog matching cwlib brdf.cg lines 814-815 and 835-839:
+                // compute fogcc/fog delta before ST7 is added, then add (factor * fog) after ST7.
+                float fogNear = isBackdrop > 0.5 ? gBackdropFog.x : gRimColor.a;
+                float fogFar = isBackdrop > 0.5 ? gBackdropFog.y : gRimColor2.a;
+                float fogStr = isBackdrop > 0.5 ? gBackdropFog.z : gFogColor.a;
+                float fogT = 0.0;
+                float3 fogDelta = float3(0.0, 0.0, 0.0);
+                if (fogStr > 0.001 && camDist > fogNear)
                 {
-                    float fogRange = max(1.0, gRimColor2.a - gRimColor.a);
-                    float fogT = saturate((camDist - gRimColor.a) / fogRange) * gFogColor.a;
+                    float fogRange = max(0.001, fogFar - fogNear);
+                    fogT = saturate((camDist - fogNear) / fogRange) * fogStr;
                     float fogCc = ((dot(color, float3(0.3, 0.6, 0.1)) + gFogCcParams.y) * gFogCcParams.x) + 1.0;
                     float3 fogDisplay = sqrt(max(gFogColor.rgb, 0.0)) * max(fogCc, 0.0);
-                    color = lerp(color, fogDisplay, fogT);
+                    fogDelta = fogDisplay - color;
                 }
+
+                // Match cwlib brdf.cg lines 834-836 ST7 port (BrdfPort.UNKNOWN = 7): applied after sqrt()
+                if (any(gSt7Params.xyz > 0.0) || gSt7Params.w > 0.0)
+                {
+                    float3 st7 = gSt7Params.xyz;
+                    if (gSt7Params.w > 0.0)
+                    {
+                        float st7F = pow(saturate(1.0 - saturate(NdotV)), clamp(gSt7Params.w * 2.0, 0.8, 5.0));
+                        st7 += float3(st7F, st7F, st7F);
+                    }
+                    color += ambient * st7;
+                }
+
+                color += fogT * fogDelta;
 
                 color = saturate(color);
                 return float4(color * alpha, alpha);
@@ -696,6 +767,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4x4 gShadowViewProj;
                 float4 gShadowParams;
                 float4 gFogCcParams;
+                float4 gAoShadowParams;
+                float4 gBackdropFog;
             };
 
             cbuffer AtmoCB : register(b1)
