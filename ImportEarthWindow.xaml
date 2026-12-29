@@ -1,0 +1,102 @@
+<Window x:Class="LbpArchiveToolkit.ImportEarthWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:utils="clr-namespace:LbpArchiveToolkit.Utils"
+        Title="Import Earth to Game" Width="580"
+        MinWidth="520" MinHeight="480" MaxHeight="720"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanResizeWithGrip"
+        Style="{StaticResource ChromeWindowStyle}"
+        utils:ChromeWindow.ShowAnimatedBackground="False">
+    <Grid Margin="18,12,18,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="IMPORT TO MY EARTHS" Foreground="{DynamicResource LbpPink}" FontSize="19" FontWeight="Black"/>
+            <TextBlock Text="Adds this creator's Earth into My Planets → My Earths in your RPCS3 save." Foreground="{DynamicResource FgSecondary}" FontSize="12" Margin="0,2,0,0"/>
+        </StackPanel>
+
+        <ContentControl Grid.Row="1" Style="{DynamicResource PopitCard}" Padding="16">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                    <TextBlock Text="TARGET GAME &amp; PROFILE" Foreground="{DynamicResource LbpCyan}" FontSize="11" FontWeight="Bold" Margin="0,0,0,5"/>
+                    <ComboBox x:Name="cmbProfiles"
+                              SelectionChanged="CmbProfiles_SelectionChanged"
+                              DisplayMemberPath="DisplayName"
+                              Margin="0,0,0,10"
+                              Padding="6,5"/>
+
+                    <TextBlock Text="EARTH NAME" Foreground="{DynamicResource LbpCyan}" FontSize="11" FontWeight="Bold" Margin="0,0,0,5"/>
+                    <TextBox x:Name="txtName"
+                             MaxLength="64"
+                             Margin="0,0,0,10"
+                             Padding="8,5"
+                             Background="{DynamicResource BgCardDarker}"
+                             Foreground="{DynamicResource FgPrimary}"
+                             BorderBrush="{DynamicResource BorderSubtle}"/>
+
+                    <TextBlock Text="DESCRIPTION" Foreground="{DynamicResource LbpCyan}" FontSize="11" FontWeight="Bold" Margin="0,0,0,5"/>
+                    <TextBox x:Name="txtDescription"
+                             MaxLength="256"
+                             Height="68"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             Margin="0,0,0,12"
+                             Padding="8,5"
+                             Background="{DynamicResource BgCardDarker}"
+                             Foreground="{DynamicResource FgPrimary}"
+                             BorderBrush="{DynamicResource BorderSubtle}"/>
+
+                    <CheckBox x:Name="chkBackup"
+                              Content="Create timestamped backup before modifying save (recommended)"
+                              IsChecked="True"
+                              Foreground="{DynamicResource FgPrimary}"
+                              FontWeight="SemiBold"
+                              Margin="0,0,0,10"/>
+
+                    <Border x:Name="warningBox"
+                            Background="#33FF9838"
+                            BorderBrush="{DynamicResource LbpOrange}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="10,8"
+                            Margin="0,0,0,4">
+                        <TextBlock x:Name="txtWarning"
+                                   Foreground="{DynamicResource FgPrimary}"
+                                   FontSize="11.5"
+                                   LineHeight="17"
+                                   TextWrapping="Wrap"
+                                   Text="Close RPCS3 before importing. A backup copy will be saved under USRDIR\earthviewer_backups\."/>
+                    </Border>
+
+                    <TextBlock x:Name="txtStatus"
+                               Foreground="{DynamicResource LbpCyan}"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,0"
+                               Visibility="Collapsed"/>
+                </StackPanel>
+            </ScrollViewer>
+        </ContentControl>
+
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="btnCancel" Content="CANCEL" Click="BtnCancel_Click" Style="{DynamicResource BtnSecondary}" MinWidth="92" Padding="12,6" FontSize="12" Margin="0,0,8,0"/>
+                <Button x:Name="btnImport" Content="IMPORT EARTH" Click="BtnImport_Click" Style="{DynamicResource BtnExtract}" MinWidth="132" Padding="14,6" FontSize="12"/>
+            </StackPanel>
+            <TextBlock x:Name="txtNote"
+                       Text="LBP2 and LBP3 supported (LBP1 does not support saved Earths)."
+                       Foreground="{DynamicResource FgSecondary}"
+                       FontSize="10.5"
+                       VerticalAlignment="Center"
+                       TextWrapping="Wrap"/>
+        </DockPanel>
+    </Grid>
+</Window>

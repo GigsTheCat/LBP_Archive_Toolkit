@@ -2601,7 +2601,8 @@ public sealed class EarthD3D11ShaderTests
     [Fact]
     public void PlanetLevelParser_ParsesGlobalSettingsFromRealPlanets()
     {
-        var root = @"c:\Users\daisu\OneDrive\Desktop\earthviewer";
+        string? root = Environment.GetEnvironmentVariable("LBP_REAL_PLANET_DIR");
+        if (string.IsNullOrWhiteSpace(root) || !System.IO.Directory.Exists(root)) return;
         var cases = new (string File, float Fog, float Tint, float Dark)[]
         {
             ("EMO_KITTY-_-_planet_8f2cbe9e.bin", 0.480f, 0.125f, 0.600f),
@@ -2643,5 +2644,86 @@ public sealed class EarthD3D11ShaderTests
         // Non-globe decoration (steve_big_guns cockpit blister): remains translucent from DXT5 diffuse.a.
         Assert.True(EarthD3D11Renderer.ShouldUseTranslucentDiffuseAlpha(
             glass80, hasOpacityTex: false, isOpaqueGlobeLayer: false, diffuseHasMeaningfulAlpha: true));
+    }
+
+    [Fact]
+    public void LbpPlanReader_TryParseBackdrop_RecoversMissingRoomMeshWithoutMarker()
+    {
+        // Minimal ver=0x397 uncompressed RPlan mirroring env_pod_bg_avalonia.plan (#102728)
+        // where cosmos_room_avalonia.mol (#102722) lacks a 0xAA marker before createdBy/changedBy.
+        var tb = new List<byte>();
+        static void WriteBE32(List<byte> b, int v)
+        {
+            b.Add((byte)(v >> 24)); b.Add((byte)(v >> 16)); b.Add((byte)(v >> 8)); b.Add((byte)v);
+        }
+        static void WriteBEF(List<byte> b, float v) => WriteBE32(b, BitConverter.SingleToInt32Bits(v));
+
+        // No 0xAA marker; starts directly at createdBy=-1, changedBy=-1
+        tb.AddRange([0xFF, 0xFF, 0xFF, 0xFF]);
+        WriteBE32(tb, 102728); // planGUID (version 0x397 >= 0x254)
+        tb.Add(0x00);          // flags (version 0x397 >= 0x341)
+        WriteBE32(tb, 0x5E);   // partsRev
+        WriteBE32(tb, 0);      // partFlags high u32
+        WriteBE32(tb, 0x18);   // partFlags low u32: PRenderMesh (bit 3) | PPos (bit 4)
+
+        // PRenderMesh
+        WriteBE32(tb, 9);      // rmRef
+        WriteBE32(tb, 0);      // meshRef resource flags (version > 0x22e)
+        tb.Add(0x02);          // ResTypeMesh (GUID descriptor)
+        WriteBE32(tb, 102722); // meshGuid
+        WriteBE32(tb, 0);      // boneCount
+        WriteBE32(tb, 0);      // animRef resource flags (version > 0x22e)
+        tb.Add(0x00);          // animRef (none)
+        WriteBEF(tb, 0f);      // animPos
+        WriteBEF(tb, 1f);      // animSpeed
+        tb.Add(0x01);          // animLoop
+        WriteBEF(tb, 0f);      // loopStart
+        WriteBEF(tb, 1f);      // loopEnd
+        WriteBE32(tb, -1);     // editorColor
+        tb.Add(0x01);          // castShadows
+        tb.Add(0x00);          // RTTEnable
+        tb.Add(0x03);          // visFlags (PLAY_MODE | EDIT_MODE)
+        WriteBEF(tb, 1f);      // poppetRenderScale
+
+        // PPos
+        WriteBE32(tb, 10);     // posRef
+        WriteBE32(tb, 0);      // thingOfWhichIAmABone
+        WriteBE32(tb, 0);      // animHash
+        float[] mat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -91.6f, -11085f, -3589.8f, 1];
+        foreach (var f in mat) WriteBEF(tb, f);
+
+        var data = new List<byte>();
+        WriteBE32(data, 0x397);
+        WriteBE32(data, tb.Count);
+        data.AddRange(tb);
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "PLN",
+            RevisionHead = 0x397,
+            CompressionFlags = 0,
+            Data = [.. data],
+            Dependencies = [new LbpResourceRef(102722, string.Empty, LbpResourceContainer.ResTypeMesh)]
+        };
+
+        var info = LbpPlanReader.TryParseBackdrop(container);
+        Assert.NotNull(info.DynamicMeshInstances);
+        var inst = Assert.Single(info.DynamicMeshInstances!);
+        Assert.Equal(102722u, inst.MeshRef.Guid);
+        Assert.InRange(inst.WorldTransform.OffsetX, -92.0, -91.0);
+        Assert.InRange(inst.WorldTransform.OffsetY, -11086.0, -11084.0);
+        Assert.InRange(inst.WorldTransform.OffsetZ, -3590.5, -3589.0);
+    }
+
+    [Fact]
+    public void EarthShaders_FogMatchesBrdfCg_AndGlassOmitsFakeSheen()
+    {
+        Assert.Contains("float3 fogDisplay = max(gFogColor.rgb, 0.0) * max(fogCc, 0.0);", EarthShaders.MainHlsl);
+        Assert.Contains("float effSheen = gMatFlags2.w;", EarthShaders.MainHlsl);
+
+        // Oningyou-hime (globalFog=0.80) produces thick fog across backdrop walls at dist ~28..45.
+        var heavy = EarthD3D11Renderer.ComputeBackdropFogParams(25211f, 102320f, 0.002f, hasCustomFog: true, globalFogFactor: 0.80f);
+        Assert.True(heavy.FogNear < 6f);
+        Assert.True(heavy.FogFar < 45f);
     }
 }

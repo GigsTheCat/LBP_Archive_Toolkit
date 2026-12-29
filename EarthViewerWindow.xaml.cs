@@ -38,6 +38,7 @@ namespace LbpArchiveToolkit
         }
 
         private readonly EarthViewerViewModel _viewModel;
+        private readonly IViewService _viewService;
         private readonly Dictionary<GeometryModel3D, BadgeVisualRefs> _hitTargets = new();
         private readonly Dictionary<EarthSlotItem, BadgeVisualRefs> _slotVisuals = new();
         private readonly Dictionary<EarthSlotItem, Vector3D> _slotNormals = new();
@@ -87,6 +88,7 @@ namespace LbpArchiveToolkit
 
             TryInitializeD3D11();
 
+            _viewService = viewService;
             _viewModel = new EarthViewerViewModel(creatorHandle, viewService)
             {
                 PreferDirect3DStickerAtlas = _useD3D11
@@ -104,6 +106,7 @@ namespace LbpArchiveToolkit
             _viewModel.LightingUpdated += ApplyPlanetLighting;
             _viewModel.BackdropModelUpdated += RebuildBackdropModel;
             _viewModel.SelectionChanged += OnViewModelSelectionChanged;
+            _viewModel.RequestImportPlanet += OnRequestImportPlanet;
             _viewModel.RequestClose += Close;
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
             StateChanged += OnWindowStateChanged;
@@ -1636,6 +1639,29 @@ namespace LbpArchiveToolkit
             }
         }
 
+        private void OnRequestImportPlanet(byte[] rawPlanetBytes, string creatorHandle)
+        {
+            var profiles = Services.Rpcs3PlanetImporter.DetectAvailableProfiles();
+            if (profiles.Count == 0)
+            {
+                CustomDialog.Show(
+                    this,
+                    "No LBP2 or LBP3 RPCS3 save profiles (bigfart*) were found.\n\nSet your RPCS3 folder in Settings first, and make sure you have launched LBP2 or LBP3 at least once.",
+                    "RPCS3 Save Not Found",
+                    isYesNo: false);
+                return;
+            }
+
+            var dlg = new ImportEarthWindow(profiles, rawPlanetBytes, creatorHandle, _viewService.HttpClient)
+            {
+                Owner = this
+            };
+            if (dlg.ShowDialog() == true && dlg.ImportResult?.Success == true)
+            {
+                _viewModel.StatusText = dlg.ImportResult.Message;
+            }
+        }
+
         private void BtnResetView_Click(object sender, RoutedEventArgs e)
         {
             _distance = DefaultDistance;
@@ -1662,6 +1688,7 @@ namespace LbpArchiveToolkit
             _viewModel.LightingUpdated -= ApplyPlanetLighting;
             _viewModel.BackdropModelUpdated -= RebuildBackdropModel;
             _viewModel.SelectionChanged -= OnViewModelSelectionChanged;
+            _viewModel.RequestImportPlanet -= OnRequestImportPlanet;
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
             StateChanged -= OnWindowStateChanged;
             if (_d3dRenderer != null)

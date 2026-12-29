@@ -38,6 +38,7 @@
         <ContentControl Grid.Row="1" Style="{DynamicResource PopitCard}" Padding="12,8" Margin="0,0,0,12">
             <DockPanel LastChildFill="True">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Button Content="IMPORT TO GAME" Command="{Binding ImportPlanetToGameCommand}" Style="{DynamicResource BtnExtract}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Import this creator's Earth into My Planets → My Earths in your RPCS3 LBP2 or LBP3 save."/>
                     <Button Content="EXPORT PLANET" Command="{Binding ExportPlanetCommand}" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Save this creator's raw user.planets (.LVL) resource file to disk."/>
                     <Button Content="RESET VIEW" Click="BtnResetView_Click" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0"/>
                     <Button Content="REFRESH" Command="{Binding RefreshCommand}" Style="{DynamicResource BtnActionBlue}" Padding="11,5" FontSize="11"/>

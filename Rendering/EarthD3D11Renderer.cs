@@ -1156,10 +1156,7 @@ namespace LbpArchiveToolkit.Rendering
                 _ => (c, 0f, x)
             };
             float m = 0.10f;
-            return new Vector3(
-                MathF.Pow(r + m, 2.2f),
-                MathF.Pow(g + m, 2.2f),
-                MathF.Pow(b + m, 2.2f));
+            return new Vector3(r + m, g + m, b + m);
         }
 
         public void SetLighting(PlanetLevelSettingsData? settings, PlanetGlobalSettingsData? globalSettings = null)
@@ -1285,16 +1282,9 @@ namespace LbpArchiveToolkit.Rendering
             if (globalFogFactor > 0.001f)
             {
                 float gf = Math.Clamp(globalFogFactor, 0f, 1f);
-                float gNear = 0f;
-                float gFar = Math.Clamp(120f * (1f - gf * 0.72f), 20f, 180f);
-                if (hasCustomFog && float.IsFinite(rawFogNear) && float.IsFinite(rawFogFar) && rawFogNear >= 0f && rawFogFar > rawFogNear)
-                {
-                    float baseNear = Math.Clamp(rawFogNear * scale, 0f, 180f);
-                    float baseFar = Math.Clamp(rawFogFar * scale, baseNear + 0.01f, 260f);
-                    gNear = Math.Min(baseNear * (1f - gf * 0.85f), gFar - 5f);
-                    gFar = Math.Min(baseFar, gFar);
-                }
-                return (Math.Max(0f, gNear), Math.Max(gNear + 0.01f, gFar), Math.Max(gf, hasCustomFog ? 1.0f : gf));
+                float gFar = Math.Clamp(110f * (1f - gf * 0.78f), 18f, 160f);
+                float gNear = Math.Clamp(18f * (1f - gf), 0f, gFar - 8f);
+                return (gNear, Math.Max(gNear + 0.01f, gFar), Math.Max(gf, hasCustomFog ? 1.0f : gf));
             }
 
             if (!hasCustomFog || !float.IsFinite(rawFogNear) || !float.IsFinite(rawFogFar) ||
@@ -3725,7 +3715,7 @@ namespace LbpArchiveToolkit.Rendering
                 bool isAlphaClippedAdditive = md?.IsAdditiveBlend == true && md?.IsAlphaClip == true;
                 bool isGlass = md?.IsGlass == true;
                 bool isAdditive = ShouldUseAdditiveRayPath(md, allowStickerOverlay);
-                bool isSmokyAdditive = isAdditive && allowStickerOverlay && md?.HasOpacityPort != true && md?.HasSelfIlluminationPort != true;
+                bool isSmokyAdditive = isAdditive && (allowStickerOverlay || isMoon) && md?.HasOpacityPort != true && md?.HasSelfIlluminationPort != true;
                 bool ignoreAlphaForAdditive = isAdditive && md?.IsAdditiveNoAlpha == true;
                 // Match brdf.cg: PROPERTIES & GLASS without an OPACITY port writes illumination = tintcol.w (1.0).
                 bool isSolidGlass = isGlass && opTex == null && md?.HasOpacityPort != true && !isAdditive;

@@ -672,4 +672,78 @@ public class AssetDownloaderTests : IDisposable
         var (_, _, _, _, hashes) = Far4Archive.ReadSaveArchive(bkpDir);
         Assert.NotEmpty(hashes);
     }
+
+    [Fact]
+    public async Task FetchResourceBytesAsync_Http_ReturnsMatchingSha1AndRejectsMismatch()
+    {
+        string origServer = LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer;
+        string origLocal = LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath;
+        try
+        {
+            LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer = "zaprit";
+            LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath = "";
+
+            byte[] validPayload = "authentic-planet-bytes"u8.ToArray();
+            string validHash = Convert.ToHexStringLower(SHA1.HashData(validPayload));
+
+            byte[] tamperedPayload = "tampered-planet-bytes!"u8.ToArray();
+            string requestedMismatchHash = Convert.ToHexStringLower(SHA1.HashData("expected-original-bytes"u8));
+
+            var responses = new Dictionary<string, (HttpStatusCode, byte[]?)>(StringComparer.Ordinal)
+            {
+                [validHash] = (HttpStatusCode.OK, validPayload),
+                [requestedMismatchHash] = (HttpStatusCode.OK, tamperedPayload)
+            };
+
+            using var client = new HttpClient(new StubHttpMessageHandler(responses));
+
+            byte[]? ok = await AssetDownloader.FetchResourceBytesAsync(validHash, client, 3, 1024, CancellationToken.None);
+            Assert.Equal(validPayload, ok);
+
+            byte[]? bad = await AssetDownloader.FetchResourceBytesAsync(requestedMismatchHash, client, 3, 1024, CancellationToken.None);
+            Assert.Null(bad);
+        }
+        finally
+        {
+            LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer = origServer;
+            LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath = origLocal;
+        }
+    }
+
+    [Fact]
+    public async Task FetchResourceBytesAsync_LocalArchive_ReturnsMatchingSha1AndRejectsMismatch()
+    {
+        string origServer = LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer;
+        string origLocal = LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath;
+        try
+        {
+            string localRoot = Path.Combine(_tempDir, "local_archive");
+            byte[] validPayload = "valid-local-asset"u8.ToArray();
+            string validHash = Convert.ToHexStringLower(SHA1.HashData(validPayload));
+            string validDir = Path.Combine(localRoot, validHash[..2], validHash.Substring(2, 2));
+            Directory.CreateDirectory(validDir);
+            await File.WriteAllBytesAsync(Path.Combine(validDir, validHash), validPayload);
+
+            string badHash = Convert.ToHexStringLower(SHA1.HashData("expected-local-asset"u8));
+            string badDir = Path.Combine(localRoot, badHash[..2], badHash.Substring(2, 2));
+            Directory.CreateDirectory(badDir);
+            await File.WriteAllBytesAsync(Path.Combine(badDir, badHash), "corrupted-local-asset"u8.ToArray());
+
+            LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer = "local";
+            LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath = localRoot;
+
+            using var client = new HttpClient(new StubHttpMessageHandler(new Dictionary<string, (HttpStatusCode, byte[]?)>()));
+
+            byte[]? ok = await AssetDownloader.FetchResourceBytesAsync(validHash, client, 3, 1024, CancellationToken.None);
+            Assert.Equal(validPayload, ok);
+
+            byte[]? bad = await AssetDownloader.FetchResourceBytesAsync(badHash, client, 3, 1024, CancellationToken.None);
+            Assert.Null(bad);
+        }
+        finally
+        {
+            LbpArchiveToolkit.Configuration.ConfigManager.DownloadServer = origServer;
+            LbpArchiveToolkit.Configuration.ConfigManager.LocalArchivePath = origLocal;
+        }
+    }
 }

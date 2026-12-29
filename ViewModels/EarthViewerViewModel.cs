@@ -403,6 +403,7 @@ namespace LbpArchiveToolkit.ViewModels
 
         public ICommand RefreshCommand { get; }
         public ICommand ExportPlanetCommand { get; }
+        public ICommand ImportPlanetToGameCommand { get; }
         public ICommand ViewCreatorLevelsCommand { get; }
         public ICommand CopyLevelIdCommand { get; }
         public ICommand CopyHashCommand { get; }
@@ -423,6 +424,7 @@ namespace LbpArchiveToolkit.ViewModels
         public event Action? LightingUpdated;
         public event Action? BackdropModelUpdated;
         public event Action<EarthSlotItem?>? SelectionChanged;
+        public event Action<byte[], string>? RequestImportPlanet;
         public event Action? RequestClose;
 
         public EarthViewerViewModel(string creatorHandle, IViewService viewService) : base(viewService)
@@ -433,6 +435,8 @@ namespace LbpArchiveToolkit.ViewModels
             RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(), _ => !IsLoading, ex => StatusText = $"Load failed: {ex.Message}");
             ExportPlanetCommand = new AsyncRelayCommand(_ => ExportPlanetAsync(), _ => !IsLoading && HasPlanetsResource,
                 ex => _viewService.Alert($"Failed to export planet resource: {ex.Message}", "Export Failed"));
+            ImportPlanetToGameCommand = new AsyncRelayCommand(_ => PrepareImportPlanetAsync(), _ => !IsLoading && HasPlanetsResource,
+                ex => _viewService.Alert($"Failed to prepare planet import: {ex.Message}", "Import Failed"));
             ViewCreatorLevelsCommand = new RelayCommand(_ =>
             {
                 RequestClose?.Invoke();
@@ -473,6 +477,7 @@ namespace LbpArchiveToolkit.ViewModels
         {
             (RefreshCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ExportPlanetCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ImportPlanetToGameCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (CopyLevelIdCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (CopyHashCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (HeartLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
@@ -1605,6 +1610,49 @@ namespace LbpArchiveToolkit.ViewModels
             }).ConfigureAwait(false);
         }
 
+        private async Task<byte[]?> FetchPlanetRawBytesAsync(string planetRef)
+        {
+            var cached = _cachedPlanetEntry;
+            byte[]? rawBytes = (cached != null && string.Equals(cached.Item1, planetRef, StringComparison.OrdinalIgnoreCase))
+                ? cached.Item2
+                : null;
+
+            if (rawBytes == null || rawBytes.Length == 0)
+            {
+                rawBytes = await Services.AssetDownloader.FetchResourceBytesAsync(
+                    planetRef,
+                    _viewService.HttpClient,
+                    preferredGame: 3,
+                    maxBytes: 16 * 1024 * 1024,
+                    _lifetimeCts.Token);
+            }
+
+            if (rawBytes != null && rawBytes.Length > 0)
+                _cachedPlanetEntry = Tuple.Create(planetRef, rawBytes);
+
+            return rawBytes;
+        }
+
+        private async Task PrepareImportPlanetAsync()
+        {
+            if (_isCleanedUp || UserInfo == null || !UserInfo.HasPlanetsResource)
+                return;
+
+            string planetRef = UserInfo.PlanetsResourceRef;
+            StatusText = $"Preparing planet {TruncateHash(planetRef)} for import...";
+            byte[]? rawBytes = await FetchPlanetRawBytesAsync(planetRef);
+            if (rawBytes == null || rawBytes.Length == 0)
+            {
+                StatusText = $"Could not fetch planet resource {TruncateHash(planetRef)}.";
+                _viewService.Alert(
+                    $"Planet resource '{planetRef}' could not be retrieved from the configured archive or local game data.",
+                    "Import Unavailable");
+                return;
+            }
+
+            RequestImportPlanet?.Invoke(rawBytes, _creatorHandle);
+        }
+
         private async Task ExportPlanetAsync()
         {
             if (_isCleanedUp || UserInfo == null || !UserInfo.HasPlanetsResource)
@@ -1623,20 +1671,7 @@ namespace LbpArchiveToolkit.ViewModels
                 return;
 
             StatusText = $"Exporting planet {TruncateHash(planetRef)}...";
-            var cached = _cachedPlanetEntry;
-            byte[]? rawBytes = (cached != null && string.Equals(cached.Item1, planetRef, StringComparison.OrdinalIgnoreCase))
-                ? cached.Item2
-                : null;
-
-            if (rawBytes == null || rawBytes.Length == 0)
-            {
-                rawBytes = await AssetDownloader.FetchResourceBytesAsync(
-                    planetRef,
-                    _viewService.HttpClient,
-                    preferredGame: 3,
-                    maxBytes: 16 * 1024 * 1024,
-                    _lifetimeCts.Token);
-            }
+            byte[]? rawBytes = await FetchPlanetRawBytesAsync(planetRef);
 
             if (rawBytes == null || rawBytes.Length == 0)
             {
@@ -1646,8 +1681,6 @@ namespace LbpArchiveToolkit.ViewModels
                     "Export Unavailable");
                 return;
             }
-
-            _cachedPlanetEntry = Tuple.Create(planetRef, rawBytes);
 
             await File.WriteAllBytesAsync(savePath, rawBytes, _lifetimeCts.Token);
             StatusText = $"Exported planet ({rawBytes.Length:N0} bytes) to {Path.GetFileName(savePath)}.";

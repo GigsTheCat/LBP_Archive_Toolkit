@@ -546,7 +546,7 @@ namespace LbpArchiveToolkit.Rendering
                 }
                 else
                 {
-                    float effSheen = max(gMatFlags2.w, isGlass > 0.5 ? 0.34 : 0.0);
+                    float effSheen = gMatFlags2.w;
                     if (effSheen > 0.001)
                     {
                         float skyRef = R.y * 0.5 + 0.5;
@@ -638,7 +638,8 @@ namespace LbpArchiveToolkit.Rendering
                     float fogRange = max(0.001, fogFar - fogNear);
                     fogT = saturate((camDist - fogNear) / fogRange) * fogStr;
                     float fogCc = ((dot(color, float3(0.3, 0.6, 0.1)) + gFogCcParams.y) * gFogCcParams.x) + 1.0;
-                    float3 fogDisplay = sqrt(max(gFogColor.rgb, 0.0)) * max(fogCc, 0.0);
+                    // Match cwlib brdf.cg line 815: fogcol.xyz is applied directly in post-sqrt() display space.
+                    float3 fogDisplay = max(gFogColor.rgb, 0.0) * max(fogCc, 0.0);
                     fogDelta = fogDisplay - color;
                 }
 

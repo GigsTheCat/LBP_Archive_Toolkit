@@ -450,5 +450,236 @@ namespace LbpArchiveToolkit.Utils
                 }
             });
         }
+
+        /// <summary>
+        /// Represents a live, unencrypted PS3 FAR4 save archive (e.g. dev_hdd0/game/*_USER*/USRDIR/bigfart*).
+        /// Preserves the exact 132-byte SaveKey metadata so only the root resource hash needs updating.
+        /// </summary>
+        public sealed class RawSaveArchive
+        {
+            public uint Head { get; set; }
+            public ushort BranchId { get; set; }
+            public ushort BranchRev { get; set; }
+            public int RootType { get; set; }
+            public byte[] RootHash { get; set; } = new byte[20];
+            public byte[] RawSaveKey { get; set; } = new byte[132];
+            public bool IsLittleEndianSaveKey { get; set; }
+            public SortedDictionary<string, byte[]> Entries { get; } = new(StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// Reads a live, unencrypted FAR4 save archive file (bigfart*) directly from disk.
+        /// </summary>
+        public static RawSaveArchive ReadRawSaveArchive(string filePath, CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                throw new FileNotFoundException("Save archive file not found.", filePath);
+
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long totalLength = fs.Length;
+            if (totalLength < 160)
+                throw new InvalidDataException($"Save archive is truncated or corrupted ({totalLength} bytes).");
+
+            Span<byte> tail = stackalloc byte[12];
+            fs.Seek(totalLength - 12, SeekOrigin.Begin);
+            fs.ReadExactly(tail);
+
+            var (isVita, rawEntryCount, rawFragments) = ValidateSaveFooter(totalLength, tail);
+            if (isVita)
+                throw new NotSupportedException("Vita FAR5 save archives are not supported by the PS3 RPCS3 importer.");
+
+            var (_, saveKeyOffset, fatOffset, hashOffset) = ComputeArchiveOffsets(totalLength, isVita: false, rawEntryCount, rawFragments);
+            ValidateArchiveOffsets(totalLength, isVita: false, saveKeyOffset, fatOffset, hashOffset, rawEntryCount);
+
+            var result = new RawSaveArchive();
+            fs.Seek(saveKeyOffset, SeekOrigin.Begin);
+            fs.ReadExactly(result.RawSaveKey);
+
+            bool isLe = result.RawSaveKey[0x08] != 0;
+            result.IsLittleEndianSaveKey = isLe;
+            result.Head = isLe
+                ? BinaryPrimitives.ReadUInt32LittleEndian(result.RawSaveKey.AsSpan(0, 4))
+                : BinaryPrimitives.ReadUInt32BigEndian(result.RawSaveKey.AsSpan(0, 4));
+            result.BranchId = isLe
+                ? BinaryPrimitives.ReadUInt16LittleEndian(result.RawSaveKey.AsSpan(4, 2))
+                : BinaryPrimitives.ReadUInt16BigEndian(result.RawSaveKey.AsSpan(4, 2));
+            result.BranchRev = isLe
+                ? BinaryPrimitives.ReadUInt16LittleEndian(result.RawSaveKey.AsSpan(6, 2))
+                : BinaryPrimitives.ReadUInt16BigEndian(result.RawSaveKey.AsSpan(6, 2));
+            result.RootType = isLe
+                ? BinaryPrimitives.ReadInt32LittleEndian(result.RawSaveKey.AsSpan(0x38, 4))
+                : BinaryPrimitives.ReadInt32BigEndian(result.RawSaveKey.AsSpan(0x38, 4));
+            Buffer.BlockCopy(result.RawSaveKey, (int)hashOffset, result.RootHash, 0, 20);
+
+            int entryCount = (int)rawEntryCount;
+            byte[] fatBytes = new byte[entryCount * 28];
+            fs.Seek(fatOffset, SeekOrigin.Begin);
+            fs.ReadExactly(fatBytes);
+
+            for (int i = 0; i < entryCount; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                ReadOnlySpan<byte> entry = fatBytes.AsSpan(i * 28, 28);
+                string hash = Convert.ToHexStringLower(entry[..20]);
+                uint offset = BinaryPrimitives.ReadUInt32BigEndian(entry.Slice(20, 4));
+                uint size = BinaryPrimitives.ReadUInt32BigEndian(entry.Slice(24, 4));
+
+                if ((long)offset + size > saveKeyOffset)
+                    throw new InvalidDataException($"FAT entry {hash} exceeds archive data bounds.");
+
+                byte[] payload = new byte[size];
+                if (size > 0)
+                {
+                    fs.Seek(offset, SeekOrigin.Begin);
+                    fs.ReadExactly(payload);
+                }
+                result.Entries[hash] = payload;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Reads only the metadata and set of existing SHA-1 hashes from a live, unencrypted FAR4 file
+        /// without loading resource payloads into memory.
+        /// </summary>
+        public static (uint Head, ushort BranchId, ushort BranchRev, int RootType, string RootHashHex, HashSet<string> Hashes)
+            ReadRawSaveArchiveIndex(string filePath, CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                throw new FileNotFoundException("Save archive file not found.", filePath);
+
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long totalLength = fs.Length;
+            if (totalLength < 160)
+                throw new InvalidDataException($"Save archive is truncated or corrupted ({totalLength} bytes).");
+
+            Span<byte> tail = stackalloc byte[12];
+            fs.Seek(totalLength - 12, SeekOrigin.Begin);
+            fs.ReadExactly(tail);
+
+            var (isVita, rawEntryCount, rawFragments) = ValidateSaveFooter(totalLength, tail);
+            if (isVita)
+                throw new NotSupportedException("Vita FAR5 save archives are not supported.");
+
+            var (_, saveKeyOffset, fatOffset, hashOffset) = ComputeArchiveOffsets(totalLength, isVita: false, rawEntryCount, rawFragments);
+            ValidateArchiveOffsets(totalLength, isVita: false, saveKeyOffset, fatOffset, hashOffset, rawEntryCount);
+
+            Span<byte> key = stackalloc byte[132];
+            fs.Seek(saveKeyOffset, SeekOrigin.Begin);
+            fs.ReadExactly(key);
+
+            bool isLe = key[0x08] != 0;
+            uint head = isLe ? BinaryPrimitives.ReadUInt32LittleEndian(key[..4]) : BinaryPrimitives.ReadUInt32BigEndian(key[..4]);
+            ushort branchId = isLe ? BinaryPrimitives.ReadUInt16LittleEndian(key.Slice(4, 2)) : BinaryPrimitives.ReadUInt16BigEndian(key.Slice(4, 2));
+            ushort branchRev = isLe ? BinaryPrimitives.ReadUInt16LittleEndian(key.Slice(6, 2)) : BinaryPrimitives.ReadUInt16BigEndian(key.Slice(6, 2));
+            int rootType = isLe ? BinaryPrimitives.ReadInt32LittleEndian(key.Slice(0x38, 4)) : BinaryPrimitives.ReadInt32BigEndian(key.Slice(0x38, 4));
+            string rootHashHex = Convert.ToHexStringLower(key.Slice((int)hashOffset, 20));
+
+            int entryCount = (int)rawEntryCount;
+            byte[] fatBytes = new byte[entryCount * 28];
+            fs.Seek(fatOffset, SeekOrigin.Begin);
+            fs.ReadExactly(fatBytes);
+
+            var hashes = new HashSet<string>(entryCount, StringComparer.Ordinal);
+            for (int i = 0; i < entryCount; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                hashes.Add(Convert.ToHexStringLower(fatBytes.AsSpan(i * 28, 20)));
+            }
+
+            return (head, branchId, branchRev, rootType, rootHashHex, hashes);
+        }
+
+        /// <summary>
+        /// Writes a live, unencrypted FAR4 save archive atomically (writes to temp file, verifies footer,
+        /// then moves into place over <paramref name="targetPath"/>).
+        /// </summary>
+        public static void WriteRawSaveArchive(RawSaveArchive archive, string targetPath, CancellationToken token = default)
+        {
+            ArgumentNullException.ThrowIfNull(archive);
+            if (archive.RawSaveKey == null || archive.RawSaveKey.Length != 132)
+                throw new InvalidDataException("RawSaveKey must be exactly 132 bytes.");
+            if (archive.RootHash == null || archive.RootHash.Length != 20)
+                throw new InvalidDataException("RootHash must be exactly 20 bytes.");
+
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(targetPath));
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            string tempPath = targetPath + ".tmp";
+            var fatEntries = new List<(byte[] Hash, uint Offset, uint Size)>(archive.Entries.Count);
+
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536))
+                {
+                    long payloadOffset = 0;
+                    foreach (var kvp in archive.Entries)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        byte[] hashBytes = Convert.FromHexString(kvp.Key);
+                        if (hashBytes.Length != 20)
+                            throw new InvalidDataException($"Invalid SHA-1 hash key: {kvp.Key}");
+                        byte[] data = kvp.Value;
+                        if (payloadOffset + data.Length > uint.MaxValue)
+                            throw new InvalidDataException("FAR4 archive exceeds 4 GiB offset limit.");
+
+                        fs.Write(data, 0, data.Length);
+                        fatEntries.Add((hashBytes, (uint)payloadOffset, (uint)data.Length));
+                        payloadOffset += data.Length;
+                    }
+
+                    int rem = (int)(payloadOffset % 4);
+                    if (rem != 0)
+                    {
+                        Span<byte> pad = stackalloc byte[4];
+                        pad.Clear();
+                        fs.Write(pad[..(4 - rem)]);
+                    }
+
+                    byte[] keyCopy = (byte[])archive.RawSaveKey.Clone();
+                    Buffer.BlockCopy(archive.RootHash, 0, keyCopy, 0x48, 20);
+                    fs.Write(keyCopy, 0, keyCopy.Length);
+
+                    Span<byte> u32Buf = stackalloc byte[4];
+                    foreach (var entry in fatEntries)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        fs.Write(entry.Hash, 0, 20);
+                        BinaryPrimitives.WriteUInt32BigEndian(u32Buf, entry.Offset);
+                        fs.Write(u32Buf);
+                        BinaryPrimitives.WriteUInt32BigEndian(u32Buf, entry.Size);
+                        fs.Write(u32Buf);
+                    }
+
+                    // Live PS3 bigfart files store an all-zero 20-byte hashinate slot.
+                    Span<byte> zeroMac = stackalloc byte[20];
+                    zeroMac.Clear();
+                    fs.Write(zeroMac);
+
+                    BinaryPrimitives.WriteUInt32BigEndian(u32Buf, (uint)fatEntries.Count);
+                    fs.Write(u32Buf);
+                    fs.Write("FAR4"u8);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                // Verify the written archive footer before replacing the target file.
+                var (head, _, _, rootType, rootHashHex, hashes) = ReadRawSaveArchiveIndex(tempPath, token);
+                if (hashes.Count != fatEntries.Count ||
+                    rootType != archive.RootType ||
+                    !string.Equals(rootHashHex, Convert.ToHexStringLower(archive.RootHash), StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException("Written FAR4 archive failed post-write verification.");
+                }
+
+                File.Move(tempPath, targetPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw;
+            }
+        }
     }
 }

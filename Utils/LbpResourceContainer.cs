@@ -399,5 +399,133 @@ namespace LbpArchiveToolkit.Utils
 
             return output;
         }
+
+        /// <summary>
+        /// Encodes a binary LBP resource container (magic + 'b') matching cwlib's SerializedResource.compress,
+        /// with 0x8000-byte zlib chunks and a trailing dependency table.
+        /// </summary>
+        public static byte[] BuildBinaryContainer(
+            string magic,
+            int revisionHead,
+            short branchId,
+            short branchRev,
+            byte compressionFlags,
+            byte[] payload,
+            IReadOnlyList<LbpResourceRef>? dependencies = null,
+            bool compress = true)
+        {
+            if (magic == null || magic.Length != 3)
+                throw new ArgumentException("Resource magic must be 3 ASCII characters.", nameof(magic));
+            ArgumentNullException.ThrowIfNull(payload);
+
+            using var bodyStream = new MemoryStream();
+            if (!compress || payload.Length == 0)
+            {
+                bodyStream.Write(payload, 0, payload.Length);
+            }
+            else
+            {
+                const int chunkSize = 0x8000;
+                int chunkCount = (payload.Length + chunkSize - 1) / chunkSize;
+                if (chunkCount > ushort.MaxValue)
+                    throw new InvalidDataException("Payload too large for LBP chunked zlib format.");
+
+                var compressedChunks = new List<byte[]>(chunkCount);
+                var decompSizes = new List<ushort>(chunkCount);
+                for (int offset = 0; offset < payload.Length; offset += chunkSize)
+                {
+                    int len = Math.Min(chunkSize, payload.Length - offset);
+                    decompSizes.Add((ushort)len);
+                    using var cms = new MemoryStream();
+                    using (var zs = new ZLibStream(cms, CompressionLevel.Optimal, leaveOpen: true))
+                    {
+                        zs.Write(payload, offset, len);
+                    }
+                    byte[] compBytes = cms.ToArray();
+                    if (compBytes.Length >= len)
+                    {
+                        var rawCopy = new byte[len];
+                        Buffer.BlockCopy(payload, offset, rawCopy, 0, len);
+                        compressedChunks.Add(rawCopy);
+                    }
+                    else
+                    {
+                        compressedChunks.Add(compBytes);
+                    }
+                }
+
+                Span<byte> hdr = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt16BigEndian(hdr[..2], 1);
+                BinaryPrimitives.WriteUInt16BigEndian(hdr.Slice(2, 2), (ushort)chunkCount);
+                bodyStream.Write(hdr);
+
+                for (int i = 0; i < chunkCount; i++)
+                {
+                    BinaryPrimitives.WriteUInt16BigEndian(hdr[..2], (ushort)compressedChunks[i].Length);
+                    BinaryPrimitives.WriteUInt16BigEndian(hdr.Slice(2, 2), decompSizes[i]);
+                    bodyStream.Write(hdr);
+                }
+
+                foreach (var chunk in compressedChunks)
+                    bodyStream.Write(chunk, 0, chunk.Length);
+            }
+
+            byte[] bodyBytes = bodyStream.ToArray();
+            var deps = dependencies ?? Array.Empty<LbpResourceRef>();
+
+            using var outMs = new MemoryStream(64 + bodyBytes.Length + deps.Count * 29);
+            Span<byte> u32 = stackalloc byte[4];
+            Span<byte> u16 = stackalloc byte[2];
+
+            outMs.Write(Encoding.ASCII.GetBytes(magic));
+            outMs.WriteByte((byte)'b');
+
+            BinaryPrimitives.WriteInt32BigEndian(u32, revisionHead);
+            outMs.Write(u32);
+
+            int depOffsetPlaceholder = (int)outMs.Position;
+            outMs.Write(u32); // placeholder for depTableOffset
+
+            if (revisionHead >= 0x189)
+            {
+                if (revisionHead >= 0x271)
+                {
+                    BinaryPrimitives.WriteInt16BigEndian(u16, branchId);
+                    outMs.Write(u16);
+                    BinaryPrimitives.WriteInt16BigEndian(u16, branchRev);
+                    outMs.Write(u16);
+                }
+                bool isLeerdammerComp = revisionHead == 0x4C440272 && branchId == 0x4C44 && branchRev >= 2;
+                if (revisionHead >= 0x297 || isLeerdammerComp)
+                    outMs.WriteByte(compressionFlags);
+                outMs.WriteByte(compress && payload.Length > 0 ? (byte)1 : (byte)0);
+            }
+
+            outMs.Write(bodyBytes, 0, bodyBytes.Length);
+
+            int depTableOffset = (int)outMs.Position;
+            BinaryPrimitives.WriteInt32BigEndian(u32, deps.Count);
+            outMs.Write(u32);
+            foreach (var dep in deps)
+            {
+                byte flags = 0;
+                if (dep.IsSha1) flags |= 1;
+                if (dep.Guid != 0) flags |= 2;
+                outMs.WriteByte(flags);
+                if (dep.Guid != 0)
+                {
+                    BinaryPrimitives.WriteUInt32BigEndian(u32, dep.Guid);
+                    outMs.Write(u32);
+                }
+                if (dep.IsSha1)
+                    outMs.Write(Convert.FromHexString(dep.Sha1Hex));
+                BinaryPrimitives.WriteInt32BigEndian(u32, dep.ResourceTypeId);
+                outMs.Write(u32);
+            }
+
+            byte[] result = outMs.ToArray();
+            BinaryPrimitives.WriteInt32BigEndian(result.AsSpan(depOffsetPlaceholder, 4), depTableOffset);
+            return result;
+        }
     }
 }

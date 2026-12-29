@@ -213,83 +213,15 @@ namespace LbpArchiveToolkit.Utils
                             (partFlags & prePosMask & ~allowedPrePosBits) == 0 &&
                             meshResults.Count < 128)
                         {
-                            var visitedThingRefs = new HashSet<int>();
-                            var visitedPartRefs = new HashSet<int>();
-                            int posBeforeFirstPart = tr.Position;
-                            int peekFirstPartRef = tr.ReadI32();
-                            tr.Position = posBeforeFirstPart;
-                            if (peekFirstPartRef > 1 && peekFirstPartRef <= 1_000_000)
-                                visitedThingRefs.Add(peekFirstPartRef - 1);
-
-                            if ((partFlags & (1UL << PartBodyBit)) != 0)
-                                SkipPBodyRef(tr, version, subVersion, container.BranchId, container.BranchRevision, visitedThingRefs, visitedPartRefs);
-                            if ((partFlags & (1UL << PartJointBit)) != 0)
-                                SkipPJointRef(tr, version, subVersion, visitedThingRefs, visitedPartRefs);
-
-                            int rmRef = tr.ReadI32();
-                            if (rmRef <= 0 || rmRef > 1_000_000) continue;
-                            visitedPartRefs.Add(rmRef);
-                            var meshRef = tr.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeMesh);
-                            if (!meshRef.HasValue) continue;
-
-                            int boneCount = tr.ReadI32();
-                            if (boneCount < 0 || boneCount > 256) continue;
-                            for (int b = 0; b < boneCount; b++)
+                            var inst = TryReadRenderMeshAndPos(
+                                tr, version, subVersion, container.BranchId, container.BranchRevision,
+                                thingBytes, partFlags, posByThingRef, uid, allowedMeshKeys: null);
+                            if (inst != null)
                             {
-                                SkipInlineThingRef(tr, version, subVersion, container.BranchId, container.BranchRevision, thingBytes, visitedThingRefs, visitedPartRefs);
+                                string dedupKey = $"{inst.MeshRef.DisplayKey}|{inst.WorldTransform.OffsetX:F1},{inst.WorldTransform.OffsetY:F1},{inst.WorldTransform.OffsetZ:F1}|{inst.EditorColor}";
+                                if (seenMeshKeys.Add(dedupKey))
+                                    meshResults.Add(inst);
                             }
-
-                            var animRef = tr.ReadResourceDescriptor(version, 5 /* ANIMATION */);
-                            float animPos = tr.ReadF32(); // animPos
-                            float animSpeed = tr.ReadF32(); // animSpeed
-                            bool animLoop = tr.ReadBool(); // animLoop
-                            float loopStart = tr.ReadF32(); // loopStart
-                            float loopEnd = tr.ReadF32(); // loopEnd
-
-                            int editorColor;
-                            if (version > 0x31a)
-                            {
-                                editorColor = tr.ReadI32();
-                            }
-                            else
-                            {
-                                var c = tr.ReadV4();
-                                int rv = Math.Clamp((int)Math.Round(c.X * 255.0), 0, 255);
-                                int gv = Math.Clamp((int)Math.Round(c.Y * 255.0), 0, 255);
-                                int bv = Math.Clamp((int)Math.Round(c.Z * 255.0), 0, 255);
-                                editorColor = unchecked((int)(0xFF000000u | ((uint)rv << 16) | ((uint)gv << 8) | (uint)bv));
-                            }
-
-                            byte castShadows = tr.ReadByte(); // ShadowType
-                            _ = tr.ReadBool(); // RTTEnable
-                            byte visFlags = tr.ReadByte(); // visibilityFlags
-                            _ = tr.ReadF32();  // poppetRenderScale
-                            if (version > 0x1f5 && version < 0x34d)
-                            {
-                                _ = tr.ReadF32();
-                                _ = tr.ReadF32();
-                            }
-
-                            // Skip invisible play-mode meshes (bit 0 = PLAY_MODE)
-                            if (visFlags != 0 && (visFlags & 1) == 0) continue;
-
-                            // Read PPos (bit 4)
-                            int posRef = tr.ReadI32();
-                            if (posRef <= 0 || posRef > 1_000_000) continue;
-                            if (visitedPartRefs.Contains(posRef)) continue;
-                            _ = tr.ReadI32(); // thingOfWhichIAmABone
-                            _ = tr.ReadI32(); // animHash
-                            if (version < 0x341)
-                                _ = tr.ReadM44(); // localPosition
-                            var worldPos = tr.ReadM44();
-
-                            if (!IsSaneMatrix(worldPos)) continue;
-                            if (rmRef > 1) posByThingRef.TryAdd(rmRef - 1, new Point3D(worldPos.OffsetX, worldPos.OffsetY, worldPos.OffsetZ));
-                            posByThingRef.TryAdd(uid, new Point3D(worldPos.OffsetX, worldPos.OffsetY, worldPos.OffsetZ));
-
-                            string dedupKey = $"{meshRef.Value.DisplayKey}|{worldPos.OffsetX:F1},{worldPos.OffsetY:F1},{worldPos.OffsetZ:F1}|{editorColor}";
-                            if (seenMeshKeys.Add(dedupKey))
-                                meshResults.Add(new LbpPlanMeshInstance(meshRef.Value, worldPos, editorColor, castShadows, animRef, animPos, animSpeed, animLoop, loopStart, loopEnd));
                         }
                         // Case B: [PBody] + [PJoint] + PPos (bit 4) + PSpriteLight (bit 11)
                         else if ((partFlags & lightAndPosMask) == lightAndPosMask &&
@@ -417,6 +349,62 @@ namespace LbpArchiveToolkit.Utils
                     }
                 }
 
+                // Fallback scan for any ResTypeMesh dependency missed by the 0xAA marker scan
+                // (e.g. env_pod_bg_avalonia.plan #102728, where cosmos_room_avalonia.mol #102722
+                // is stored without a 0xAA test serialization marker before createdBy/changedBy).
+                if (meshResults.Count < 128)
+                {
+                    var foundMeshKeys = new HashSet<string>(
+                        meshResults.Select(m => m.MeshRef.DisplayKey),
+                        StringComparer.OrdinalIgnoreCase);
+                    var missingMeshKeys = container.Dependencies
+                        .Where(d => d.ResourceTypeId == LbpResourceContainer.ResTypeMesh && !foundMeshKeys.Contains(d.DisplayKey))
+                        .Select(d => d.DisplayKey)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    if (missingMeshKeys.Count > 0)
+                    {
+                        for (int pos = 0; pos <= thingBytes.Length - 24 && missingMeshKeys.Count > 0 && meshResults.Count < 128; pos++)
+                        {
+                            if (thingBytes[pos] != 0xFF || thingBytes[pos + 1] != 0xFF ||
+                                thingBytes[pos + 2] != 0xFF || thingBytes[pos + 3] != 0xFF)
+                                continue;
+
+                            try
+                            {
+                                var tr = new LbpBinaryReader(thingBytes, container.CompressionFlags) { Position = pos };
+                                _ = tr.ReadI16(); // createdBy
+                                _ = tr.ReadI16(); // changedBy
+                                PlanetLevelParser.SkipThingTailFlags(tr, version, subVersion, container.BranchId, container.BranchRevision);
+
+                                int partsRev = tr.ReadS32();
+                                if (partsRev < 0 || partsRev > 0x100) continue;
+
+                                ulong fbFlags = PlanetLevelParser.ReadPartFlagsU64(tr, thingBytes);
+                                if ((fbFlags & renderAndPosMask) != renderAndPosMask ||
+                                    (fbFlags & prePosMask & ~allowedPrePosBits) != 0)
+                                    continue;
+
+                                var inst = TryReadRenderMeshAndPos(
+                                    tr, version, subVersion, container.BranchId, container.BranchRevision,
+                                    thingBytes, fbFlags, posByThingRef, uid: 0, allowedMeshKeys: missingMeshKeys);
+                                if (inst == null) continue;
+
+                                string dedupKey = $"{inst.MeshRef.DisplayKey}|{inst.WorldTransform.OffsetX:F1},{inst.WorldTransform.OffsetY:F1},{inst.WorldTransform.OffsetZ:F1}|{inst.EditorColor}";
+                                if (seenMeshKeys.Add(dedupKey))
+                                {
+                                    meshResults.Add(inst);
+                                    missingMeshKeys.Remove(inst.MeshRef.DisplayKey);
+                                }
+                            }
+                            catch
+                            {
+                                // False-positive 0xFFFFFFFF run; keep scanning.
+                            }
+                        }
+                    }
+                }
+
                 // Resolve PSpriteLight.lookAt spotlight directions against Thing positions collected in the same plan.
                 foreach (var (lightIdx, lookAtRef) in pendingLookAts)
                 {
@@ -438,6 +426,96 @@ namespace LbpArchiveToolkit.Utils
             }
 
             return (meshResults, lightResults, embeddedBackdrop, skippedParts);
+        }
+
+        private static LbpPlanMeshInstance? TryReadRenderMeshAndPos(
+            LbpBinaryReader tr,
+            int version,
+            int subVersion,
+            short branchId,
+            short branchRev,
+            byte[] thingBytes,
+            ulong partFlags,
+            Dictionary<int, Point3D> posByThingRef,
+            int uid,
+            HashSet<string>? allowedMeshKeys)
+        {
+            var visitedThingRefs = new HashSet<int>();
+            var visitedPartRefs = new HashSet<int>();
+            int posBeforeFirstPart = tr.Position;
+            int peekFirstPartRef = tr.ReadI32();
+            tr.Position = posBeforeFirstPart;
+            if (peekFirstPartRef > 1 && peekFirstPartRef <= 1_000_000)
+                visitedThingRefs.Add(peekFirstPartRef - 1);
+
+            if ((partFlags & (1UL << PartBodyBit)) != 0)
+                SkipPBodyRef(tr, version, subVersion, branchId, branchRev, visitedThingRefs, visitedPartRefs);
+            if ((partFlags & (1UL << PartJointBit)) != 0)
+                SkipPJointRef(tr, version, subVersion, visitedThingRefs, visitedPartRefs);
+
+            int rmRef = tr.ReadI32();
+            if (rmRef <= 0 || rmRef > 1_000_000) return null;
+            visitedPartRefs.Add(rmRef);
+            var meshRef = tr.ReadResourceDescriptor(version, LbpResourceContainer.ResTypeMesh);
+            if (!meshRef.HasValue) return null;
+            if (allowedMeshKeys != null && !allowedMeshKeys.Contains(meshRef.Value.DisplayKey)) return null;
+
+            int boneCount = tr.ReadI32();
+            if (boneCount < 0 || boneCount > 256) return null;
+            for (int b = 0; b < boneCount; b++)
+            {
+                SkipInlineThingRef(tr, version, subVersion, branchId, branchRev, thingBytes, visitedThingRefs, visitedPartRefs);
+            }
+
+            var animRef = tr.ReadResourceDescriptor(version, 5 /* ANIMATION */);
+            float animPos = tr.ReadF32(); // animPos
+            float animSpeed = tr.ReadF32(); // animSpeed
+            bool animLoop = tr.ReadBool(); // animLoop
+            float loopStart = tr.ReadF32(); // loopStart
+            float loopEnd = tr.ReadF32(); // loopEnd
+
+            int editorColor;
+            if (version > 0x31a)
+            {
+                editorColor = tr.ReadI32();
+            }
+            else
+            {
+                var c = tr.ReadV4();
+                int rv = Math.Clamp((int)Math.Round(c.X * 255.0), 0, 255);
+                int gv = Math.Clamp((int)Math.Round(c.Y * 255.0), 0, 255);
+                int bv = Math.Clamp((int)Math.Round(c.Z * 255.0), 0, 255);
+                editorColor = unchecked((int)(0xFF000000u | ((uint)rv << 16) | ((uint)gv << 8) | (uint)bv));
+            }
+
+            byte castShadows = tr.ReadByte(); // ShadowType
+            _ = tr.ReadBool(); // RTTEnable
+            byte visFlags = tr.ReadByte(); // visibilityFlags
+            _ = tr.ReadF32();  // poppetRenderScale
+            if (version > 0x1f5 && version < 0x34d)
+            {
+                _ = tr.ReadF32();
+                _ = tr.ReadF32();
+            }
+
+            // Skip invisible play-mode meshes (bit 0 = PLAY_MODE)
+            if (visFlags != 0 && (visFlags & 1) == 0) return null;
+
+            // Read PPos (bit 4)
+            int posRef = tr.ReadI32();
+            if (posRef <= 0 || posRef > 1_000_000) return null;
+            if (visitedPartRefs.Contains(posRef)) return null;
+            _ = tr.ReadI32(); // thingOfWhichIAmABone
+            _ = tr.ReadI32(); // animHash
+            if (version < 0x341)
+                _ = tr.ReadM44(); // localPosition
+            var worldPos = tr.ReadM44();
+
+            if (!IsSaneMatrix(worldPos)) return null;
+            if (rmRef > 1) posByThingRef.TryAdd(rmRef - 1, new Point3D(worldPos.OffsetX, worldPos.OffsetY, worldPos.OffsetZ));
+            if (uid > 0) posByThingRef.TryAdd(uid, new Point3D(worldPos.OffsetX, worldPos.OffsetY, worldPos.OffsetZ));
+
+            return new LbpPlanMeshInstance(meshRef.Value, worldPos, editorColor, castShadows, animRef, animPos, animSpeed, animLoop, loopStart, loopEnd);
         }
 
         internal static void SkipPJointRef(

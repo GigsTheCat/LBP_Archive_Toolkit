@@ -852,7 +852,13 @@ namespace LbpArchiveToolkit.Services
             {
                 byte[]? localBytes = await ExtractLocalArchiveToMemoryAsync(normalized, ConfigManager.LocalArchivePath, token).ConfigureAwait(false);
                 if (localBytes != null && localBytes.Length > 0 && localBytes.Length <= maxBytes)
-                    return localBytes;
+                {
+                    if (MatchesSha1(localBytes, normalized))
+                        return localBytes;
+
+                    LogManager.Log("AssetDownloader.FetchResourceBytesAsync", new InvalidDataException($"SHA-1 mismatch for local asset {normalized}."));
+                    return null;
+                }
             }
 
             string url = GetDownloadUrl(normalized, ConfigManager.DownloadServer);
@@ -881,7 +887,16 @@ namespace LbpArchiveToolkit.Services
                             return null;
                         ms.Write(buffer, 0, read);
                     }
-                    return ms.Length > 0 ? ms.ToArray() : null;
+                    if (ms.Length == 0)
+                        return null;
+
+                    byte[] data = ms.ToArray();
+                    if (!MatchesSha1(data, normalized))
+                    {
+                        LogManager.Log("AssetDownloader.FetchResourceBytesAsync", new InvalidDataException($"SHA-1 mismatch for downloaded asset {normalized}."));
+                        return null;
+                    }
+                    return data;
                 }
                 finally
                 {
@@ -898,6 +913,9 @@ namespace LbpArchiveToolkit.Services
                 return null;
             }
         }
+
+        private static bool MatchesSha1(byte[] data, string expectedLowerHex) =>
+            string.Equals(Convert.ToHexStringLower(SHA1.HashData(data)), expectedLowerHex, StringComparison.Ordinal);
 
         private class DownloadContext
         {
