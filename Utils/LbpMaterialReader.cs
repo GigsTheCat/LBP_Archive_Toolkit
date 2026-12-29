@@ -306,10 +306,18 @@ namespace LbpArchiveToolkit.Utils
         public PlanetColorRgba? SpecularColorTint { get; init; }
         /// <summary>Static MIX/MULTIPLY attenuation factor applied to the REFLECT texture (1.0 when unwired/direct).</summary>
         public float ReflectMixWeight { get; init; } = 1.0f;
+        /// <summary>Static linear RGB tint multiplied into the REFLECT port (e.g. colored reflections).</summary>
+        public PlanetColorRgba? ReflectColorTint { get; init; }
+        /// <summary>True when REFLECT multiplies by THING_COLOR (e.g. dcc_proc_window.gmat).</summary>
+        public bool ReflectUsesThingColor { get; init; }
         public PlanetColorRgba? DiffuseColorTint { get; init; }
         public bool UsesThingColor { get; init; }
         public PlanetColorRgba? EmissiveColorTint { get; init; }
         public bool EmissiveUsesThingColor { get; init; }
+        /// <summary>Additive Fresnel glow color wired into SELF_ILLUM (e.g. dcc_proc_lava.gmat: FRESNEL(0.05) * yellow-orange).</summary>
+        public PlanetColorRgba? EmissiveFresnelColor { get; init; }
+        /// <summary>Exponent for additive Fresnel glow in SELF_ILLUM (0 when unused).</summary>
+        public float EmissiveFresnelPower { get; init; }
         public MaterialGraphNode[] GraphNodes { get; init; } = [];
         public MaterialGraphWire[] GraphWires { get; init; } = [];
         public int DiffuseOutputBox { get; init; } = -1;
@@ -355,10 +363,18 @@ namespace LbpArchiveToolkit.Utils
         public LbpTextureWrap EmissiveMaskWrapT => SelfIlluminationMaskTextureSlot >= 0 ? GetWrapT(SelfIlluminationMaskTextureSlot) : EmissiveWrapT;
 
         public MaterialTextureBoxInfo? EmissiveMaskTextureBox =>
-            SelfIlluminationMaskTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot) : null;
+            SelfIlluminationMaskTextureSlot >= 0
+                ? (SelfIlluminationMaskTextureSlot == SelfIlluminationTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot)
+                    : TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot))
+                : null;
 
         public MaterialTextureBoxInfo? EmissiveMaskAnimatedTextureBox =>
-            SelfIlluminationMaskTextureSlot >= 0 ? TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot && b.HasUvAnimation) : null;
+            SelfIlluminationMaskTextureSlot >= 0
+                ? (SelfIlluminationMaskTextureSlot == SelfIlluminationTextureSlot
+                    ? TextureBoxes.LastOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot && b.HasUvAnimation)
+                    : TextureBoxes.FirstOrDefault(b => b.TextureUnit == SelfIlluminationMaskTextureSlot && b.HasUvAnimation))
+                : null;
 
         public bool HasEmissiveMaskUvAnimation => EmissiveMaskAnimatedTextureBox != null;
 
@@ -483,11 +499,11 @@ namespace LbpArchiveToolkit.Utils
                 ? Textures[ReflectTextureSlot]
                 : null;
 
-        // Avoid turning matte NORMAL_MAP (0x80 | 0x40) fabrics/cardboard shiny by requiring
-        // either a wired specular/reflect port, refraction, or tuned gloss parameters.
+        // Match brdf.cg: SPECULAR and REFLECT are separate ports. Do not invent a Phong specular
+        // lobe solely from HasReflectPort when neither SPECULAR port nor GfxFlagSpecular is set
+        // (e.g. dcc_proc_space.gmat has flags=0x2000 and only wires REFLECT).
         public bool IsSpecular =>
             HasSpecularPort ||
-            HasReflectPort ||
             RefractiveIndex > 0.25f ||
             ((Flags & GfxFlagSpecular) != 0 && (ReflectionBlur < 0.85f || CosinePower > 2.5f)) ||
             (ReflectionBlur < 0.7f && CosinePower > 4.0f);
@@ -1432,10 +1448,14 @@ namespace LbpArchiveToolkit.Utils
                 float? opacityConstant = null;
                 PlanetColorRgba? specularColorTint = null;
                 float reflectMixWeight = 1.0f;
+                PlanetColorRgba? reflectColorTint = null;
+                bool reflectUsesThingColor = false;
                 PlanetColorRgba? diffuseColorTint = null;
                 bool usesThingColor = false;
                 PlanetColorRgba? emissiveColorTint = null;
                 bool emissiveUsesThingColor = false;
+                PlanetColorRgba? emissiveFresnelColor = null;
+                float emissiveFresnelPower = 0f;
                 MaterialGraphNode[] graphNodes = [];
                 MaterialGraphWire[] graphWires = [];
                 int diffuseOutputBox = -1;
@@ -1695,6 +1715,30 @@ namespace LbpArchiveToolkit.Utils
                                                     diffuseColorTint.Value.B * cs,
                                                     diffuseColorTint.Value.A)
                                                 : new PlanetColorRgba(cs, cs, cs, 1f);
+                                        }
+                                        continue;
+                                    }
+                                    if (boxTypes[cur] is BoxTypeConstant2 or BoxTypeConstant3 or BoxTypeConstant4)
+                                    {
+                                        var np = parsedNodes[cur].Params;
+                                        int cbt = boxTypes[cur];
+                                        float cr = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 1f;
+                                        float cg = np.Length > 1 ? BitConverter.Int32BitsToSingle(np[1]) : cr;
+                                        float cb = cbt >= BoxTypeConstant3 && np.Length > 2 ? BitConverter.Int32BitsToSingle(np[2]) : 0f;
+                                        float ca = cbt == BoxTypeConstant4 && np.Length > 3 ? BitConverter.Int32BitsToSingle(np[3]) : 1f;
+                                        if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                                        {
+                                            cr = Math.Clamp(cr, 0f, 1f);
+                                            cg = Math.Clamp(cg, 0f, 1f);
+                                            cb = Math.Clamp(cb, 0f, 1f);
+                                            ca = Math.Clamp(ca, 0f, 1f);
+                                            diffuseColorTint = diffuseColorTint.HasValue
+                                                ? new PlanetColorRgba(
+                                                    diffuseColorTint.Value.R * cr,
+                                                    diffuseColorTint.Value.G * cg,
+                                                    diffuseColorTint.Value.B * cb,
+                                                    diffuseColorTint.Value.A * ca)
+                                                : new PlanetColorRgba(cr, cg, cb, ca);
                                         }
                                         continue;
                                     }
@@ -2124,6 +2168,36 @@ namespace LbpArchiveToolkit.Utils
                                                     break;
                                                 }
                                             }
+                                            // Also detect two distinct TEXTURE_SAMPLE boxes multiplying the same unit
+                                            // (e.g. dcc_proc_lava.gmat: box[1](scale=1,b1) * box[2](scale=0.5,b2)).
+                                            if (selfIlluminationMaskTextureSlot < 0)
+                                            {
+                                                var eq = new Queue<int>();
+                                                var evis = new HashSet<int>();
+                                                eq.Enqueue(boxFrom);
+                                                evis.Add(boxFrom);
+                                                int sameUnitBoxes = 0;
+                                                while (eq.Count > 0)
+                                                {
+                                                    int cur = eq.Dequeue();
+                                                    if (boxTypes[cur] == BoxTypeTextureSample && boxTexUnits[cur] == selfIlluminationTextureSlot)
+                                                    {
+                                                        sameUnitBoxes++;
+                                                        if (sameUnitBoxes >= 2)
+                                                        {
+                                                            selfIlluminationMaskTextureSlot = selfIlluminationTextureSlot;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (boxTypes[cur] is BoxTypeMultiply or BoxTypeAdd && incomingByBox[cur] is { } einc)
+                                                    {
+                                                        foreach (var (prev, _) in einc)
+                                                        {
+                                                            if (evis.Add(prev)) eq.Enqueue(prev);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         if (!isEmissiveColorAnimated && HasUpstreamAnimatedColor(boxFrom))
                                             isEmissiveColorAnimated = true;
@@ -2132,6 +2206,7 @@ namespace LbpArchiveToolkit.Utils
                                         if (!hasEmissiveMaskAnimation && HasUpstreamAnimatedTexture(boxFrom, diffuseTextureSlot))
                                             hasEmissiveMaskAnimation = true;
                                         InspectEmissiveTint(boxFrom);
+                                        InspectEmissiveFresnelAdd(boxFrom);
                                         break;
                                     case BrdfPortRimLight:
                                         hasRimLightPort = true;
@@ -2141,6 +2216,7 @@ namespace LbpArchiveToolkit.Utils
                                         if (reflectTextureSlot < 0)
                                             reflectTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         reflectMixWeight = Math.Clamp(ComputeReflectMixWeight(boxFrom, 0), 0f, 1f);
+                                        InspectReflectTint(boxFrom, 0);
                                         break;
                                     case BrdfPortSt7:
                                         hasSt7Port = true;
@@ -2164,6 +2240,115 @@ namespace LbpArchiveToolkit.Utils
                                         if (toonRampTextureSlot < 0)
                                             toonRampTextureSlot = FindUpstreamTextureUnit(boxFrom);
                                         break;
+                                }
+                            }
+
+                            void InspectReflectTint(int startBox, int depth)
+                            {
+                                if (depth > 8 || startBox < 0 || startBox >= boxCount) return;
+                                int bt = boxTypes[startBox];
+                                var inc = incomingByBox[startBox];
+                                if (bt == BoxTypeThingColor)
+                                {
+                                    reflectUsesThingColor = true;
+                                    return;
+                                }
+                                if (bt == BoxTypeColor && boxColors[startBox].HasValue)
+                                {
+                                    var c = boxColors[startBox]!.Value;
+                                    reflectColorTint = reflectColorTint.HasValue
+                                        ? new PlanetColorRgba(
+                                            reflectColorTint.Value.R * c.R,
+                                            reflectColorTint.Value.G * c.G,
+                                            reflectColorTint.Value.B * c.B,
+                                            reflectColorTint.Value.A * c.A)
+                                        : c;
+                                    return;
+                                }
+                                if (bt == BoxTypeMultiply && inc != null)
+                                {
+                                    foreach (var (prev, _) in inc)
+                                        InspectReflectTint(prev, depth + 1);
+                                    return;
+                                }
+                                if (bt == BoxTypeMix && inc != null)
+                                {
+                                    int in0 = -1, in1 = -1;
+                                    foreach (var (prev, prevPortTo) in inc)
+                                    {
+                                        if (prevPortTo == 0) in0 = prev;
+                                        else if (prevPortTo == 1) in1 = prev;
+                                    }
+                                    bool tex0 = in0 >= 0 && HasAnyUpstreamTexture(in0, depth + 1);
+                                    bool tex1 = in1 >= 0 && HasAnyUpstreamTexture(in1, depth + 1);
+                                    if (!tex0 && tex1) InspectReflectTint(in1, depth + 1);
+                                    else if (tex0 && !tex1) InspectReflectTint(in0, depth + 1);
+                                }
+                            }
+
+                            void InspectEmissiveFresnelAdd(int startBox)
+                            {
+                                if (startBox < 0 || startBox >= boxCount) return;
+                                if (boxTypes[startBox] != BoxTypeAdd || incomingByBox[startBox] is not { } addInc)
+                                    return;
+                                foreach (var (branch, _) in addInc)
+                                {
+                                    bool foundFresnel = false;
+                                    float fPow = 1.0f;
+                                    bool hasColor = false;
+                                    var fCol = new PlanetColorRgba(1f, 1f, 1f, 1f);
+                                    var st = new Stack<int>();
+                                    var vis = new HashSet<int>();
+                                    st.Push(branch);
+                                    vis.Add(branch);
+                                    bool onlyMulFresCol = true;
+                                    while (st.Count > 0)
+                                    {
+                                        int cur = st.Pop();
+                                        int bt = boxTypes[cur];
+                                        if (bt == BoxTypeFresnel)
+                                        {
+                                            foundFresnel = true;
+                                            var np = parsedNodes[cur].Params;
+                                            float p = np.Length > 0 ? BitConverter.Int32BitsToSingle(np[0]) : 1.0f;
+                                            if (float.IsFinite(p) && p > 0.001f) fPow = Math.Clamp(p, 0.01f, 8.0f);
+                                            continue;
+                                        }
+                                        if (bt == BoxTypeColor && boxColors[cur].HasValue)
+                                        {
+                                            var c = boxColors[cur]!.Value;
+                                            hasColor = true;
+                                            fCol = new PlanetColorRgba(fCol.R * c.R, fCol.G * c.G, fCol.B * c.B, 1f);
+                                            continue;
+                                        }
+                                        if (bt == BoxTypeConstant && parsedNodes[cur].Params.Length > 0)
+                                        {
+                                            float s = BitConverter.Int32BitsToSingle(parsedNodes[cur].Params[0]);
+                                            if (float.IsFinite(s))
+                                            {
+                                                s = Math.Clamp(s, 0f, 4f);
+                                                hasColor = true;
+                                                fCol = new PlanetColorRgba(fCol.R * s, fCol.G * s, fCol.B * s, 1f);
+                                            }
+                                            continue;
+                                        }
+                                        if (bt == BoxTypeMultiply && incomingByBox[cur] is { } minc)
+                                        {
+                                            foreach (var (prev, _) in minc)
+                                            {
+                                                if (vis.Add(prev)) st.Push(prev);
+                                            }
+                                            continue;
+                                        }
+                                        onlyMulFresCol = false;
+                                        break;
+                                    }
+                                    if (onlyMulFresCol && foundFresnel)
+                                    {
+                                        emissiveFresnelPower = fPow;
+                                        emissiveFresnelColor = hasColor ? fCol : new PlanetColorRgba(1f, 1f, 1f, 1f);
+                                        break;
+                                    }
                                 }
                             }
 
@@ -2457,10 +2642,14 @@ namespace LbpArchiveToolkit.Utils
                     OpacityConstant = opacityConstant,
                     SpecularColorTint = specularColorTint,
                     ReflectMixWeight = reflectMixWeight,
+                    ReflectColorTint = reflectColorTint,
+                    ReflectUsesThingColor = reflectUsesThingColor,
                     DiffuseColorTint = diffuseColorTint,
                     UsesThingColor = usesThingColor,
                     EmissiveColorTint = emissiveColorTint,
                     EmissiveUsesThingColor = emissiveUsesThingColor,
+                    EmissiveFresnelColor = emissiveFresnelColor,
+                    EmissiveFresnelPower = emissiveFresnelPower,
                     GraphNodes = graphNodes,
                     GraphWires = graphWires,
                     DiffuseOutputBox = diffuseOutputBox,

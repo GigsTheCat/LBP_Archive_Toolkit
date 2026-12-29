@@ -118,6 +118,13 @@ namespace LbpArchiveToolkit.Utils
         }
     }
 
+    public sealed record PlanetGlobalSettingsData(
+        float LightingFactor,
+        float ColorCorrectionFactor,
+        float FogFactor,
+        float FogTintFactor,
+        float DarknessFactor);
+
     public sealed record PlanetLevelData(
         int RevisionHead,
         byte CompressionFlags,
@@ -127,7 +134,8 @@ namespace LbpArchiveToolkit.Utils
         int TotalMeshDependencies,
         int TotalTextureDependencies,
         int TotalMaterialDependencies,
-        PlanetBackdropData? Backdrop = null);
+        PlanetBackdropData? Backdrop = null,
+        PlanetGlobalSettingsData? GlobalSettings = null);
 
     /// <summary>
     /// Exact structured parser for LittleBigPlanet user.planets (.LVL) resources, verified
@@ -260,6 +268,16 @@ namespace LbpArchiveToolkit.Utils
                 LogManager.Log("PlanetLevelParser.BackdropParse", ex);
             }
 
+            PlanetGlobalSettingsData? globalSettings = null;
+            try
+            {
+                globalSettings = TryParseWorldGlobalSettings(container);
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("PlanetLevelParser.GlobalSettingsParse", ex);
+            }
+
             return new PlanetLevelData(
                 container.RevisionHead,
                 container.CompressionFlags,
@@ -269,7 +287,8 @@ namespace LbpArchiveToolkit.Utils
                 meshDeps,
                 texDeps,
                 gmatDeps,
-                backdrop);
+                backdrop,
+                globalSettings);
         }
 
         private static PlanetBodyData? TryParseNamedPlanetBody(
@@ -1339,6 +1358,69 @@ namespace LbpArchiveToolkit.Utils
                 {
                     // Not the world Thing; keep scanning.
                 }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Reads LBP's <c>PWorld.targetGlobalSettings</c> / <c>fromGlobalSettings</c> (Global Controls popup:
+        /// Darkness, Fogginess, Fog color) following cwlib's <c>PWorld.java</c> and <c>GlobalSettings.java</c>.
+        /// </summary>
+        internal static PlanetGlobalSettingsData? TryParseWorldGlobalSettings(LbpResourceContainer container)
+        {
+            if (container.Version < 0x25a) return null;
+            byte[] d = container.Data;
+            if (d.Length < 64) return null;
+
+            static float ReadBeF32(byte[] buf, int off) =>
+                BitConverter.Int32BitsToSingle(
+                    (buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]);
+
+            static bool IsUnitFloat(float v, float max = 1.01f) =>
+                float.IsFinite(v) && v >= -0.001f && v <= max;
+
+            // Anchor on CameraSettings' leading 4x 1.0f floats (0x3F800000) immediately following
+            // targetGlobalSettings (20B), fromGlobalSettings (20B), blendFactor (4B),
+            // hasLevelLightingBeenSetup (1B), and globalSettingsThingUID (1B varint=0 or 4B raw int).
+            int uidTailBytes = (container.CompressionFlags & 1) != 0 ? 1 : 4;
+            int headerTailLen = 40 + 4 + 1 + uidTailBytes;
+            for (int i = headerTailLen; i <= d.Length - 16; i++)
+            {
+                if (d[i] != 0x3F || d[i + 1] != 0x80 || d[i + 2] != 0x00 || d[i + 3] != 0x00 ||
+                    d[i + 4] != 0x3F || d[i + 5] != 0x80 || d[i + 6] != 0x00 || d[i + 7] != 0x00 ||
+                    d[i + 8] != 0x3F || d[i + 9] != 0x80 || d[i + 10] != 0x00 || d[i + 11] != 0x00 ||
+                    d[i + 12] != 0x3F || d[i + 13] != 0x80 || d[i + 14] != 0x00 || d[i + 15] != 0x00)
+                    continue;
+
+                int tBase = i - headerTailLen;
+                int fBase = tBase + 20;
+                float tl = ReadBeF32(d, tBase);
+                float tc = ReadBeF32(d, tBase + 4);
+                float tf = ReadBeF32(d, tBase + 8);
+                float tt = ReadBeF32(d, tBase + 12);
+                float td = ReadBeF32(d, tBase + 16);
+
+                float fl = ReadBeF32(d, fBase);
+                float fc = ReadBeF32(d, fBase + 4);
+                float ff = ReadBeF32(d, fBase + 8);
+                float ft = ReadBeF32(d, fBase + 12);
+                float fd = ReadBeF32(d, fBase + 16);
+
+                float blend = ReadBeF32(d, tBase + 40);
+                if (!IsUnitFloat(tl, 2.0f) || !IsUnitFloat(tc) || !IsUnitFloat(tf) || !IsUnitFloat(tt) || !IsUnitFloat(td))
+                    continue;
+                if (!IsUnitFloat(fl, 2.0f) || !IsUnitFloat(fc) || !IsUnitFloat(ff) || !IsUnitFloat(ft) || !IsUnitFloat(fd))
+                    continue;
+                if (!IsUnitFloat(blend))
+                    continue;
+
+                return new PlanetGlobalSettingsData(
+                    Math.Clamp(tl, 0f, 2f),
+                    Math.Clamp(tc, 0f, 1f),
+                    Math.Clamp(tf, 0f, 1f),
+                    Math.Clamp(tt, 0f, 1f),
+                    Math.Clamp(td, 0f, 1f));
             }
 
             return null;

@@ -90,6 +90,7 @@ namespace LbpArchiveToolkit.ViewModels
         public BitmapSource? MoonStickerOverlayBitmap => _moonStickerOverlayBitmap;
         public PlanetLevelData? PlanetLevelData => _planetLevelData;
         public PlanetBackdropData? PlanetBackdrop => _planetLevelData?.Backdrop;
+        public PlanetGlobalSettingsData? PlanetGlobalSettings => _planetLevelData?.GlobalSettings;
 
         public ImageSource? CreatorAvatarSource
         {

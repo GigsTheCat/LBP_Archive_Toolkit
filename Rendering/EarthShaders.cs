@@ -70,6 +70,8 @@ namespace LbpArchiveToolkit.Rendering
                 float4 gNormal2UvTransform;      // xy = scale, zw = offset (secondary normal map, e.g. cp_proc_hazard_stripe_normal)
                 float4 gNormal2Params;           // xy = shear (m01, m10), z = normal2UvChannel (0 or 1), w = hasNormal2 (0..1)
                 float4 gBrdfFlags;               // x = matReceiveShadows (0x100), y = matReceiveSpriteLights (0x400), z = unused, w = unused
+                float4 gReflectTint;             // rgb = linear tint for gReflectTex (default 1,1,1), w = unused
+                float4 gEmissiveFresnel;         // rgb = additive Fresnel glow color, w = exponent (0 = off)
             };
 
             Texture2D gDiffuseTex  : register(t0);
@@ -537,7 +539,7 @@ namespace LbpArchiveToolkit.Rendering
                     float3 viewUp = cross(V, viewRight);
                     float2 refUv = float2(dot(R, viewRight), -dot(R, viewUp)) * 0.5 + 0.5;
                     float mipBias = max(0.0, gRefractLightmap.y);
-                    float3 refRaw = SrgbToLinear(gReflectTex.SampleBias(gSamplerClamp, refUv, mipBias).rgb);
+                    float3 refRaw = SrgbToLinear(gReflectTex.SampleBias(gSamplerClamp, refUv, mipBias).rgb) * gReflectTint.rgb;
                     float reflectWeight = saturate(gSpecularColor.a);
                     float prodLum = dot(prod, float3(0.299072, 0.586914, 0.114014));
                     reflection = refRaw * prodLum * reflectWeight;
@@ -577,7 +579,12 @@ namespace LbpArchiveToolkit.Rendering
                     {
                         emTex *= SrgbToLinear(texCol2.rgb);
                     }
-                    emissive += emTex * gEmissiveTexTint.rgb * 0.85;
+                    emissive += emTex * gEmissiveTexTint.rgb;
+                }
+                if (gEmissiveFresnel.w > 0.0)
+                {
+                    float emFres = pow(saturate(1.0 - saturate(NdotV)), max(0.01, gEmissiveFresnel.w));
+                    emissive += gEmissiveFresnel.rgb * emFres;
                 }
 
                 float exposure = max(0.35, gAmbientColor.a);
@@ -607,7 +614,7 @@ namespace LbpArchiveToolkit.Rendering
                     float ridge = pow(saturate(abs(RdotL)), 6.0);
                     float rimBand = pow(saturate(1.0 - abs(NdotV)), 1.8);
                     float3 iceBase = gAmbientColor.rgb * 0.85 + lerp(gRimColor.rgb * 0.95, gRimColor2.rgb * 1.15, skyBand);
-                    float3 fallbackIce = iceBase * (0.42 + 0.45 * rimBand) + sunCol * (0.10 + ridge * 0.55);
+                    float3 fallbackIce = iceBase * (0.12 + 0.30 * rimBand) + sunCol * (0.04 + ridge * 0.25);
                     float3 refracted = lerp(fallbackIce, bgCol, bgAlpha);
                     color = (prod * (nTerm * nTerm)) + (albedo * refracted) + (lighting * 2.0) + emissive;
                     color = saturate(color * exposure);
@@ -835,6 +842,58 @@ namespace LbpArchiveToolkit.Rendering
             float4 VS_Shadow(VSInput input) : SV_POSITION
             {
                 return mul(float4(input.Position, 1.0), gShadowWorldViewProj);
+            }
+            """;
+
+        public const string BackdropBlurHlsl = """
+            cbuffer BlurCB : register(b0)
+            {
+                float4 gBlurParams; // xy = texel step direction (e.g. invW * radius, 0), zw = unused
+            };
+
+            Texture2D gSourceTex : register(t0);
+            SamplerState gSamplerClamp : register(s0);
+
+            struct PSInput
+            {
+                float4 Position : SV_POSITION;
+                float2 Uv       : TEXCOORD0;
+            };
+
+            PSInput VS_Fullscreen(uint id : SV_VertexID)
+            {
+                PSInput o;
+                float2 uv = float2((id << 1) & 2, id & 2);
+                o.Uv = uv;
+                o.Position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+                return o;
+            }
+
+            // 9-tap separable Gaussian blur preserving premultiplied alpha for Pod background DoF.
+            float4 PS_Blur(PSInput input) : SV_TARGET
+            {
+                const float w0 = 0.22702703;
+                const float w1 = 0.19459459;
+                const float w2 = 0.12162162;
+                const float w3 = 0.05405405;
+                const float w4 = 0.01621622;
+
+                float2 step = gBlurParams.xy;
+                float4 sum = gSourceTex.Sample(gSamplerClamp, input.Uv) * w0;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv + step * 1.0) * w1;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv - step * 1.0) * w1;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv + step * 2.0) * w2;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv - step * 2.0) * w2;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv + step * 3.0) * w3;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv - step * 3.0) * w3;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv + step * 4.0) * w4;
+                sum += gSourceTex.Sample(gSamplerClamp, input.Uv - step * 4.0) * w4;
+                return sum;
+            }
+
+            float4 PS_Composite(PSInput input) : SV_TARGET
+            {
+                return gSourceTex.Sample(gSamplerClamp, input.Uv);
             }
             """;
     }

@@ -101,6 +101,8 @@ namespace LbpArchiveToolkit.Rendering
             public Vector4 Normal2UvTransform;
             public Vector4 Normal2Params;
             public Vector4 BrdfFlags;
+            public Vector4 ReflectTint;     // rgb = linear tint for gReflectTex (default 1,1,1), w = unused
+            public Vector4 EmissiveFresnel; // rgb = additive Fresnel glow color, w = exponent (0 = off)
         }
 
         private const int MaxShaderSpriteLights = 8;
@@ -276,6 +278,8 @@ namespace LbpArchiveToolkit.Rendering
             public bool HasConstSpecular { get; init; }
             public Vector3 SpecularColor { get; init; } = Vector3.One;
             public float ReflectMixWeight { get; init; } = 1.0f;
+            public Vector3 ReflectTint { get; init; } = Vector3.One;
+            public Vector4 EmissiveFresnel { get; init; } = Vector4.Zero;
             public bool UseDiffuseAlpha { get; init; } = true;
             public bool AllowStickerOverlay { get; init; }
             public bool IsMoon { get; init; }
@@ -346,6 +350,9 @@ namespace LbpArchiveToolkit.Rendering
         private static byte[]? s_atmoVsBytes;
         private static byte[]? s_atmoPsBytes;
         private static byte[]? s_shadowVsBytes;
+        private static byte[]? s_blurVsBytes;
+        private static byte[]? s_blurPsBytes;
+        private static byte[]? s_compositePsBytes;
 
         private readonly ID3D11VertexShader _mainVs;
         private readonly ID3D11PixelShader _mainPs;
@@ -356,6 +363,24 @@ namespace LbpArchiveToolkit.Rendering
         private readonly ID3D11VertexShader _atmoVs;
         private readonly ID3D11PixelShader _atmoPs;
         private readonly ID3D11InputLayout _atmoLayout;
+
+        private readonly ID3D11VertexShader _blurVs;
+        private readonly ID3D11PixelShader _blurPs;
+        private readonly ID3D11PixelShader _compositePs;
+        private readonly ID3D11Buffer _blurCb;
+        private ID3D11Texture2D? _backdropColorTex;
+        private ID3D11RenderTargetView? _backdropRtv;
+        private ID3D11ShaderResourceView? _backdropSrv;
+        private ID3D11Texture2D? _backdropDepthTex;
+        private ID3D11DepthStencilView? _backdropDsv;
+        private ID3D11Texture2D? _backdropBlurTempTex;
+        private ID3D11RenderTargetView? _backdropBlurTempRtv;
+        private ID3D11ShaderResourceView? _backdropBlurTempSrv;
+        private ID3D11Texture2D? _backdropBlurTex;
+        private ID3D11RenderTargetView? _backdropBlurRtv;
+        private ID3D11ShaderResourceView? _backdropBlurSrv;
+        private int _backdropWidth;
+        private int _backdropHeight;
 
         private readonly ID3D11VertexShader _shadowVs;
         private readonly ID3D11InputLayout _shadowLayout;
@@ -393,6 +418,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly ID3D11DepthStencilState _dsOpaque;
         private readonly ID3D11DepthStencilState _dsReadOnly;
+        private readonly ID3D11DepthStencilState _dsDisabled;
 
         private readonly ID3D11BlendState _blendAlpha;
         private readonly ID3D11BlendState _blendAdditive;
@@ -428,6 +454,9 @@ namespace LbpArchiveToolkit.Rendering
         private readonly List<BucketedDraw> _opaqueDraws = [];
         private readonly List<BucketedDraw> _opaqueGlassDraws = [];
         private readonly List<BucketedDraw> _transparentDraws = [];
+        private readonly List<BucketedDraw> _backdropOpaqueDraws = [];
+        private readonly List<BucketedDraw> _backdropOpaqueGlassDraws = [];
+        private readonly List<BucketedDraw> _backdropTransparentDraws = [];
         private bool _hasGlassPass;
         private bool _drawBucketsDirty = true;
 
@@ -541,6 +570,8 @@ namespace LbpArchiveToolkit.Rendering
         private float _rawFogFar;
         private float _backdropScale = 0.008f;
         private bool _hasCustomFog;
+        private float _globalFogFactor;
+        private float _globalDarknessFactor;
         private Vector3 _atmoColor = new(0.36f, 0.74f, 1.0f);
         private GpuTexture? _spriteGlowTex;
         private GpuMesh? _spriteQuadMesh;
@@ -670,6 +701,12 @@ namespace LbpArchiveToolkit.Rendering
             // Create atmosphere shaders
             _atmoVs = _device.CreateVertexShader(s_atmoVsBytes!);
             _atmoPs = _device.CreatePixelShader(s_atmoPsBytes!);
+
+            // Create backdrop DoF blur & composite shaders
+            _blurVs = _device.CreateVertexShader(s_blurVsBytes!);
+            _blurPs = _device.CreatePixelShader(s_blurPsBytes!);
+            _compositePs = _device.CreatePixelShader(s_compositePsBytes!);
+            _blurCb = _device.CreateBuffer(16, BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             var atmoElements = new[]
             {
@@ -810,6 +847,12 @@ namespace LbpArchiveToolkit.Rendering
                 DepthWriteMask = DepthWriteMask.Zero,
                 DepthFunc = ComparisonFunction.LessEqual
             });
+            _dsDisabled = _device.CreateDepthStencilState(new DepthStencilDescription
+            {
+                DepthEnable = false,
+                DepthWriteMask = DepthWriteMask.Zero,
+                DepthFunc = ComparisonFunction.Always
+            });
 
             // Premultiplied alpha blend state (matches WPF D3DImage A8R8G8B8)
             var alphaDesc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
@@ -936,6 +979,68 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
+        private bool EnsureBackdropTargets()
+        {
+            int bw = Math.Max(64, _width / 2);
+            int bh = Math.Max(64, _height / 2);
+            if (_backdropRtv != null && _backdropDsv != null && _backdropBlurSrv != null &&
+                _backdropWidth == bw && _backdropHeight == bh)
+                return true;
+
+            _backdropBlurSrv?.Dispose(); _backdropBlurSrv = null;
+            _backdropBlurRtv?.Dispose(); _backdropBlurRtv = null;
+            _backdropBlurTex?.Dispose(); _backdropBlurTex = null;
+            _backdropBlurTempSrv?.Dispose(); _backdropBlurTempSrv = null;
+            _backdropBlurTempRtv?.Dispose(); _backdropBlurTempRtv = null;
+            _backdropBlurTempTex?.Dispose(); _backdropBlurTempTex = null;
+            _backdropDsv?.Dispose(); _backdropDsv = null;
+            _backdropDepthTex?.Dispose(); _backdropDepthTex = null;
+            _backdropSrv?.Dispose(); _backdropSrv = null;
+            _backdropRtv?.Dispose(); _backdropRtv = null;
+            _backdropColorTex?.Dispose(); _backdropColorTex = null;
+
+            var colorDesc = new Texture2DDescription
+            {
+                Width = (uint)bw,
+                Height = (uint)bh,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+            };
+
+            _backdropColorTex = _device.CreateTexture2D(colorDesc);
+            _backdropRtv = _device.CreateRenderTargetView(_backdropColorTex);
+            _backdropSrv = _device.CreateShaderResourceView(_backdropColorTex);
+
+            _backdropBlurTempTex = _device.CreateTexture2D(colorDesc);
+            _backdropBlurTempRtv = _device.CreateRenderTargetView(_backdropBlurTempTex);
+            _backdropBlurTempSrv = _device.CreateShaderResourceView(_backdropBlurTempTex);
+
+            _backdropBlurTex = _device.CreateTexture2D(colorDesc);
+            _backdropBlurRtv = _device.CreateRenderTargetView(_backdropBlurTex);
+            _backdropBlurSrv = _device.CreateShaderResourceView(_backdropBlurTex);
+
+            _backdropDepthTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)bw,
+                Height = (uint)bh,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.D32_Float,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.DepthStencil
+            });
+            _backdropDsv = _device.CreateDepthStencilView(_backdropDepthTex);
+
+            _backdropWidth = bw;
+            _backdropHeight = bh;
+            return true;
+        }
+
         private void EnsureRefractTarget()
         {
             if (_refractColorTex != null && _refractSrv != null) return;
@@ -960,7 +1065,8 @@ namespace LbpArchiveToolkit.Rendering
             if (s_mainVsBytes != null && s_mainPsBytes != null &&
                 s_unlitPsBytes != null && s_additivePsBytes != null &&
                 s_atmoVsBytes != null && s_atmoPsBytes != null &&
-                s_shadowVsBytes != null)
+                s_shadowVsBytes != null && s_blurVsBytes != null &&
+                s_blurPsBytes != null && s_compositePsBytes != null)
             {
                 return;
             }
@@ -974,6 +1080,9 @@ namespace LbpArchiveToolkit.Rendering
                 s_atmoVsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "VS_Atmo", "EarthAtmo.hlsl", "vs_5_0").ToArray();
                 s_atmoPsBytes ??= Compiler.Compile(EarthShaders.AtmosphereHlsl, "PS_Atmo", "EarthAtmo.hlsl", "ps_5_0").ToArray();
                 s_shadowVsBytes ??= Compiler.Compile(EarthShaders.ShadowHlsl, "VS_Shadow", "EarthShadow.hlsl", "vs_5_0").ToArray();
+                s_blurVsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "VS_Fullscreen", "EarthBlur.hlsl", "vs_5_0").ToArray();
+                s_blurPsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Blur", "EarthBlur.hlsl", "ps_5_0").ToArray();
+                s_compositePsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Composite", "EarthBlur.hlsl", "ps_5_0").ToArray();
             }
         }
 
@@ -988,6 +1097,20 @@ namespace LbpArchiveToolkit.Rendering
 
             _d3d9SharedSurface?.Dispose(); _d3d9SharedSurface = null;
             _d3d9SharedTex?.Dispose(); _d3d9SharedTex = null;
+            _backdropBlurSrv?.Dispose(); _backdropBlurSrv = null;
+            _backdropBlurRtv?.Dispose(); _backdropBlurRtv = null;
+            _backdropBlurTex?.Dispose(); _backdropBlurTex = null;
+            _backdropBlurTempSrv?.Dispose(); _backdropBlurTempSrv = null;
+            _backdropBlurTempRtv?.Dispose(); _backdropBlurTempRtv = null;
+            _backdropBlurTempTex?.Dispose(); _backdropBlurTempTex = null;
+            _backdropDsv?.Dispose(); _backdropDsv = null;
+            _backdropDepthTex?.Dispose(); _backdropDepthTex = null;
+            _backdropSrv?.Dispose(); _backdropSrv = null;
+            _backdropRtv?.Dispose(); _backdropRtv = null;
+            _backdropColorTex?.Dispose(); _backdropColorTex = null;
+            _backdropWidth = 0;
+            _backdropHeight = 0;
+
             _refractSrv?.Dispose(); _refractSrv = null;
             _refractColorTex?.Dispose(); _refractColorTex = null;
             _sharedResolveTex?.Dispose(); _sharedResolveTex = null;
@@ -997,7 +1120,49 @@ namespace LbpArchiveToolkit.Rendering
             _msaaColorTex?.Dispose(); _msaaColorTex = null;
         }
 
-        public void SetLighting(PlanetLevelSettingsData? settings)
+        /// <summary>
+        /// Maps LBP's Global Controls <c>fogTintFactor</c> slider (0.0 = white, 0.125 = black,
+        /// 0.125..1.0 = rainbow spectrum) to a linear RGB fog tint color.
+        /// </summary>
+        internal static Vector3 EvaluateGlobalFogTintColor(float fogTintFactor)
+        {
+            float t = float.IsFinite(fogTintFactor) ? Math.Clamp(fogTintFactor, 0f, 1f) : 0f;
+            if (t <= 0.02f)
+                return Vector3.One;
+            if (t <= 0.125f)
+            {
+                float k = Math.Clamp(1f - (t - 0.02f) / 0.105f, 0f, 1f);
+                return new Vector3(k, k, k);
+            }
+            if (t <= 0.22f)
+            {
+                float k = (t - 0.125f) / 0.095f;
+                return new Vector3(0.08f * k, 0.16f * k, 0.65f * k);
+            }
+
+            // Smooth HSV sweep from blue (225°) -> cyan -> green -> yellow -> orange -> teal (175°).
+            float u = (t - 0.22f) / 0.78f;
+            float hueDeg = (225f - u * 215f + 360f) % 360f;
+            float c = 0.85f;
+            float h = hueDeg / 60f;
+            float x = c * (1f - MathF.Abs(h % 2f - 1f));
+            (float r, float g, float b) = h switch
+            {
+                < 1f => (c, x, 0f),
+                < 2f => (x, c, 0f),
+                < 3f => (0f, c, x),
+                < 4f => (0f, x, c),
+                < 5f => (x, 0f, c),
+                _ => (c, 0f, x)
+            };
+            float m = 0.10f;
+            return new Vector3(
+                MathF.Pow(r + m, 2.2f),
+                MathF.Pow(g + m, 2.2f),
+                MathF.Pow(b + m, 2.2f));
+        }
+
+        public void SetLighting(PlanetLevelSettingsData? settings, PlanetGlobalSettingsData? globalSettings = null)
         {
             if (settings == null)
             {
@@ -1012,6 +1177,8 @@ namespace LbpArchiveToolkit.Rendering
                 _rawFogNear = 0f;
                 _rawFogFar = 0f;
                 _hasCustomFog = false;
+                _globalFogFactor = 0f;
+                _globalDarknessFactor = 0f;
                 _atmoColor = new Vector3(0.36f, 0.74f, 1.0f);
                 _shadowMapDirty = true;
                 return;
@@ -1021,6 +1188,19 @@ namespace LbpArchiveToolkit.Rendering
                 Math.Clamp(Math.Max(c.R, 0f) * gain, minF, maxF),
                 Math.Clamp(Math.Max(c.G, 0f) * gain, minF, maxF),
                 Math.Clamp(Math.Max(c.B, 0f) * gain, minF, maxF));
+
+            float darkness = globalSettings != null && float.IsFinite(globalSettings.DarknessFactor)
+                ? Math.Clamp(globalSettings.DarknessFactor, 0f, 1f)
+                : 0f;
+            float globalFog = globalSettings != null && float.IsFinite(globalSettings.FogFactor)
+                ? Math.Clamp(globalSettings.FogFactor, 0f, 1f)
+                : 0f;
+            float globalFogTint = globalSettings != null && float.IsFinite(globalSettings.FogTintFactor)
+                ? Math.Clamp(globalSettings.FogTintFactor, 0f, 1f)
+                : 0f;
+            _globalDarknessFactor = darkness;
+            _globalFogFactor = globalFog;
+            float darkScale = Math.Clamp(1.0f - darkness, 0.08f, 1.0f);
 
             // Match brdf.cg: sqrt(albedo * light^2 * exposure) simplifies to light * sqrt(albedo * exposure),
             // so calibrate raw LevelSettings light energy to match real-game Polaroid/globe luminance without
@@ -1033,24 +1213,28 @@ namespace LbpArchiveToolkit.Rendering
                 ? Vector3.Normalize(sunPos)
                 : Vector3.Normalize(new Vector3(0.6f, 0.35f, 0.72f));
 
-            var sunRgb = ToLinClamp(settings.SunColor, 1.0f, 0.08f, 1.4f);
+            var sunRgb = ToLinClamp(settings.SunColor, 1.0f, 0.08f, 1.4f) * darkScale;
             _sunColor = new Vector4(sunRgb, sunGain);
 
-            var ambRgb = ToLinClamp(settings.AmbientColor, 0.80f, 0.12f, 1.05f);
+            var ambRgb = ToLinClamp(settings.AmbientColor, 0.80f, 0.12f, 1.05f) * darkScale;
             _ambientColor = new Vector4(ambRgb, exposure);
 
             float rawFogNear = float.IsFinite(settings.FogNear) && settings.FogNear >= 0f ? settings.FogNear : -1f;
             float rawFogFar = float.IsFinite(settings.FogFar) && settings.FogFar >= 0f ? settings.FogFar : -1f;
             var (fogNear, fogFar, fogStrength, hasFogRange) = ComputePlanetFogParams(rawFogNear, rawFogFar, _globeRadius);
 
-            var rim1 = ToLinClamp(settings.RimColor, 0.85f, 0.04f, 0.95f);
-            var rim2 = ToLinClamp(settings.RimColor2, 0.85f, 0.04f, 0.95f);
+            var rim1 = ToLinClamp(settings.RimColor, 0.85f, 0.04f, 0.95f) * darkScale;
+            var rim2 = ToLinClamp(settings.RimColor2, 0.85f, 0.04f, 0.95f) * darkScale;
             _rimColor = new Vector4(rim1, fogNear);
             _rimColor2 = new Vector4(rim2, fogFar);
 
             // Preserve HDR fog color headroom (e.g. > 1.0) matching brdf.cg; clamp negative values to 0.
             var fogRgb = ToLinClamp(settings.FogColor, 1.0f, 0.0f, 4.0f);
-            _fogColor = new Vector4(fogRgb, fogStrength);
+            if (globalFog > 0.001f && globalFogTint > 0.001f)
+            {
+                fogRgb = EvaluateGlobalFogTintColor(globalFogTint);
+            }
+            _fogColor = new Vector4(fogRgb, Math.Max(fogStrength, globalFog > 0.001f ? globalFog : 0f));
             _fogCcParams = new Vector4(
                 float.IsFinite(settings.ZEffectAmount) ? settings.ZEffectAmount : 0f,
                 float.IsFinite(settings.ZEffectBright) ? settings.ZEffectBright : 0f,
@@ -1095,13 +1279,28 @@ namespace LbpArchiveToolkit.Rendering
         }
 
         internal static (float FogNear, float FogFar, float FogStrength) ComputeBackdropFogParams(
-            float rawFogNear, float rawFogFar, float backdropScale, bool hasCustomFog)
+            float rawFogNear, float rawFogFar, float backdropScale, bool hasCustomFog, float globalFogFactor = 0f)
         {
+            float scale = float.IsFinite(backdropScale) && backdropScale > 0f ? backdropScale : 0.008f;
+            if (globalFogFactor > 0.001f)
+            {
+                float gf = Math.Clamp(globalFogFactor, 0f, 1f);
+                float gNear = 0f;
+                float gFar = Math.Clamp(120f * (1f - gf * 0.72f), 20f, 180f);
+                if (hasCustomFog && float.IsFinite(rawFogNear) && float.IsFinite(rawFogFar) && rawFogNear >= 0f && rawFogFar > rawFogNear)
+                {
+                    float baseNear = Math.Clamp(rawFogNear * scale, 0f, 180f);
+                    float baseFar = Math.Clamp(rawFogFar * scale, baseNear + 0.01f, 260f);
+                    gNear = Math.Min(baseNear * (1f - gf * 0.85f), gFar - 5f);
+                    gFar = Math.Min(baseFar, gFar);
+                }
+                return (Math.Max(0f, gNear), Math.Max(gNear + 0.01f, gFar), Math.Max(gf, hasCustomFog ? 1.0f : gf));
+            }
+
             if (!hasCustomFog || !float.IsFinite(rawFogNear) || !float.IsFinite(rawFogFar) ||
                 rawFogNear < 0f || rawFogFar <= rawFogNear)
                 return (24f, 110f, 0f);
 
-            float scale = float.IsFinite(backdropScale) && backdropScale > 0f ? backdropScale : 0.008f;
             float bFogNear = Math.Clamp(rawFogNear * scale, 0f, 180f);
             float bFogFar = Math.Clamp(rawFogFar * scale, bFogNear + 0.01f, 260f);
             return (bFogNear, bFogFar, 1.0f);
@@ -2248,7 +2447,7 @@ namespace LbpArchiveToolkit.Rendering
                 _lastHasShadowMap = false;
             }
 
-            var (bFogNear, bFogFar, bFogStr) = ComputeBackdropFogParams(_rawFogNear, _rawFogFar, _backdropScale, _hasCustomFog);
+            var (bFogNear, bFogFar, bFogStr) = ComputeBackdropFogParams(_rawFogNear, _rawFogFar, _backdropScale, _hasCustomFog, _globalFogFactor);
 
             var frameData = new FrameConstants
             {
@@ -2313,6 +2512,98 @@ namespace LbpArchiveToolkit.Rendering
             var shadowSrv = hasShadowMap ? _shadowSrv : null;
             _context.PSSetShaderResource(12, shadowSrv!);
             _boundSrvs[12] = shadowSrv;
+
+            // Optional half-res blurred backdrop pass (matching real-game Pod Depth of Field).
+            bool hasBackdrop = _backdropOpaqueDraws.Count > 0 || _backdropOpaqueGlassDraws.Count > 0 || _backdropTransparentDraws.Count > 0;
+            if (hasBackdrop && EnsureBackdropTargets())
+            {
+                _context.OMSetRenderTargets(_backdropRtv!, _backdropDsv);
+                _context.RSSetViewport(0, 0, _backdropWidth, _backdropHeight);
+                _context.ClearRenderTargetView(_backdropRtv!, new Color4(0f, 0f, 0f, 0f));
+                _context.ClearDepthStencilView(_backdropDsv!, DepthStencilClearFlags.Depth, 1.0f, 0);
+
+                if (_backdropOpaqueDraws.Count > 0)
+                {
+                    _context.OMSetDepthStencilState(_dsOpaque);
+                    _context.OMSetBlendState(_blendAlpha);
+                    DrawBucket(_backdropOpaqueDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                }
+                if (_backdropOpaqueGlassDraws.Count > 0)
+                {
+                    _context.OMSetDepthStencilState(_dsOpaque);
+                    _context.OMSetBlendState(_blendAlpha);
+                    DrawBucket(_backdropOpaqueGlassDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                }
+                if (_backdropTransparentDraws.Count > 0)
+                {
+                    _context.OMSetDepthStencilState(_dsReadOnly);
+                    DrawBucket(_backdropTransparentDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: false);
+                }
+
+                // 2-pass separable 9-tap Gaussian blur (H -> V) at half-res.
+                _context.OMSetDepthStencilState(_dsDisabled);
+                _context.OMSetBlendState(_blendAlpha);
+                _context.RSSetState(_rsNoCull);
+                _context.IASetInputLayout(null!);
+                _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                _context.VSSetShader(_blurVs);
+                _context.PSSetShader(_blurPs);
+                _context.PSSetConstantBuffer(0, _blurCb);
+                _context.PSSetSampler(0, _samplerClamp);
+
+                float blurStepX = 2.0f / Math.Max(1, _backdropWidth);
+                float blurStepY = 2.0f / Math.Max(1, _backdropHeight);
+                var hStep = new Vector4(blurStepX, 0f, 0f, 0f);
+                WriteConstantBuffer(_blurCb, ref hStep);
+                _context.OMSetRenderTargets(_backdropBlurTempRtv!, null!);
+                _context.ClearRenderTargetView(_backdropBlurTempRtv!, new Color4(0f, 0f, 0f, 0f));
+                _context.PSSetShaderResource(0, _backdropSrv!);
+                _context.Draw(3, 0);
+                _context.PSSetShaderResource(0, null!);
+
+                var vStep = new Vector4(0f, blurStepY, 0f, 0f);
+                WriteConstantBuffer(_blurCb, ref vStep);
+                _context.OMSetRenderTargets(_backdropBlurRtv!, null!);
+                _context.ClearRenderTargetView(_backdropBlurRtv!, new Color4(0f, 0f, 0f, 0f));
+                _context.PSSetShaderResource(0, _backdropBlurTempSrv!);
+                _context.Draw(3, 0);
+                _context.PSSetShaderResource(0, null!);
+
+                // Composite blurred backdrop behind the razor-sharp foreground scene.
+                _context.OMSetRenderTargets(_rtv, _dsv);
+                _context.RSSetViewport(0, 0, _width, _height);
+                _context.PSSetShader(_compositePs);
+                _context.PSSetShaderResource(0, _backdropBlurSrv!);
+                _context.Draw(3, 0);
+                _context.PSSetShaderResource(0, null!);
+
+                // Restore full main rendering pipeline state for foreground passes.
+                Array.Clear(_boundSrvs);
+                Array.Clear(_boundSamplers);
+                _boundRs = null;
+                _boundBlend = _blendAlpha;
+                _boundPs = _mainPs;
+                _context.IASetInputLayout(_mainLayout);
+                _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                _context.VSSetShader(_mainVs);
+                _context.PSSetShader(_mainPs);
+                _context.VSSetConstantBuffer(0, _frameCb);
+                _context.PSSetConstantBuffer(0, _frameCb);
+                _context.VSSetConstantBuffer(1, _objectCb);
+                _context.PSSetConstantBuffer(1, _objectCb);
+                if (_shaderSpriteLightCount > 0)
+                    _context.PSSetConstantBuffer(2, _spriteLightCb);
+                _context.PSSetSampler(0, _samplerWrap);
+                _boundSamplers[0] = _samplerWrap;
+                _context.PSSetSampler(1, _samplerClamp);
+                _boundSamplers[1] = _samplerClamp;
+                _context.PSSetSampler(2, stickerSamp);
+                _boundSamplers[2] = stickerSamp;
+                _context.PSSetSampler(4, _samplerShadow);
+                _boundSamplers[4] = _samplerShadow;
+                _context.PSSetShaderResource(12, shadowSrv!);
+                _boundSrvs[12] = shadowSrv;
+            }
 
             // Pass 1: Opaque non-glass geometry (pre-bucketed front-to-back for Early-Z / Hi-Z occlusion)
             _context.OMSetDepthStencilState(_dsOpaque);
@@ -2649,6 +2940,9 @@ namespace LbpArchiveToolkit.Rendering
             _opaqueDraws.Clear();
             _opaqueGlassDraws.Clear();
             _transparentDraws.Clear();
+            _backdropOpaqueDraws.Clear();
+            _backdropOpaqueGlassDraws.Clear();
+            _backdropTransparentDraws.Clear();
             bool anyGlass = false;
 
             void AddOpaque(List<DrawItem> list, bool camLocked)
@@ -2681,16 +2975,26 @@ namespace LbpArchiveToolkit.Rendering
             AddOpaque(_globeDraws, false);
             AddOpaque(_moonDecorDraws, true);
             AddOpaque(_moonDraws, true);
-            AddOpaque(_backdropDraws, true);
 
             // Opaque glass & transparent: preserve back-to-front draw order
-            AddGlassAndTransparent(_backdropDraws, true, true);
             AddGlassAndTransparent(_moonDraws, true, true);
             AddGlassAndTransparent(_moonDecorDraws, true, true);
             AddGlassAndTransparent(_globeDraws, false, true);
             AddGlassAndTransparent(_decorDraws, false, true);
             AddGlassAndTransparent(_polaroidDraws, false, false);
             AddGlassAndTransparent(_badgeDraws, false, false);
+
+            // Separate backdrop buckets so they can be blurred softly behind the sharp foreground.
+            for (int i = 0; i < _backdropDraws.Count; i++)
+            {
+                var item = _backdropDraws[i];
+                if (!item.IsTransparent && !item.IsGlass)
+                    _backdropOpaqueDraws.Add(new BucketedDraw(item, true));
+                else if (!item.IsTransparent && item.IsGlass)
+                    _backdropOpaqueGlassDraws.Add(new BucketedDraw(item, true));
+                else if (item.IsTransparent)
+                    _backdropTransparentDraws.Add(new BucketedDraw(item, true));
+            }
 
             _hasGlassPass = anyGlass;
             _drawBucketsDirty = false;
@@ -2920,7 +3224,9 @@ namespace LbpArchiveToolkit.Rendering
                         item.MatReceiveShadows ? 1f : 0f,
                         item.ReceiveSpriteLights ? 1f : 0f,
                         0f,
-                        0f)
+                        0f),
+                    ReflectTint = new Vector4(item.ReflectTint, 1f),
+                    EmissiveFresnel = item.EmissiveFresnel
                 };
                 WriteConstantBuffer(_objectCb, ref cb);
 
@@ -3113,6 +3419,17 @@ namespace LbpArchiveToolkit.Rendering
             return true;
         }
 
+        internal static bool ShouldUseTranslucentDiffuseAlpha(
+            LbpMaterialData? md, bool hasOpacityTex, bool isOpaqueGlobeLayer, bool diffuseHasMeaningfulAlpha)
+        {
+            // Keep opaque earth2 globe layers solid (matching brdf.cg when PROPERTIES & ALPHA is off and the
+            // OpacityConstant guard below), so DXT5 alpha on globe oceans (e.g. da_vinci_stainglass_glassy.gmat)
+            // cannot bleed back-side badges or the transparent clear buffer through the planet surface.
+            return !isOpaqueGlobeLayer &&
+                   md != null && md.AlphaLayer == 0x80 && md.AlphaMode is 1 or 4 &&
+                   !hasOpacityTex && !md.HasOpacityPort && diffuseHasMeaningfulAlpha;
+        }
+
         private GpuMesh GetOrCreateStaticGpuMesh(
             LbpCommonMeshes.LoadedMeshPrimitive prim,
             System.Windows.Rect? decalBounds,
@@ -3299,7 +3616,7 @@ namespace LbpArchiveToolkit.Rendering
                     : null;
                 GpuTexture? emMaskTex = prim.EmissiveMaskTexture.HasValue
                     ? GetOrCreateTextureFromBgra(prim.EmissiveMaskTexture.Value, ownedTextures, groupTexSet)
-                    : null;
+                    : (md != null && md.SelfIlluminationMaskTextureSlot >= 0 && md.SelfIlluminationMaskTextureSlot == md.SelfIlluminationTextureSlot ? emTex : null);
                 GpuTexture? refTex = prim.ReflectTexture.HasValue
                     ? GetOrCreateTextureFromBgra(prim.ReflectTexture.Value, ownedTextures, groupTexSet)
                     : null;
@@ -3422,9 +3739,11 @@ namespace LbpArchiveToolkit.Rendering
                 // (alpha-clip flag or separate opacity port), for additive/unparsed materials, or for
                 // translucent alphaLayer 0x80 materials (e.g. cosmos_capsule_glassy.gmat with DXT5 alpha 0..79)
                 // that carry no OPACITY port but store real translucency in diffuse.a.
-                bool useTranslucentDiffuseAlpha = md != null && md.AlphaLayer == 0x80 && md.AlphaMode is 1 or 4 &&
-                    opTex == null && !md.HasOpacityPort && prim.DiffuseTexture.HasValue &&
-                    HasMeaningfulAlpha(prim.DiffuseTexture.Value);
+                bool useTranslucentDiffuseAlpha = ShouldUseTranslucentDiffuseAlpha(
+                    md,
+                    hasOpacityTex: opTex != null,
+                    isOpaqueGlobeLayer: isOpaqueGlobeLayer,
+                    diffuseHasMeaningfulAlpha: prim.DiffuseTexture.HasValue && HasMeaningfulAlpha(prim.DiffuseTexture.Value));
                 bool useDiffuseAlpha = isAdditive || isAlphaClip || isAlphaClippedAdditive || useTranslucentDiffuseAlpha || md == null;
 
                 // Keep solid glass/ice decorations crisp so subtle normal maps (e.g. blondehair_normal.tex)
@@ -3493,6 +3812,33 @@ namespace LbpArchiveToolkit.Rendering
                     (md.EmissiveUsesThingColor || md.EmissiveColorTint.HasValue))
                 {
                     emissiveColor = new Vector4(emissiveTexTint, 1.5f);
+                }
+
+                var reflectTint = Vector3.One;
+                if (md?.ReflectColorTint is { } rct)
+                {
+                    reflectTint = new Vector3(
+                        reflectTint.X * Math.Max(0f, rct.R),
+                        reflectTint.Y * Math.Max(0f, rct.G),
+                        reflectTint.Z * Math.Max(0f, rct.B));
+                }
+                if (md?.ReflectUsesThingColor == true && editorColorArgb != -1 && editorColorArgb != 0)
+                {
+                    uint argb = unchecked((uint)editorColorArgb);
+                    float er = MathF.Pow(((argb >> 16) & 0xFF) / 255f, 2.2f);
+                    float eg = MathF.Pow(((argb >> 8) & 0xFF) / 255f, 2.2f);
+                    float eb = MathF.Pow((argb & 0xFF) / 255f, 2.2f);
+                    reflectTint = new Vector3(reflectTint.X * er, reflectTint.Y * eg, reflectTint.Z * eb);
+                }
+
+                var emissiveFresnel = Vector4.Zero;
+                if (md?.EmissiveFresnelPower > 0.0f && md.EmissiveFresnelColor is { } efc)
+                {
+                    emissiveFresnel = new Vector4(
+                        Math.Max(0f, efc.R),
+                        Math.Max(0f, efc.G),
+                        Math.Max(0f, efc.B),
+                        Math.Clamp(md.EmissiveFresnelPower, 0.01f, 8.0f));
                 }
 
                 var st7Params = Vector4.Zero;
@@ -3581,6 +3927,8 @@ namespace LbpArchiveToolkit.Rendering
                         ? new Vector3(Math.Max(0f, sc.R), Math.Max(0f, sc.G), Math.Max(0f, sc.B))
                         : Vector3.One,
                     ReflectMixWeight = md != null ? Math.Clamp(md.ReflectMixWeight, 0f, 1f) : 1.0f,
+                    ReflectTint = reflectTint,
+                    EmissiveFresnel = emissiveFresnel,
                     UseDiffuseAlpha = useDiffuseAlpha,
                     AllowStickerOverlay = allowStickerOverlay,
                     IsMoon = isMoon,
@@ -3926,6 +4274,7 @@ namespace LbpArchiveToolkit.Rendering
 
             _blendAdditive.Dispose();
             _blendAlpha.Dispose();
+            _dsDisabled.Dispose();
             _dsReadOnly.Dispose();
             _dsOpaque.Dispose();
             _rsNoCull.Dispose();
@@ -3955,6 +4304,10 @@ namespace LbpArchiveToolkit.Rendering
             _atmoLayout.Dispose();
             _atmoPs.Dispose();
             _atmoVs.Dispose();
+            _blurCb.Dispose();
+            _compositePs.Dispose();
+            _blurPs.Dispose();
+            _blurVs.Dispose();
             _mainLayout.Dispose();
             _additivePs.Dispose();
             _unlitPs.Dispose();

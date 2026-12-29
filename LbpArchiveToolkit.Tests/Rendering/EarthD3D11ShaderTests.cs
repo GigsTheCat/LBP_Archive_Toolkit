@@ -1556,7 +1556,7 @@ public sealed class EarthD3D11ShaderTests
     public void EarthShaders_GlassFallbackIce_StaysModeratedForStickers()
     {
         Assert.Contains("albedo * refracted", EarthShaders.MainHlsl);
-        Assert.Contains("iceBase * (0.42 + 0.45 * rimBand) + sunCol * (0.10 + ridge * 0.55)", EarthShaders.MainHlsl);
+        Assert.Contains("iceBase * (0.12 + 0.30 * rimBand) + sunCol * (0.04 + ridge * 0.25)", EarthShaders.MainHlsl);
         Assert.DoesNotContain("ridge * 1.35", EarthShaders.MainHlsl);
     }
 
@@ -2515,5 +2515,133 @@ public sealed class EarthD3D11ShaderTests
         Assert.True(mat.HasNormal2UvAnimation);
         Assert.Equal("b11", mat.NormalAnimatedTextureBox!.Anim1!.Name);
         Assert.Equal("b12", mat.Normal2AnimatedTextureBox!.Anim1!.Name);
+    }
+
+    [Fact]
+    public void LbpMaterialData_IsSpecular_DoesNotTriggerSolelyFromReflectPort()
+    {
+        // Mirrors dcc_proc_space.gmat (flags=0x2000, only REFLECT wired, no SPECULAR port or flag).
+        var reflectOnly = new LbpMaterialData
+        {
+            Flags = 0x2000,
+            CosinePower = 0.0f,
+            ReflectionBlur = 0.0f,
+            HasReflectPort = true,
+            HasSpecularPort = false
+        };
+        Assert.False(reflectOnly.IsSpecular);
+        Assert.True(reflectOnly.IsReflectiveOrGlassy);
+
+        var reflectWithSpec = new LbpMaterialData
+        {
+            Flags = 0x2708,
+            CosinePower = 1.0f,
+            ReflectionBlur = 0.0f,
+            HasReflectPort = true,
+            HasSpecularPort = true
+        };
+        Assert.True(reflectWithSpec.IsSpecular);
+    }
+
+    [Fact]
+    public void EarthShaders_MainAndAdditiveCompile_WithReflectTintAndEmissiveFresnel()
+    {
+        var ps = Compiler.Compile(EarthShaders.MainHlsl, "PS_Main", "EarthShaders.hlsl", "ps_5_0");
+        Assert.True(ps.Length > 0);
+
+        var psAdd = Compiler.Compile(EarthShaders.MainHlsl, "PS_Additive", "EarthShaders.hlsl", "ps_5_0");
+        Assert.True(psAdd.Length > 0);
+    }
+
+    [Fact]
+    public void BackdropBlurHlsl_AllStagesCompile()
+    {
+        var vs = Compiler.Compile(EarthShaders.BackdropBlurHlsl, "VS_Fullscreen", "EarthBlur.hlsl", "vs_5_0");
+        var psBlur = Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Blur", "EarthBlur.hlsl", "ps_5_0");
+        var psComp = Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Composite", "EarthBlur.hlsl", "ps_5_0");
+        Assert.True(vs.Length > 0);
+        Assert.True(psBlur.Length > 0);
+        Assert.True(psComp.Length > 0);
+    }
+
+    [Fact]
+    public void EvaluateGlobalFogTintColor_MatchesWhiteBlackAndRainbowRamp()
+    {
+        var white = EarthD3D11Renderer.EvaluateGlobalFogTintColor(0.0f);
+        Assert.InRange(white.X, 0.99f, 1.01f);
+        Assert.InRange(white.Y, 0.99f, 1.01f);
+        Assert.InRange(white.Z, 0.99f, 1.01f);
+
+        var black = EarthD3D11Renderer.EvaluateGlobalFogTintColor(0.125f);
+        Assert.InRange(black.X, 0f, 0.01f);
+        Assert.InRange(black.Y, 0f, 0.01f);
+        Assert.InRange(black.Z, 0f, 0.01f);
+
+        foreach (float t in new[] { 0.25f, 0.45f, 0.65f, 0.85f, 1.0f })
+        {
+            var c = EarthD3D11Renderer.EvaluateGlobalFogTintColor(t);
+            Assert.True(float.IsFinite(c.X) && float.IsFinite(c.Y) && float.IsFinite(c.Z));
+            Assert.True(Math.Max(c.X, Math.Max(c.Y, c.Z)) > 0.1f);
+        }
+    }
+
+    [Fact]
+    public void ComputeBackdropFogParams_AppliesGlobalFogFactor()
+    {
+        var off = EarthD3D11Renderer.ComputeBackdropFogParams(0f, 0f, 0.008f, hasCustomFog: false, globalFogFactor: 0f);
+        Assert.Equal(0f, off.FogStrength, 4);
+
+        var mild = EarthD3D11Renderer.ComputeBackdropFogParams(0f, 0f, 0.008f, hasCustomFog: false, globalFogFactor: 0.48f);
+        var strong = EarthD3D11Renderer.ComputeBackdropFogParams(0f, 0f, 0.008f, hasCustomFog: false, globalFogFactor: 0.85f);
+        Assert.Equal(0.48f, mild.FogStrength, 3);
+        Assert.Equal(0.85f, strong.FogStrength, 3);
+        Assert.True(strong.FogFar < mild.FogFar);
+    }
+
+    [Fact]
+    public void PlanetLevelParser_ParsesGlobalSettingsFromRealPlanets()
+    {
+        var root = @"c:\Users\daisu\OneDrive\Desktop\earthviewer";
+        var cases = new (string File, float Fog, float Tint, float Dark)[]
+        {
+            ("EMO_KITTY-_-_planet_8f2cbe9e.bin", 0.480f, 0.125f, 0.600f),
+            ("yekaterina1_planet_12ed3f4a.bin", 0.664f, 0.125f, 0.078f),
+            ("ForcesWerwolf_planet_d90acc9f.bin", 0.640f, 0.125f, 0.060f),
+            ("Psi-Agent_planet_19429554.bin", 0.000f, 0.000f, 0.000f),
+            ("SweetieBelle85_planet_27c72f3b.bin", 0.000f, 0.625f, 0.000f),
+        };
+
+        foreach (var (file, expFog, expTint, expDark) in cases)
+        {
+            var path = System.IO.Path.Combine(root, file);
+            if (!System.IO.File.Exists(path)) continue;
+
+            var parsed = PlanetLevelParser.Parse(System.IO.File.ReadAllBytes(path));
+            Assert.NotNull(parsed);
+            Assert.NotNull(parsed!.GlobalSettings);
+            Assert.InRange(parsed.GlobalSettings!.FogFactor, expFog - 0.01f, expFog + 0.01f);
+            Assert.InRange(parsed.GlobalSettings!.FogTintFactor, expTint - 0.01f, expTint + 0.01f);
+            Assert.InRange(parsed.GlobalSettings!.DarknessFactor, expDark - 0.01f, expDark + 0.01f);
+        }
+    }
+
+    [Fact]
+    public void ShouldUseTranslucentDiffuseAlpha_KeepsOpaqueGlobeLayersSolidWhilePreservingGlassDecors()
+    {
+        // Mirrors da_vinci_stainglass_glassy.gmat (103441) and cosmos_capsule_glassy.gmat (106030).
+        var glass80 = new LbpMaterialData
+        {
+            AlphaLayer = 0x80,
+            AlphaMode = 4,
+            HasOpacityPort = false
+        };
+
+        // earth2 globe layer (I6v6I ocean): must stay opaque so back-side badges/backdrop do not bleed through.
+        Assert.False(EarthD3D11Renderer.ShouldUseTranslucentDiffuseAlpha(
+            glass80, hasOpacityTex: false, isOpaqueGlobeLayer: true, diffuseHasMeaningfulAlpha: true));
+
+        // Non-globe decoration (steve_big_guns cockpit blister): remains translucent from DXT5 diffuse.a.
+        Assert.True(EarthD3D11Renderer.ShouldUseTranslucentDiffuseAlpha(
+            glass80, hasOpacityTex: false, isOpaqueGlobeLayer: false, diffuseHasMeaningfulAlpha: true));
     }
 }
