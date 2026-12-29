@@ -345,6 +345,28 @@ namespace LbpArchiveToolkit.Utils
             float animSpeed = 1f,
             bool animLoop = true,
             float loopStartNorm = 0f,
+            float loopEndNorm = 1f) =>
+            EvaluateSkinMatrices(
+                meshBones, outSkinMatrices, timeSeconds,
+                precomputedSkinPoses: null, precomputedInvSkinPoses: null,
+                scratchGlobals: null, scratchComputed: null,
+                animPos, animSpeed, animLoop, loopStartNorm, loopEndNorm);
+
+        /// <summary>
+        /// Zero-allocation overload accepting pre-converted bone matrices and reusable scratch arrays.
+        /// </summary>
+        public bool EvaluateSkinMatrices(
+            LbpMeshBone[] meshBones,
+            Matrix4x4[] outSkinMatrices,
+            double timeSeconds,
+            Matrix4x4[]? precomputedSkinPoses,
+            Matrix4x4[]? precomputedInvSkinPoses,
+            Matrix4x4[]? scratchGlobals,
+            bool[]? scratchComputed,
+            float animPos = 0f,
+            float animSpeed = 1f,
+            bool animLoop = true,
+            float loopStartNorm = 0f,
             float loopEndNorm = 1f)
         {
             if (meshBones.Length == 0 || outSkinMatrices.Length < meshBones.Length)
@@ -388,8 +410,19 @@ namespace LbpArchiveToolkit.Utils
                 if (meshBones[i].Parent == -1) { rootIdx = i; break; }
             }
 
-            var globals = new Matrix4x4[meshBones.Length];
-            var computed = new bool[meshBones.Length];
+            var globals = scratchGlobals != null && scratchGlobals.Length >= meshBones.Length
+                ? scratchGlobals
+                : new Matrix4x4[meshBones.Length];
+            var computed = scratchComputed != null && scratchComputed.Length >= meshBones.Length
+                ? scratchComputed
+                : new bool[meshBones.Length];
+            Array.Clear(computed, 0, meshBones.Length);
+
+            bool hasPreSkin = precomputedSkinPoses != null && precomputedSkinPoses.Length >= meshBones.Length;
+            bool hasPreInv = precomputedInvSkinPoses != null && precomputedInvSkinPoses.Length >= meshBones.Length;
+
+            Matrix4x4 GetSkinPose(int idx) => hasPreSkin ? precomputedSkinPoses![idx] : ToMat4(meshBones[idx].SkinPoseMatrix);
+            Matrix4x4 GetInvSkinPose(int idx) => hasPreInv ? precomputedInvSkinPoses![idx] : ToMat4(meshBones[idx].InvSkinPoseMatrix);
 
             Matrix4x4 GetLocal(int bIdx)
             {
@@ -403,8 +436,8 @@ namespace LbpArchiveToolkit.Utils
                 {
                     // Fallback to rest-pose local matrix in authoring space (final output multiplies by invRootSkinPose).
                     if (mb.Parent >= 0 && mb.Parent < meshBones.Length)
-                        return ToMat4(mb.SkinPoseMatrix) * ToMat4(meshBones[mb.Parent].InvSkinPoseMatrix);
-                    return ToMat4(mb.SkinPoseMatrix);
+                        return GetSkinPose(bIdx) * GetInvSkinPose(mb.Parent);
+                    return GetSkinPose(bIdx);
                 }
 
                 var pos = Vector3.Lerp(pose0.Pos[animIdx], pose1.Pos[animIdx], frac);
@@ -442,11 +475,11 @@ namespace LbpArchiveToolkit.Utils
 
             // Transform from authoring space into Thing-local space relative to rootIdx, matching
             // LbpMeshData.ApplySkinning (because RAnimation global poses include the root bone's world TRS).
-            var invRootSkinPose = ToMat4(meshBones[rootIdx].InvSkinPoseMatrix);
+            var invRootSkinPose = GetInvSkinPose(rootIdx);
             for (int b = 0; b < meshBones.Length; b++)
             {
                 var globalPose = ComputeGlobal(b, 0);
-                var skin = ToMat4(meshBones[b].InvSkinPoseMatrix) * globalPose * invRootSkinPose;
+                var skin = GetInvSkinPose(b) * globalPose * invRootSkinPose;
                 if (!IsFiniteMatrix(skin))
                     return false;
                 outSkinMatrices[b] = skin;

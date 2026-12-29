@@ -210,6 +210,10 @@ namespace LbpArchiveToolkit.Rendering
             public required LbpCommonMeshes.BackdropAnimationInfo AnimInfo { get; init; }
             public required LbpMeshBone[] Bones { get; init; }
             public required Matrix4x4[] SkinMatrices { get; init; }
+            public required Matrix4x4[] PrecomputedSkinPoses { get; init; }
+            public required Matrix4x4[] PrecomputedInvSkinPoses { get; init; }
+            public required Matrix4x4[] ScratchGlobals { get; init; }
+            public required bool[] ScratchComputed { get; init; }
             public required List<SkelAnimTarget> Targets { get; init; }
         }
 
@@ -397,6 +401,10 @@ namespace LbpArchiveToolkit.Rendering
         private ID3D11ShaderResourceView? _backdropBlurSrv;
         private int _backdropWidth;
         private int _backdropHeight;
+        private bool _backdropBlurCacheValid;
+        private bool _backdropHasAnyAnimation;
+        private Matrix4x4 _lastBackdropViewProj = Matrix4x4.Identity;
+        private Matrix4x4 _lastBackdropBasis = Matrix4x4.Identity;
 
         private readonly ID3D11VertexShader _shadowVs;
         private readonly ID3D11InputLayout _shadowLayout;
@@ -404,10 +412,13 @@ namespace LbpArchiveToolkit.Rendering
         private readonly ID3D11Texture2D _shadowTex;
         private readonly ID3D11DepthStencilView _shadowDsv;
         private readonly ID3D11ShaderResourceView _shadowSrv;
+        private ID3D11Texture2D? _staticShadowTex;
+        private ID3D11DepthStencilView? _staticShadowDsv;
         private readonly ID3D11SamplerState _samplerShadow;
         private readonly ID3D11RasterizerState _rsShadow;
         private const int ShadowMapSize = 2048;
         private bool _shadowMapDirty = true;
+        private bool _staticShadowDirty = true;
         private bool _lastHasShadowMap;
         private bool _anyShadowReceivers;
         private Matrix4x4 _lastShadowViewProj = Matrix4x4.Identity;
@@ -566,6 +577,7 @@ namespace LbpArchiveToolkit.Rendering
 
         private readonly Dictionary<TextureCacheKey, GpuTexture> _sharedTexCache = new(new TextureCacheKeyComparer());
         private readonly Dictionary<GpuTexture, (TextureCacheKey Key, int RefCount)> _texRefCounts = new();
+        private readonly Dictionary<TextureCacheKey, byte> _seamCache = new(new TextureCacheKeyComparer());
 
         private GpuTexture? _stickerAtlasTex;
         private bool _stickerAtlasIsMultiTile;
@@ -616,12 +628,6 @@ namespace LbpArchiveToolkit.Rendering
                 AnyReceivesShadows(_polaroidDraws) ||
                 AnyReceivesShadows(_badgeDraws);
 
-            if (_softbodyBindings.Count > 0 || _skelAnimBindings.Count > 0 || _spriteLightBindings.Count > 0)
-            {
-                HasActiveAnimations = true;
-                return;
-            }
-
             static bool AnyAnimated(List<DrawItem> draws)
             {
                 foreach (var item in draws)
@@ -640,7 +646,16 @@ namespace LbpArchiveToolkit.Rendering
                 return false;
             }
 
+            _backdropHasAnyAnimation =
+                _skelAnimBindings.Count > 0 ||
+                _spriteLightBindings.Count > 0 ||
+                AnyAnimated(_backdropDraws);
+            _backdropBlurCacheValid = false;
+
             HasActiveAnimations =
+                _softbodyBindings.Count > 0 ||
+                _skelAnimBindings.Count > 0 ||
+                _spriteLightBindings.Count > 0 ||
                 AnyAnimated(_globeDraws) ||
                 AnyAnimated(_moonDraws) ||
                 AnyAnimated(_moonDecorDraws) ||
@@ -1073,7 +1088,32 @@ namespace LbpArchiveToolkit.Rendering
 
             _backdropWidth = bw;
             _backdropHeight = bh;
+            _backdropBlurCacheValid = false;
             return true;
+        }
+
+        private void EnsureStaticShadowTarget()
+        {
+            if (_staticShadowTex != null && _staticShadowDsv != null)
+                return;
+
+            _staticShadowTex = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = ShadowMapSize,
+                Height = ShadowMapSize,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.R32_Typeless,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.DepthStencil
+            });
+            _staticShadowDsv = _device.CreateDepthStencilView(_staticShadowTex, new DepthStencilViewDescription
+            {
+                Format = Format.D32_Float,
+                ViewDimension = DepthStencilViewDimension.Texture2D,
+                Texture2D = new Texture2DDepthStencilView { MipSlice = 0 }
+            });
         }
 
         private void EnsureRefractTarget()
@@ -1150,6 +1190,7 @@ namespace LbpArchiveToolkit.Rendering
             _backdropColorTex?.Dispose(); _backdropColorTex = null;
             _backdropWidth = 0;
             _backdropHeight = 0;
+            _backdropBlurCacheValid = false;
 
             _refractSrv?.Dispose(); _refractSrv = null;
             _refractColorTex?.Dispose(); _refractColorTex = null;
@@ -1180,9 +1221,9 @@ namespace LbpArchiveToolkit.Rendering
                 return new Vector3(0.08f * k, 0.16f * k, 0.65f * k);
             }
 
-            // Smooth HSV sweep from blue (225°) -> cyan -> green -> yellow -> orange -> teal (175°).
+            // Smooth HSV sweep from blue (225°) -> purple -> magenta -> red -> orange -> yellow -> green -> teal (175°).
             float u = (t - 0.22f) / 0.78f;
-            float hueDeg = (225f - u * 215f + 360f) % 360f;
+            float hueDeg = (225f + u * 310f) % 360f;
             float c = 0.85f;
             float h = hueDeg / 60f;
             float x = c * (1f - MathF.Abs(h % 2f - 1f));
@@ -1218,6 +1259,8 @@ namespace LbpArchiveToolkit.Rendering
                 _globalDarknessFactor = 0f;
                 _atmoColor = new Vector3(0.36f, 0.74f, 1.0f);
                 _shadowMapDirty = true;
+                _staticShadowDirty = true;
+                _backdropBlurCacheValid = false;
                 return;
             }
 
@@ -1295,6 +1338,8 @@ namespace LbpArchiveToolkit.Rendering
             var atmoFogRgb = new Vector3(Math.Clamp(fogRgb.X, 0f, 1f), Math.Clamp(fogRgb.Y, 0f, 1f), Math.Clamp(fogRgb.Z, 0f, 1f));
             _atmoColor = Vector3.Lerp(defaultAtmo, atmoFogRgb, 0.55f);
             _shadowMapDirty = true;
+            _staticShadowDirty = true;
+            _backdropBlurCacheValid = false;
         }
 
         // LBP Earth radius is ~1650 world units; map raw LevelSettings fog distances into scene units
@@ -2007,11 +2052,22 @@ namespace LbpArchiveToolkit.Rendering
 
                     if (compiledTargets.Count > 0)
                     {
+                        var preSkin = new Matrix4x4[bones.Length];
+                        var preInvSkin = new Matrix4x4[bones.Length];
+                        for (int bi = 0; bi < bones.Length; bi++)
+                        {
+                            preSkin[bi] = ToMat4(bones[bi].SkinPoseMatrix);
+                            preInvSkin[bi] = ToMat4(bones[bi].InvSkinPoseMatrix);
+                        }
                         _skelAnimBindings.Add(new SkelAnimBinding
                         {
                             AnimInfo = asset.Animation,
                             Bones = bones,
                             SkinMatrices = new Matrix4x4[bones.Length],
+                            PrecomputedSkinPoses = preSkin,
+                            PrecomputedInvSkinPoses = preInvSkin,
+                            ScratchGlobals = new Matrix4x4[bones.Length],
+                            ScratchComputed = new bool[bones.Length],
                             Targets = compiledTargets
                         });
                     }
@@ -2703,17 +2759,20 @@ namespace LbpArchiveToolkit.Rendering
             }
 
             // Pass 0: Directional shadow map (globe + shadow-casting decorations).
-            // Cached across frames when camera/sun direction, globe/decor geometry, and softbodies are unchanged.
+            // Static casters are cached separately so a swaying softbody decoration only copies the
+            // cached static depth buffer and re-rasterizes dynamic casters instead of the entire globe.
             bool hasShadowMap = _globeDraws.Count > 0 && _anyShadowReceivers;
             Matrix4x4 shadowViewProj = _lastShadowViewProj;
-            bool needShadowRedraw = hasShadowMap && (
+            bool hasDynamicCasters = _softbodyBindings.Count > 0;
+            bool needStaticShadow = hasShadowMap && (
+                _staticShadowDirty ||
                 _shadowMapDirty ||
                 !_lastHasShadowMap ||
-                softbodyUpdated ||
                 _lastShadowGlobeRadius != _globeRadius ||
                 Vector3.DistanceSquared(sunWorld, _lastShadowSunWorld) > 1e-8f);
+            bool needDynamicOnly = hasShadowMap && !needStaticShadow && hasDynamicCasters && softbodyUpdated;
 
-            if (needShadowRedraw)
+            if (needStaticShadow || needDynamicOnly)
             {
                 var lightUp = MathF.Abs(sunWorld.Y) > 0.9f ? Vector3.UnitZ : Vector3.UnitY;
                 var lightView = Matrix4x4.CreateLookAt(sunWorld * 8.0f, Vector3.Zero, lightUp);
@@ -2722,9 +2781,7 @@ namespace LbpArchiveToolkit.Rendering
                 shadowViewProj = lightView * lightProj;
 
                 _context.PSSetShaderResource(12, null!);
-                _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), _shadowDsv);
                 _context.RSSetViewport(0, 0, ShadowMapSize, ShadowMapSize);
-                _context.ClearDepthStencilView(_shadowDsv, DepthStencilClearFlags.Depth, 1.0f, 0);
                 _context.RSSetState(_rsShadow);
                 _context.OMSetDepthStencilState(_dsOpaque);
                 _context.IASetInputLayout(_shadowLayout);
@@ -2733,14 +2790,41 @@ namespace LbpArchiveToolkit.Rendering
                 _context.PSSetShader(null!);
                 _context.VSSetConstantBuffer(0, _shadowCb);
 
-                DrawShadowList(_globeDraws, shadowViewProj);
-                DrawShadowList(_decorDraws, shadowViewProj);
+                if (needStaticShadow)
+                {
+                    if (hasDynamicCasters)
+                    {
+                        EnsureStaticShadowTarget();
+                        _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), _staticShadowDsv!);
+                        _context.ClearDepthStencilView(_staticShadowDsv!, DepthStencilClearFlags.Depth, 1.0f, 0);
+                        DrawShadowList(_globeDraws, shadowViewProj);
+                        DrawShadowList(_decorDraws, shadowViewProj, dynamicFilter: false);
+
+                        _context.CopyResource(_shadowTex, _staticShadowTex!);
+                        _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), _shadowDsv);
+                        DrawShadowList(_decorDraws, shadowViewProj, dynamicFilter: true);
+                    }
+                    else
+                    {
+                        _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), _shadowDsv);
+                        _context.ClearDepthStencilView(_shadowDsv, DepthStencilClearFlags.Depth, 1.0f, 0);
+                        DrawShadowList(_globeDraws, shadowViewProj);
+                        DrawShadowList(_decorDraws, shadowViewProj);
+                    }
+                }
+                else
+                {
+                    _context.CopyResource(_shadowTex, _staticShadowTex!);
+                    _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), _shadowDsv);
+                    DrawShadowList(_decorDraws, shadowViewProj, dynamicFilter: true);
+                }
 
                 _lastShadowViewProj = shadowViewProj;
                 _lastShadowSunWorld = sunWorld;
                 _lastShadowGlobeRadius = _globeRadius;
                 _lastHasShadowMap = true;
                 _shadowMapDirty = false;
+                _staticShadowDirty = false;
             }
             else if (!hasShadowMap)
             {
@@ -2814,60 +2898,84 @@ namespace LbpArchiveToolkit.Rendering
             _boundSrvs[12] = shadowSrv;
 
             // Optional half-res blurred backdrop pass (matching real-game Pod Depth of Field).
+            // Cached across frames whenever camera, lighting, viewport size, and backdrop animations are unchanged.
             bool hasBackdrop = _backdropOpaqueDraws.Count > 0 || _backdropOpaqueGlassDraws.Count > 0 || _backdropTransparentDraws.Count > 0;
             if (hasBackdrop && EnsureBackdropTargets())
             {
-                _context.OMSetRenderTargets(_backdropRtv!, _backdropDsv);
-                _context.RSSetViewport(0, 0, _backdropWidth, _backdropHeight);
-                _context.ClearRenderTargetView(_backdropRtv!, new Color4(0f, 0f, 0f, 0f));
-                _context.ClearDepthStencilView(_backdropDsv!, DepthStencilClearFlags.Depth, 1.0f, 0);
+                bool needBackdropRender =
+                    !_backdropBlurCacheValid ||
+                    _backdropHasAnyAnimation ||
+                    _lastBackdropViewProj != viewProj ||
+                    _lastBackdropBasis != _cameraLockedBasis;
 
-                if (_backdropOpaqueDraws.Count > 0)
+                if (needBackdropRender)
                 {
-                    _context.OMSetDepthStencilState(_dsOpaque);
+                    _context.OMSetRenderTargets(_backdropRtv!, _backdropDsv);
+                    _context.RSSetViewport(0, 0, _backdropWidth, _backdropHeight);
+                    _context.ClearRenderTargetView(_backdropRtv!, new Color4(0f, 0f, 0f, 0f));
+                    _context.ClearDepthStencilView(_backdropDsv!, DepthStencilClearFlags.Depth, 1.0f, 0);
+
+                    if (_backdropOpaqueDraws.Count > 0)
+                    {
+                        _context.OMSetDepthStencilState(_dsOpaque);
+                        _context.OMSetBlendState(_blendAlpha);
+                        DrawBucket(_backdropOpaqueDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                    }
+                    if (_backdropOpaqueGlassDraws.Count > 0)
+                    {
+                        _context.OMSetDepthStencilState(_dsOpaque);
+                        _context.OMSetBlendState(_blendAlpha);
+                        DrawBucket(_backdropOpaqueGlassDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                    }
+                    if (_backdropTransparentDraws.Count > 0)
+                    {
+                        _context.OMSetDepthStencilState(_dsReadOnly);
+                        DrawBucket(_backdropTransparentDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: false);
+                    }
+
+                    // 2-pass separable 9-tap Gaussian blur (H -> V) at half-res.
+                    _context.OMSetDepthStencilState(_dsDisabled);
                     _context.OMSetBlendState(_blendAlpha);
-                    DrawBucket(_backdropOpaqueDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                    _context.RSSetState(_rsNoCull);
+                    _context.IASetInputLayout(null!);
+                    _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                    _context.VSSetShader(_blurVs);
+                    _context.PSSetShader(_blurPs);
+                    _context.PSSetConstantBuffer(0, _blurCb);
+                    _context.PSSetSampler(0, _samplerClamp);
+
+                    float blurStepX = 2.0f / Math.Max(1, _backdropWidth);
+                    float blurStepY = 2.0f / Math.Max(1, _backdropHeight);
+                    var hStep = new Vector4(blurStepX, 0f, 0f, 0f);
+                    WriteConstantBuffer(_blurCb, ref hStep);
+                    _context.OMSetRenderTargets(_backdropBlurTempRtv!, null!);
+                    _context.ClearRenderTargetView(_backdropBlurTempRtv!, new Color4(0f, 0f, 0f, 0f));
+                    _context.PSSetShaderResource(0, _backdropSrv!);
+                    _context.Draw(3, 0);
+                    _context.PSSetShaderResource(0, null!);
+
+                    var vStep = new Vector4(0f, blurStepY, 0f, 0f);
+                    WriteConstantBuffer(_blurCb, ref vStep);
+                    _context.OMSetRenderTargets(_backdropBlurRtv!, null!);
+                    _context.ClearRenderTargetView(_backdropBlurRtv!, new Color4(0f, 0f, 0f, 0f));
+                    _context.PSSetShaderResource(0, _backdropBlurTempSrv!);
+                    _context.Draw(3, 0);
+                    _context.PSSetShaderResource(0, null!);
+
+                    _lastBackdropViewProj = viewProj;
+                    _lastBackdropBasis = _cameraLockedBasis;
+                    _backdropBlurCacheValid = true;
                 }
-                if (_backdropOpaqueGlassDraws.Count > 0)
+                else
                 {
-                    _context.OMSetDepthStencilState(_dsOpaque);
+                    _context.OMSetDepthStencilState(_dsDisabled);
                     _context.OMSetBlendState(_blendAlpha);
-                    DrawBucket(_backdropOpaqueGlassDraws, _cameraLockedBasis, timeSeconds, transparentPass: false, refractBound: false);
+                    _context.RSSetState(_rsNoCull);
+                    _context.IASetInputLayout(null!);
+                    _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                    _context.VSSetShader(_blurVs);
+                    _context.PSSetSampler(0, _samplerClamp);
                 }
-                if (_backdropTransparentDraws.Count > 0)
-                {
-                    _context.OMSetDepthStencilState(_dsReadOnly);
-                    DrawBucket(_backdropTransparentDraws, _cameraLockedBasis, timeSeconds, transparentPass: true, refractBound: false);
-                }
-
-                // 2-pass separable 9-tap Gaussian blur (H -> V) at half-res.
-                _context.OMSetDepthStencilState(_dsDisabled);
-                _context.OMSetBlendState(_blendAlpha);
-                _context.RSSetState(_rsNoCull);
-                _context.IASetInputLayout(null!);
-                _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-                _context.VSSetShader(_blurVs);
-                _context.PSSetShader(_blurPs);
-                _context.PSSetConstantBuffer(0, _blurCb);
-                _context.PSSetSampler(0, _samplerClamp);
-
-                float blurStepX = 2.0f / Math.Max(1, _backdropWidth);
-                float blurStepY = 2.0f / Math.Max(1, _backdropHeight);
-                var hStep = new Vector4(blurStepX, 0f, 0f, 0f);
-                WriteConstantBuffer(_blurCb, ref hStep);
-                _context.OMSetRenderTargets(_backdropBlurTempRtv!, null!);
-                _context.ClearRenderTargetView(_backdropBlurTempRtv!, new Color4(0f, 0f, 0f, 0f));
-                _context.PSSetShaderResource(0, _backdropSrv!);
-                _context.Draw(3, 0);
-                _context.PSSetShaderResource(0, null!);
-
-                var vStep = new Vector4(0f, blurStepY, 0f, 0f);
-                WriteConstantBuffer(_blurCb, ref vStep);
-                _context.OMSetRenderTargets(_backdropBlurRtv!, null!);
-                _context.ClearRenderTargetView(_backdropBlurRtv!, new Color4(0f, 0f, 0f, 0f));
-                _context.PSSetShaderResource(0, _backdropBlurTempSrv!);
-                _context.Draw(3, 0);
-                _context.PSSetShaderResource(0, null!);
 
                 // Composite blurred backdrop behind the razor-sharp foreground scene.
                 _context.OMSetRenderTargets(_rtv, _dsv);
@@ -3098,6 +3206,10 @@ namespace LbpArchiveToolkit.Rendering
                         binding.Bones,
                         skinMatrices,
                         timeSeconds,
+                        binding.PrecomputedSkinPoses,
+                        binding.PrecomputedInvSkinPoses,
+                        binding.ScratchGlobals,
+                        binding.ScratchComputed,
                         info.AnimPos,
                         info.AnimSpeed,
                         info.AnimLoop,
@@ -3214,12 +3326,14 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        private void DrawShadowList(List<DrawItem> items, Matrix4x4 shadowViewProj)
+        private void DrawShadowList(List<DrawItem> items, Matrix4x4 shadowViewProj, bool? dynamicFilter = null)
         {
             uint stride = (uint)Marshal.SizeOf<Vertex>();
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
+                if (dynamicFilter.HasValue && item.Mesh.IsDynamic != dynamicFilter.Value)
+                    continue;
                 // Skip explicit ShadowType.NEVER (1), hasShadow == false, ShadowCastMode.OFF (0), and additive/transparent rays.
                 if (!item.HasShadow || item.CastShadows == 1 || item.MaterialShadowCastMode == 0 || item.IsAdditive || item.IsTransparent)
                     continue;
@@ -3807,6 +3921,7 @@ namespace LbpArchiveToolkit.Rendering
                 }
                 _texRefCounts.Remove(tex);
                 _sharedTexCache.Remove(entry.Key);
+                _seamCache.Remove(entry.Key);
             }
             tex.Dispose();
         }
@@ -3918,16 +4033,61 @@ namespace LbpArchiveToolkit.Rendering
                     if (checkSeamlessTiling && md?.HasDualUvDiffuseMultiply != true && (addrU == TextureAddressMode.Wrap || addrV == TextureAddressMode.Wrap)
                         && dt.Width > 0 && dt.Height > 0)
                     {
-                        var seamCheckImg = dt.IsCompressed ? PlanetTextureCompositor.EnsureBgra(dt) : dt;
-                        if (seamCheckImg.HasValue && seamCheckImg.Value.BgraPixels != null &&
-                            seamCheckImg.Value.BgraPixels.Length >= seamCheckImg.Value.Width * seamCheckImg.Value.Height * 4)
+                        bool checkU = addrU == TextureAddressMode.Wrap;
+                        bool checkV = addrV == TextureAddressMode.Wrap;
+                        var seamKey = dt.Compressed != null
+                            ? new TextureCacheKey(dt.Compressed.Data, dt.Width, dt.Height, dt.Compressed.Format)
+                            : new TextureCacheKey(dt.BgraPixels!, dt.Width, dt.Height);
+
+                        if (_seamCache.TryGetValue(seamKey, out byte cachedMask))
                         {
-                            useSeamless = HasHardTileSeam(
-                                seamCheckImg.Value.BgraPixels,
-                                seamCheckImg.Value.Width,
-                                seamCheckImg.Value.Height,
-                                addrU == TextureAddressMode.Wrap,
-                                addrV == TextureAddressMode.Wrap);
+                            bool needU = checkU && (cachedMask & 1) == 0;
+                            bool needV = checkV && (cachedMask & 4) == 0;
+                            if (!needU && !needV)
+                            {
+                                useSeamless = (checkU && (cachedMask & 2) != 0) || (checkV && (cachedMask & 8) != 0);
+                            }
+                            else
+                            {
+                                var seamCheckImg = dt.IsCompressed ? PlanetTextureCompositor.EnsureBgra(dt) : dt;
+                                if (seamCheckImg.HasValue && seamCheckImg.Value.BgraPixels != null &&
+                                    seamCheckImg.Value.BgraPixels.Length >= seamCheckImg.Value.Width * seamCheckImg.Value.Height * 4)
+                                {
+                                    if (needU)
+                                    {
+                                        bool sU = HasHardTileSeam(seamCheckImg.Value.BgraPixels, seamCheckImg.Value.Width, seamCheckImg.Value.Height, true, false);
+                                        cachedMask = (byte)((cachedMask | 1) | (sU ? 2 : 0));
+                                    }
+                                    if (needV)
+                                    {
+                                        bool sV = HasHardTileSeam(seamCheckImg.Value.BgraPixels, seamCheckImg.Value.Width, seamCheckImg.Value.Height, false, true);
+                                        cachedMask = (byte)((cachedMask | 4) | (sV ? 8 : 0));
+                                    }
+                                    _seamCache[seamKey] = cachedMask;
+                                }
+                                useSeamless = (checkU && (cachedMask & 2) != 0) || (checkV && (cachedMask & 8) != 0);
+                            }
+                        }
+                        else
+                        {
+                            byte mask = 0;
+                            var seamCheckImg = dt.IsCompressed ? PlanetTextureCompositor.EnsureBgra(dt) : dt;
+                            if (seamCheckImg.HasValue && seamCheckImg.Value.BgraPixels != null &&
+                                seamCheckImg.Value.BgraPixels.Length >= seamCheckImg.Value.Width * seamCheckImg.Value.Height * 4)
+                            {
+                                if (checkU)
+                                {
+                                    bool sU = HasHardTileSeam(seamCheckImg.Value.BgraPixels, seamCheckImg.Value.Width, seamCheckImg.Value.Height, true, false);
+                                    mask = (byte)((mask | 1) | (sU ? 2 : 0));
+                                }
+                                if (checkV)
+                                {
+                                    bool sV = HasHardTileSeam(seamCheckImg.Value.BgraPixels, seamCheckImg.Value.Width, seamCheckImg.Value.Height, false, true);
+                                    mask = (byte)((mask | 4) | (sV ? 8 : 0));
+                                }
+                                _seamCache[seamKey] = mask;
+                            }
+                            useSeamless = (checkU && (mask & 2) != 0) || (checkV && (mask & 8) != 0);
                         }
                     }
                     diffTex = GetOrCreateTextureFromBgra(dt, ownedTextures, groupTexSet);
@@ -4720,6 +4880,8 @@ namespace LbpArchiveToolkit.Rendering
 
             _rsShadow.Dispose();
             _samplerShadow.Dispose();
+            _staticShadowDsv?.Dispose(); _staticShadowDsv = null;
+            _staticShadowTex?.Dispose(); _staticShadowTex = null;
             _shadowSrv.Dispose();
             _shadowDsv.Dispose();
             _shadowTex.Dispose();

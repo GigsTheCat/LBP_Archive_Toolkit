@@ -1701,6 +1701,10 @@ namespace LbpArchiveToolkit.ViewModels
                     var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
                         key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo, preBakeDiffuse: false).ConfigureAwait(false);
                     assetCache[key] = asset;
+                    if (asset == null && !token.IsCancellationRequested && !_isCleanedUp)
+                    {
+                        await DiagnoseMissingDecorationMeshAsync(key, preferredGame, isMoon, token).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
@@ -1774,6 +1778,77 @@ namespace LbpArchiveToolkit.ViewModels
                     ? $"{current} · {_decorStatusNote}"
                     : _decorStatusNote;
             }).ConfigureAwait(false);
+        }
+
+        private async Task DiagnoseMissingDecorationMeshAsync(string meshKey, int preferredGame, bool isMoon, CancellationToken token)
+        {
+            string scope = isMoon ? "Moon" : "Earth";
+            string ctx = $"EarthViewerViewModel.MissingDecor({scope} {_creatorHandle} {meshKey})";
+            try
+            {
+                byte[]? meshBytes = await Services.AssetDownloader.FetchResourceBytesAsync(
+                    meshKey, _viewService.HttpClient, preferredGame, maxBytes: 12 * 1024 * 1024, token).ConfigureAwait(false);
+                if (meshBytes == null || meshBytes.Length == 0)
+                {
+                    string detail = meshKey.Length <= 8
+                        ? Services.GameDataService.DiagnoseGuidLookup(meshKey, preferredGame)
+                        : $"SHA-1 fetch returned null (server={ConfigManager.DownloadServer}).";
+                    LogManager.LogInfo(ctx, $"Fetch failed (preferredGame={preferredGame}): {detail}");
+                    return;
+                }
+
+                var container = LbpResourceContainer.TryParse(meshBytes);
+                if (container == null)
+                {
+                    int headLen = Math.Min(8, meshBytes.Length);
+                    string hex = Convert.ToHexString(meshBytes, 0, headLen);
+                    string ascii = new string(meshBytes.Take(headLen).Select(b => b is >= 32 and <= 126 ? (char)b : '.').ToArray());
+                    LogManager.LogInfo(ctx, $"Container parse failed: {meshBytes.Length}B, head=0x{hex} ('{ascii}').");
+                    return;
+                }
+
+                var meshData = LbpMeshData.TryParse(container);
+                if (meshData == null)
+                {
+                    string hdr = string.Empty;
+                    if (container.Data.Length >= 28)
+                    {
+                        int nv = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(container.Data.AsSpan(0, 4));
+                        int ni = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(container.Data.AsSpan(4, 4));
+                        int sc = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(container.Data.AsSpan(16, 4));
+                        int ac = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(container.Data.AsSpan(20, 4));
+                        int mc = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(container.Data.AsSpan(24, 4));
+                        hdr = $" nv={nv} ni={ni} streams={sc} attrs={ac} morphs={mc}";
+                    }
+                    LogManager.LogInfo(ctx,
+                        $"Mesh parse failed: magic='{container.ResourceMagic}{(char)container.Method}' rev=0x{container.RevisionHead:X} ver=0x{container.Version:X} sub=0x{(container.RevisionHead >> 16):X} payload={container.Data.Length}B raw={meshBytes.Length}B{hdr}");
+                    return;
+                }
+
+                if (meshData.Primitives.Count == 0)
+                {
+                    LogManager.LogInfo(ctx,
+                        $"Mesh parsed with 0 primitives: magic='{container.ResourceMagic}{(char)container.Method}' rev=0x{container.RevisionHead:X} nv={meshData.NumVerts} ni={meshData.NumIndices} primType={meshData.PrimitiveType}.");
+                    return;
+                }
+
+                int built = 0;
+                foreach (var prim in meshData.Primitives)
+                {
+                    if (meshData.BuildRawGeometry(prim, uvChannel: 0, includeSourceIndices: false) != null)
+                        built++;
+                }
+
+                string primSummary = string.Join(", ", meshData.Primitives.Take(6).Select(p =>
+                    $"[first={p.FirstIndex},count={p.NumIndices},reg=0x{p.Region:X}]"));
+                LogManager.LogInfo(ctx,
+                    $"Mesh built {built}/{meshData.Primitives.Count} primitives: rev=0x{container.RevisionHead:X} nv={meshData.NumVerts} rawIdx={meshData.RawIndices.Length} primType={meshData.PrimitiveType} prims={primSummary}");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogManager.Log(ctx, ex);
+            }
         }
 
         private async Task<byte[]?> FetchPlanetRawBytesAsync(string planetRef)

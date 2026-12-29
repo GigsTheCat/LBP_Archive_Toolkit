@@ -183,6 +183,51 @@ namespace LbpArchiveToolkit.Services
         }
 
         /// <summary>
+        /// Returns a concise per-game lookup diagnostic explaining why a GUID asset failed to extract.
+        /// </summary>
+        internal static string DiagnoseGuidLookup(string? guidHex, int preferredGame = 0)
+        {
+            if (!IsConfigured)
+                return "GameDataService is not configured.";
+            if (!TryParseGuid(guidHex, out uint guid))
+                return $"Invalid GUID '{guidHex}'.";
+
+            LoadedIndexes indexes = GetOrBuildIndexes();
+            if (!indexes.HasAnyData)
+                return "No indexed game archives loaded.";
+
+            var parts = new List<string>(3);
+            foreach (int gameVer in GetSearchOrder(preferredGame))
+            {
+                if (!indexes.ByGame.TryGetValue(gameVer, out var index))
+                {
+                    parts.Add($"LBP{gameVer}=not-indexed");
+                    continue;
+                }
+
+                if (!index.GuidToSha1.TryGetValue(guid, out var sha1))
+                {
+                    parts.Add($"LBP{gameVer}=not-in-map");
+                    continue;
+                }
+
+                if (!index.Assets.TryGetValue(sha1, out var entry))
+                {
+                    parts.Add($"LBP{gameVer}=in-map(sha1={sha1},missing-from-farc)");
+                    continue;
+                }
+
+                string farcName = Path.GetFileName(entry.Archive.ArchivePath);
+                byte[]? data = entry.Archive.TryExtract(entry.Location);
+                parts.Add(data == null || data.Length == 0
+                    ? $"LBP{gameVer}=in-farc({farcName},sha1={sha1},extract-failed)"
+                    : $"LBP{gameVer}=extracted({farcName},sha1={sha1},{data.Length}B)");
+            }
+
+            return string.Join(" | ", parts);
+        }
+
+        /// <summary>
         /// Returns a short human-readable summary of how many GUIDs/archives are currently indexed.
         /// </summary>
         public static string GetStatusSummary(bool forceReload = false)

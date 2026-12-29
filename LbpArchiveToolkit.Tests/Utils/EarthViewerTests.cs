@@ -2211,6 +2211,30 @@ public sealed class EarthViewerTests : IDisposable
         Assert.Single(apple!.Moon!.Decorations);
     }
 
+    [Fact]
+    public void LbpResourceContainer_LeerdammerBranch_RoundTripsCompressionFlags()
+    {
+        byte[] payload = [0x00, 0x00, 0x00, 0x03, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        byte[] raw = LbpResourceContainer.BuildBinaryContainer(
+            magic: "MSH",
+            revisionHead: 0x272,
+            branchId: 0x4C44, // "LD" (Leerdammer)
+            branchRev: 0x0013,
+            compressionFlags: 0x07,
+            payload: payload,
+            compress: true);
+
+        var parsed = LbpResourceContainer.TryParse(raw);
+        Assert.NotNull(parsed);
+        Assert.Equal("MSH", parsed!.ResourceMagic);
+        Assert.Equal(0x272, parsed.RevisionHead);
+        Assert.Equal((short)0x4C44, parsed.BranchId);
+        Assert.Equal((short)0x0013, parsed.BranchRevision);
+        Assert.Equal((byte)0x07, parsed.CompressionFlags);
+        Assert.True(parsed.IsCompressed);
+        Assert.Equal(payload, parsed.Data);
+    }
+
     private static string? FindSamplePlanetsDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

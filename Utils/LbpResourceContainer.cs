@@ -207,7 +207,7 @@ namespace LbpArchiveToolkit.Utils
                             pos += 4;
                         }
 
-                        bool isLeerdammerComp = head == 0x4C440272 && branchId == 0x4C44 && branchRev >= 2;
+                        bool isLeerdammerComp = head == 0x272 && branchId == 0x4C44 && branchRev >= 2;
                         if (head >= 0x297 || isLeerdammerComp)
                         {
                             if (pos + 1 > len) return false;
@@ -495,7 +495,7 @@ namespace LbpArchiveToolkit.Utils
                     BinaryPrimitives.WriteInt16BigEndian(u16, branchRev);
                     outMs.Write(u16);
                 }
-                bool isLeerdammerComp = revisionHead == 0x4C440272 && branchId == 0x4C44 && branchRev >= 2;
+                bool isLeerdammerComp = revisionHead == 0x272 && branchId == 0x4C44 && branchRev >= 2;
                 if (revisionHead >= 0x297 || isLeerdammerComp)
                     outMs.WriteByte(compressionFlags);
                 outMs.WriteByte(compress && payload.Length > 0 ? (byte)1 : (byte)0);

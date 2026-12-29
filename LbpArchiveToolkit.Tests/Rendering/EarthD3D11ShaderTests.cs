@@ -2577,6 +2577,14 @@ public sealed class EarthD3D11ShaderTests
         Assert.InRange(black.Y, 0f, 0.01f);
         Assert.InRange(black.Z, 0f, 0.01f);
 
+        var blueshox = EarthD3D11Renderer.EvaluateGlobalFogTintColor(0.625f);
+        Assert.True(blueshox.X > blueshox.Y && blueshox.Y > blueshox.Z,
+            $"Expected warm yellow/amber fog tint at 0.625, got ({blueshox.X:F3},{blueshox.Y:F3},{blueshox.Z:F3}).");
+
+        var teal = EarthD3D11Renderer.EvaluateGlobalFogTintColor(1.0f);
+        Assert.True(teal.Y > teal.X && teal.Z > teal.X,
+            $"Expected teal fog tint at 1.0, got ({teal.X:F3},{teal.Y:F3},{teal.Z:F3}).");
+
         foreach (float t in new[] { 0.25f, 0.45f, 0.65f, 0.85f, 1.0f })
         {
             var c = EarthD3D11Renderer.EvaluateGlobalFogTintColor(t);
@@ -2783,5 +2791,58 @@ public sealed class EarthD3D11ShaderTests
         var roundTripped = raw.ToWpfMesh();
         Assert.Equal(wpf.Positions.Count, roundTripped.Positions.Count);
         Assert.Equal(wpf.TriangleIndices.Count, roundTripped.TriangleIndices.Count);
+    }
+
+    [Fact]
+    public void LbpAnimationData_ZeroAllocEvaluateSkinMatrices_MatchesDefaultOverload()
+    {
+        var bones = new[]
+        {
+            new LbpMeshBone("root", -1, Matrix3D.Identity, Matrix3D.Identity, 111),
+            new LbpMeshBone("child", 0, new Matrix3D(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,2,0,1), new Matrix3D(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-2,0,1), 222)
+        };
+        var anim = new LbpAnimationData
+        {
+            Bones = [new LbpAnimBone(111, -1, 1, -1), new LbpAnimBone(222, 0, -1, -1)],
+            NumFrames = 2,
+            Fps = 24,
+            RotBonesAnimated = [1],
+            PosBonesAnimated = [1],
+            ScaledBonesAnimated = [],
+            PackedRotation =
+            [
+                new System.Numerics.Vector4(0, 0, 0, 1),
+                new System.Numerics.Vector4(0, 0, 0, 1),
+                new System.Numerics.Vector4(0, 0, 0.70710677f, 0.70710677f)
+            ],
+            PackedPosition =
+            [
+                System.Numerics.Vector4.Zero,
+                new System.Numerics.Vector4(0, 2, 0, 1),
+                new System.Numerics.Vector4(1, 3, 0, 1)
+            ],
+            PackedScale =
+            [
+                System.Numerics.Vector4.One,
+                System.Numerics.Vector4.One
+            ]
+        };
+
+        var expected = new System.Numerics.Matrix4x4[2];
+        var actual = new System.Numerics.Matrix4x4[2];
+        var preSkin = new[] { System.Numerics.Matrix4x4.Identity, System.Numerics.Matrix4x4.CreateTranslation(0, 2, 0) };
+        var preInv = new[] { System.Numerics.Matrix4x4.Identity, System.Numerics.Matrix4x4.CreateTranslation(0, -2, 0) };
+        var scratchG = new System.Numerics.Matrix4x4[2];
+        var scratchC = new bool[2];
+
+        Assert.True(anim.EvaluateSkinMatrices(bones, expected, 0.02));
+        Assert.True(anim.EvaluateSkinMatrices(bones, actual, 0.02, preSkin, preInv, scratchG, scratchC));
+        Assert.Equal(expected[0], actual[0]);
+        Assert.Equal(expected[1], actual[1]);
+
+        // Second call reusing the exact same scratch buffers produces identical results.
+        Assert.True(anim.EvaluateSkinMatrices(bones, actual, 0.02, preSkin, preInv, scratchG, scratchC));
+        Assert.Equal(expected[0], actual[0]);
+        Assert.Equal(expected[1], actual[1]);
     }
 }

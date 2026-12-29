@@ -116,6 +116,16 @@ public static class LogManager
         catch { }
     }
 
+    public static void LogInfo(string context, string message)
+    {
+        try
+        {
+            string logMessage = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] INFO in {context}: {message}{Environment.NewLine}{Environment.NewLine}";
+            _processor.Value.Enqueue(logMessage);
+        }
+        catch { }
+    }
+
     /// <summary>
     /// Flushes and disposes the log processor so entries enqueued just before exit are not lost.
     /// </summary>
