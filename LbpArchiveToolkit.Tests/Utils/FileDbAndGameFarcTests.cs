@@ -484,4 +484,134 @@ public class FileDbAndGameFarcTests : IDisposable
             System.Buffers.ArrayPool<byte>.Shared.Return(ddsPixels!);
         }
     }
+
+    private static byte[] BuildCompressedDds(uint fourCc, int width, int height, int mipCount, byte[] payload, uint caps2 = 0)
+    {
+        byte[] dds = new byte[128 + payload.Length];
+        "DDS "u8.CopyTo(dds);
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(4, 4), 124);
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(12, 4), height);
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(16, 4), width);
+        BinaryPrimitives.WriteInt32LittleEndian(dds.AsSpan(28, 4), mipCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(80, 4), 0x4u); // DDPF_FOURCC
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(84, 4), fourCc);
+        BinaryPrimitives.WriteUInt32LittleEndian(dds.AsSpan(112, 4), caps2);
+        payload.CopyTo(dds, 128);
+        return dds;
+    }
+
+    [Fact]
+    public void TextureDecoder_TryDecodeToCompressed_Dxt1OpaqueAndTransparent_MatchesBgraRoundTrip()
+    {
+        const uint fourCcDxt1 = 0x31545844; // "DXT1"
+
+        // 8x8 with full mip chain (8x8=32B, 4x4=8B, 2x2=8B, 1x1=8B -> 56B total).
+        byte[] opaquePayload = new byte[56];
+        for (int i = 0; i < 4; i++)
+        {
+            int o = i * 8;
+            BinaryPrimitives.WriteUInt16LittleEndian(opaquePayload.AsSpan(o, 2), 0xF800); // c0 > c1 (4-color opaque)
+            BinaryPrimitives.WriteUInt16LittleEndian(opaquePayload.AsSpan(o + 2, 2), 0x001F);
+            BinaryPrimitives.WriteUInt32LittleEndian(opaquePayload.AsSpan(o + 4, 4), 0xFFFFFFFFu);
+        }
+
+        byte[] opaqueDds = BuildCompressedDds(fourCcDxt1, 8, 8, 4, opaquePayload);
+        Assert.True(TextureDecoder.TryDecodeToCompressed(opaqueDds, opaqueDds.Length, out var opaqueBc));
+        Assert.NotNull(opaqueBc);
+        Assert.Equal(CompressedTextureFormat.Bc1, opaqueBc!.Format);
+        Assert.Equal(4, opaqueBc.MipCount);
+        Assert.False(opaqueBc.HasMeaningfulAlpha);
+
+        var roundTrip = TextureDecoder.TryDecompressCompressedToBgra(opaqueBc);
+        var (expected, ew, eh) = TextureDecoder.DecodeToBgraRaw(opaqueDds, opaqueDds.Length, scaleAndCenter: false);
+        Assert.NotNull(roundTrip);
+        Assert.NotNull(expected);
+        try
+        {
+            Assert.Equal(ew, roundTrip!.Value.Width);
+            Assert.Equal(eh, roundTrip.Value.Height);
+            Assert.Equal(expected!.AsSpan(0, ew * eh * 4).ToArray(), roundTrip.Value.BgraPixels);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(expected!);
+        }
+
+        // Transparent DXT1 block (c0 <= c1 and index 3 present).
+        byte[] transPayload = new byte[56];
+        BinaryPrimitives.WriteUInt16LittleEndian(transPayload.AsSpan(0, 2), 0x001F);
+        BinaryPrimitives.WriteUInt16LittleEndian(transPayload.AsSpan(2, 2), 0xF800);
+        BinaryPrimitives.WriteUInt32LittleEndian(transPayload.AsSpan(4, 4), 0x00000003u); // pixel 0 has index 3 -> alpha 0
+        byte[] transDds = BuildCompressedDds(fourCcDxt1, 8, 8, 4, transPayload);
+        Assert.True(TextureDecoder.TryDecodeToCompressed(transDds, transDds.Length, out var transBc));
+        Assert.True(transBc!.HasMeaningfulAlpha);
+    }
+
+    [Fact]
+    public void TextureDecoder_TryDecodeToCompressed_Bc2AndBc3AlphaEdgeCases()
+    {
+        const uint fourCcDxt3 = 0x33545844; // "DXT3"
+        const uint fourCcDxt5 = 0x35545844; // "DXT5"
+
+        // BC2 opaque (all 0xFF nibbles) vs transparent (one 0xE nibble = 238 < 250).
+        byte[] bc2Opaque = new byte[16];
+        bc2Opaque.AsSpan(0, 8).Fill(0xFF);
+        Assert.False(TextureDecoder.HasMeaningfulAlphaInCompressedMip0(CompressedTextureFormat.Bc2, bc2Opaque));
+        bc2Opaque[0] = 0xFE;
+        Assert.True(TextureDecoder.HasMeaningfulAlphaInCompressedMip0(CompressedTextureFormat.Bc2, bc2Opaque));
+
+        // BC3 edge case: a0 == a1 == 255 with index 6 -> alpha 0!
+        byte[] bc3Edge = new byte[16];
+        bc3Edge[0] = 255;
+        bc3Edge[1] = 255;
+        bc3Edge[2] = 6; // pixel 0 index == 6 -> 0
+        byte[] bc3Dds = BuildCompressedDds(fourCcDxt5, 4, 4, 1, bc3Edge);
+        Assert.True(TextureDecoder.TryDecodeToCompressed(bc3Dds, bc3Dds.Length, out var bc3));
+        Assert.Equal(CompressedTextureFormat.Bc3, bc3!.Format);
+        Assert.True(bc3.HasMeaningfulAlpha);
+
+        // BC3 opaque (a0 > a1 and both 255).
+        byte[] bc3Opaque = new byte[16];
+        bc3Opaque[0] = 255;
+        bc3Opaque[1] = 250;
+        Assert.False(TextureDecoder.HasMeaningfulAlphaInCompressedMip0(CompressedTextureFormat.Bc3, bc3Opaque));
+
+        // Large single-mip DDS falls back to false so GPU GenerateMips runs instead.
+        byte[] largeSingleMip = BuildCompressedDds(fourCcDxt3, 64, 64, 1, new byte[16 * 16 * 16]);
+        Assert.False(TextureDecoder.TryDecodeToCompressed(largeSingleMip, largeSingleMip.Length, out _));
+
+        // Non-multiple-of-4 dimensions fall back to false.
+        byte[] oddDims = BuildCompressedDds(fourCcDxt3, 6, 6, 1, new byte[64]);
+        Assert.False(TextureDecoder.TryDecodeToCompressed(oddDims, oddDims.Length, out _));
+    }
+
+    [Fact]
+    public async Task GameFarcArchive_ConcurrentReadsAndDispose_Succeed()
+    {
+        byte[] p1 = Encoding.UTF8.GetBytes("concurrent-payload-alpha-123456");
+        byte[] p2 = Encoding.UTF8.GetBytes("concurrent-payload-beta-7890123456");
+        string path = Path.Combine(_tempDir, "concurrent.farc");
+        File.WriteAllBytes(path, BuildFarc(p1, p2));
+
+        using var archive = GameFarcArchive.TryOpen(path);
+        Assert.NotNull(archive);
+        var sha1 = new Sha1Digest(SHA1.HashData(p1));
+        var sha2 = new Sha1Digest(SHA1.HashData(p2));
+
+        var tasks = new Task[16];
+        for (int i = 0; i < tasks.Length; i++)
+        {
+            int idx = i;
+            tasks[i] = Task.Run(() =>
+            {
+                for (int j = 0; j < 20; j++)
+                {
+                    var expected = ((idx + j) & 1) == 0 ? p1 : p2;
+                    var hash = ((idx + j) & 1) == 0 ? sha1 : sha2;
+                    Assert.Equal(expected, archive!.TryExtract(hash));
+                }
+            });
+        }
+        await Task.WhenAll(tasks);
+    }
 }

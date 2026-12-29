@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Windows;
 using System.Windows.Media.Media3D;
 
@@ -246,6 +247,137 @@ namespace LbpArchiveToolkit.Utils
             if (uv1List != null)
                 uv1Uvs = [.. uv1List];
             return mesh;
+        }
+
+        /// <summary>
+        /// Direct raw-array primitive builder bypassing WPF <see cref="MeshGeometry3D"/> Freezable
+        /// collections and using an <c>int[]</c> vertex remap table instead of a dictionary.
+        /// </summary>
+        public LbpRawPrimitiveGeometry? BuildRawGeometry(StaticMeshPrimitiveInfo prim, bool useUv1 = false)
+        {
+            int start = Math.Clamp(prim.IndexStart, 0, RawIndices.Length);
+            int count = Math.Clamp(prim.NumIndices, 0, RawIndices.Length - start);
+            if (count < 3) return null;
+
+            bool hasUv1 = Uv1.Length == NumVerts;
+            bool hasTangents = Tangents.Length == NumVerts;
+            var uvSource = useUv1 && hasUv1 ? Uv1 : Uv0;
+
+            int[] remap = new int[NumVerts];
+            Array.Fill(remap, -1);
+
+            var verts = new List<LbpPackedVertex>();
+            var indices = new List<int>(count);
+            int validPackedCount = 0;
+
+            int MapVert(int srcIdx)
+            {
+                int dstIdx = remap[srcIdx];
+                if (dstIdx >= 0) return dstIdx;
+
+                dstIdx = verts.Count;
+                remap[srcIdx] = dstIdx;
+
+                var p = Positions[srcIdx];
+                var n = Normals[srcIdx];
+                var nVec = n.LengthSquared > 1e-10
+                    ? Vector3.Normalize(new Vector3((float)n.X, (float)n.Y, (float)n.Z))
+                    : Vector3.UnitY;
+
+                var tan = new Vector4(1, 0, 0, 1);
+                if (hasTangents)
+                {
+                    var pt = Tangents[srcIdx];
+                    if (pt.LengthSquared > 1e-8)
+                    {
+                        var tV = new Vector3((float)pt.X, (float)pt.Y, (float)pt.Z);
+                        tV -= nVec * Vector3.Dot(nVec, tV);
+                        if (tV.LengthSquared() > 1e-8f)
+                        {
+                            tan = new Vector4(Vector3.Normalize(tV), 1f);
+                            validPackedCount++;
+                        }
+                    }
+                }
+
+                var uv0 = uvSource[srcIdx];
+                var uv1 = hasUv1 ? Uv1[srcIdx] : uv0;
+                verts.Add(new LbpPackedVertex
+                {
+                    Position = new Vector3((float)p.X, (float)p.Y, (float)p.Z),
+                    Normal = nVec,
+                    Tangent = tan,
+                    Uv0 = new Vector2((float)uv0.X, (float)uv0.Y),
+                    UvDecal = new Vector2((float)uv1.X, (float)uv1.Y),
+                    Uv1 = new Vector2((float)uv1.X, (float)uv1.Y)
+                });
+                return dstIdx;
+            }
+
+            void EmitTri(int rawA, int rawB, int rawC)
+            {
+                int a = rawA + prim.VertexStart;
+                int b = rawB + prim.VertexStart;
+                int c = rawC + prim.VertexStart;
+                if (a == b || b == c || c == a) return;
+                if ((uint)a >= (uint)NumVerts || (uint)b >= (uint)NumVerts || (uint)c >= (uint)NumVerts) return;
+
+                indices.Add(MapVert(a));
+                indices.Add(MapVert(b));
+                indices.Add(MapVert(c));
+            }
+
+            if (prim.PrimitiveType == PrimitiveTriangleStrip)
+            {
+                int end = start + count;
+                int idx = start;
+                while (idx + 2 < end)
+                {
+                    ushort i0 = RawIndices[idx];
+                    ushort i1 = RawIndices[idx + 1];
+                    ushort i2 = RawIndices[idx + 2];
+                    if (i0 == 0xFFFF || i1 == 0xFFFF || i2 == 0xFFFF)
+                    {
+                        idx++;
+                        continue;
+                    }
+
+                    EmitTri(i0, i1, i2);
+                    idx += 3;
+
+                    int parity = 1;
+                    while (idx < end)
+                    {
+                        ushort next = RawIndices[idx];
+                        if (next == 0xFFFF)
+                        {
+                            idx++;
+                            break;
+                        }
+
+                        ushort p2 = RawIndices[idx - 2];
+                        ushort p1 = RawIndices[idx - 1];
+                        if ((parity & 1) != 0) EmitTri(p2, next, p1);
+                        else EmitTri(p2, p1, next);
+
+                        idx++;
+                        parity++;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i + 2 < count; i += 3)
+                    EmitTri(RawIndices[start + i], RawIndices[start + i + 1], RawIndices[start + i + 2]);
+            }
+
+            if (indices.Count < 3) return null;
+            return new LbpRawPrimitiveGeometry
+            {
+                Vertices = [.. verts],
+                Indices = [.. indices],
+                HasValidPackedTangents = hasTangents && validPackedCount >= verts.Count / 2
+            };
         }
 
         /// <summary>

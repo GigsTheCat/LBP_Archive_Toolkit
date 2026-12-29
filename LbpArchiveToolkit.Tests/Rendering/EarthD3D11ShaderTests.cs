@@ -2726,4 +2726,62 @@ public sealed class EarthD3D11ShaderTests
         Assert.True(heavy.FogNear < 6f);
         Assert.True(heavy.FogFar < 45f);
     }
+
+    [Fact]
+    public void DecalBakeHlsl_AllEntryPointsCompileCleanly()
+    {
+        byte[] vs = Compiler.Compile(EarthShaders.DecalBakeHlsl, "VS_Decal", "EarthDecal.hlsl", "vs_5_0").ToArray();
+        byte[] ps = Compiler.Compile(EarthShaders.DecalBakeHlsl, "PS_Decal", "EarthDecal.hlsl", "ps_5_0").ToArray();
+        byte[] resolve = Compiler.Compile(EarthShaders.DecalBakeHlsl, "PS_DecalResolve", "EarthDecal.hlsl", "ps_5_0").ToArray();
+        Assert.NotEmpty(vs);
+        Assert.NotEmpty(ps);
+        Assert.NotEmpty(resolve);
+    }
+
+    [Fact]
+    public void LbpMeshData_BuildRawGeometry_MatchesBuildWpfMeshWithTangents()
+    {
+        var mesh = new LbpMeshData
+        {
+            NumVerts = 3,
+            NumIndices = 3,
+            AttributeCount = 2,
+            PrimitiveType = LbpMeshData.PrimitiveTriangles,
+            Positions = [new Point3D(0, 0, 0), new Point3D(1, 0, 0), new Point3D(0, 1, 0)],
+            Normals = [new Vector3D(0, 0, 1), new Vector3D(0, 0, 1), new Vector3D(0, 0, 1)],
+            Tangents = [new Vector3D(1, 0, 0), new Vector3D(1, 0, 0), new Vector3D(1, 0, 0)],
+            Uv0 = [new System.Windows.Point(0, 0), new System.Windows.Point(1, 0), new System.Windows.Point(0, 1)],
+            Uv1 = [new System.Windows.Point(0.25, 0.25), new System.Windows.Point(0.75, 0.25), new System.Windows.Point(0.25, 0.75)],
+            UvDecal = [new System.Windows.Point(0.1, 0.2), new System.Windows.Point(0.9, 0.2), new System.Windows.Point(0.1, 0.8)],
+            RawIndices = [2, 0, 1],
+            Primitives = [new LbpMeshPrimitive(null, 0, 2, 0, 3, 0)]
+        };
+
+        var raw = mesh.BuildRawGeometry(mesh.Primitives[0]);
+        var wpf = mesh.BuildWpfMeshWithTangents(mesh.Primitives[0], out _, out var srcIdx, out var decalUvs, out _);
+        Assert.NotNull(raw);
+        Assert.NotNull(wpf);
+
+        Assert.True(raw!.HasValidPackedTangents);
+        Assert.Equal(wpf!.TriangleIndices.Count, raw.Indices.Length);
+        Assert.Equal(wpf.Positions.Count, raw.Vertices.Length);
+        Assert.Equal(srcIdx, raw.SourceVertexIndices);
+
+        for (int i = 0; i < raw.Indices.Length; i++)
+            Assert.Equal(wpf.TriangleIndices[i], raw.Indices[i]);
+
+        for (int i = 0; i < raw.Vertices.Length; i++)
+        {
+            Assert.Equal((float)wpf.Positions[i].X, raw.Vertices[i].Position.X);
+            Assert.Equal((float)wpf.Positions[i].Y, raw.Vertices[i].Position.Y);
+            Assert.Equal((float)wpf.Positions[i].Z, raw.Vertices[i].Position.Z);
+            Assert.Equal((float)decalUvs![i].X, raw.Vertices[i].UvDecal.X);
+            Assert.Equal((float)decalUvs[i].Y, raw.Vertices[i].UvDecal.Y);
+        }
+
+        // Lazy WPF mesh generation from raw geometry matches too.
+        var roundTripped = raw.ToWpfMesh();
+        Assert.Equal(wpf.Positions.Count, roundTripped.Positions.Count);
+        Assert.Equal(wpf.TriangleIndices.Count, roundTripped.TriangleIndices.Count);
+    }
 }

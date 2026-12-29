@@ -353,6 +353,9 @@ namespace LbpArchiveToolkit.Rendering
         private static byte[]? s_blurVsBytes;
         private static byte[]? s_blurPsBytes;
         private static byte[]? s_compositePsBytes;
+        private static byte[]? s_decalVsBytes;
+        private static byte[]? s_decalPsBytes;
+        private static byte[]? s_decalResolvePsBytes;
 
         private readonly ID3D11VertexShader _mainVs;
         private readonly ID3D11PixelShader _mainPs;
@@ -368,6 +371,19 @@ namespace LbpArchiveToolkit.Rendering
         private readonly ID3D11PixelShader _blurPs;
         private readonly ID3D11PixelShader _compositePs;
         private readonly ID3D11Buffer _blurCb;
+
+        private readonly ID3D11VertexShader _decalVs;
+        private readonly ID3D11PixelShader _decalPs;
+        private readonly ID3D11PixelShader _decalResolvePs;
+        private readonly ID3D11InputLayout _decalLayout;
+        private readonly ID3D11Buffer _decalCb;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DecalVertex
+        {
+            public Vector2 PosUv;
+            public Vector2 TexUv;
+        }
         private ID3D11Texture2D? _backdropColorTex;
         private ID3D11RenderTargetView? _backdropRtv;
         private ID3D11ShaderResourceView? _backdropSrv;
@@ -486,7 +502,8 @@ namespace LbpArchiveToolkit.Rendering
         internal (int Meshes, int Textures) BadgeResourceCounts => (_ownedBadgeMeshes.Count, _ownedBadgeTextures.Count);
 
         private readonly record struct MeshCacheKey(
-            MeshGeometry3D Geometry,
+            MeshGeometry3D? Geometry,
+            LbpRawPrimitiveGeometry? RawGeometry,
             MeshGeometry3D? DecalGeometry,
             System.Windows.Point[]? DecalUvs,
             System.Windows.Rect? DecalUvBounds,
@@ -498,6 +515,7 @@ namespace LbpArchiveToolkit.Rendering
         {
             public bool Equals(MeshCacheKey x, MeshCacheKey y) =>
                 ReferenceEquals(x.Geometry, y.Geometry) &&
+                ReferenceEquals(x.RawGeometry, y.RawGeometry) &&
                 ReferenceEquals(x.DecalGeometry, y.DecalGeometry) &&
                 ReferenceEquals(x.DecalUvs, y.DecalUvs) &&
                 x.DecalUvBounds.Equals(y.DecalUvBounds) &&
@@ -510,6 +528,7 @@ namespace LbpArchiveToolkit.Rendering
                 unchecked
                 {
                     int hash = key.Geometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Geometry);
+                    hash = (hash * 397) ^ (key.RawGeometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.RawGeometry));
                     hash = (hash * 397) ^ (key.DecalGeometry == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.DecalGeometry));
                     hash = (hash * 397) ^ (key.DecalUvs == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.DecalUvs));
                     hash = (hash * 397) ^ key.DecalUvBounds.GetHashCode();
@@ -524,12 +543,13 @@ namespace LbpArchiveToolkit.Rendering
         private readonly record struct TextureCacheKey(
             byte[] Pixels,
             int Width,
-            int Height);
+            int Height,
+            CompressedTextureFormat CompressedFormat = CompressedTextureFormat.None);
 
         private sealed class TextureCacheKeyComparer : IEqualityComparer<TextureCacheKey>
         {
             public bool Equals(TextureCacheKey x, TextureCacheKey y) =>
-                ReferenceEquals(x.Pixels, y.Pixels) && x.Width == y.Width && x.Height == y.Height;
+                ReferenceEquals(x.Pixels, y.Pixels) && x.Width == y.Width && x.Height == y.Height && x.CompressedFormat == y.CompressedFormat;
 
             public int GetHashCode(TextureCacheKey key)
             {
@@ -538,6 +558,7 @@ namespace LbpArchiveToolkit.Rendering
                     int hash = key.Pixels == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Pixels);
                     hash = (hash * 397) ^ key.Width;
                     hash = (hash * 397) ^ key.Height;
+                    hash = (hash * 397) ^ (int)key.CompressedFormat;
                     return hash;
                 }
             }
@@ -579,6 +600,8 @@ namespace LbpArchiveToolkit.Rendering
 
         public D3DImage SurfaceImage => _d3dImage;
 
+        internal bool HasGlobeDraws => _globeDraws.Count > 0;
+        internal bool UsesRealEarthStickers => _useRealEarthStickers;
         internal bool HasActiveAnimations { get; private set; }
 
         private void UpdateHasActiveAnimations()
@@ -707,6 +730,18 @@ namespace LbpArchiveToolkit.Rendering
             _blurPs = _device.CreatePixelShader(s_blurPsBytes!);
             _compositePs = _device.CreatePixelShader(s_compositePsBytes!);
             _blurCb = _device.CreateBuffer(16, BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+
+            // Create GPU decal baking shaders (linear-light Porter-Duff over -> premultiplied sRGB atlas)
+            _decalVs = _device.CreateVertexShader(s_decalVsBytes!);
+            _decalPs = _device.CreatePixelShader(s_decalPsBytes!);
+            _decalResolvePs = _device.CreatePixelShader(s_decalResolvePsBytes!);
+            var decalElements = new[]
+            {
+                new InputElementDescription("POSITION", 0, Format.R32G32_Float, 0, 0),
+                new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float, 8, 0),
+            };
+            _decalLayout = _device.CreateInputLayout(decalElements, s_decalVsBytes!);
+            _decalCb = _device.CreateBuffer(16, BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             var atmoElements = new[]
             {
@@ -1066,7 +1101,9 @@ namespace LbpArchiveToolkit.Rendering
                 s_unlitPsBytes != null && s_additivePsBytes != null &&
                 s_atmoVsBytes != null && s_atmoPsBytes != null &&
                 s_shadowVsBytes != null && s_blurVsBytes != null &&
-                s_blurPsBytes != null && s_compositePsBytes != null)
+                s_blurPsBytes != null && s_compositePsBytes != null &&
+                s_decalVsBytes != null && s_decalPsBytes != null &&
+                s_decalResolvePsBytes != null)
             {
                 return;
             }
@@ -1083,6 +1120,9 @@ namespace LbpArchiveToolkit.Rendering
                 s_blurVsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "VS_Fullscreen", "EarthBlur.hlsl", "vs_5_0").ToArray();
                 s_blurPsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Blur", "EarthBlur.hlsl", "ps_5_0").ToArray();
                 s_compositePsBytes ??= Compiler.Compile(EarthShaders.BackdropBlurHlsl, "PS_Composite", "EarthBlur.hlsl", "ps_5_0").ToArray();
+                s_decalVsBytes ??= Compiler.Compile(EarthShaders.DecalBakeHlsl, "VS_Decal", "EarthDecal.hlsl", "vs_5_0").ToArray();
+                s_decalPsBytes ??= Compiler.Compile(EarthShaders.DecalBakeHlsl, "PS_Decal", "EarthDecal.hlsl", "ps_5_0").ToArray();
+                s_decalResolvePsBytes ??= Compiler.Compile(EarthShaders.DecalBakeHlsl, "PS_DecalResolve", "EarthDecal.hlsl", "ps_5_0").ToArray();
             }
         }
 
@@ -1408,10 +1448,280 @@ namespace LbpArchiveToolkit.Rendering
             _stickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
         }
 
+        public void SetStickerOverlay(byte[]? premulSrgbBgra, int width, int height)
+        {
+            _stickerAtlasTex?.Dispose();
+            _stickerAtlasTex = (premulSrgbBgra != null && width > 0 && height > 0)
+                ? CreateTextureFromBgra(premulSrgbBgra, width, height)
+                : null;
+        }
+
+        public int SetStickerOverlayFromDecals(
+            IReadOnlyList<PlanetDecalInfo>? decals,
+            IReadOnlyDictionary<string, DecodedStickerImage>? stickerCache,
+            System.Windows.Rect? uvBounds)
+        {
+            _stickerAtlasTex?.Dispose();
+            if (decals == null || decals.Count == 0 || stickerCache == null || stickerCache.Count == 0)
+            {
+                _stickerAtlasTex = null;
+                return 0;
+            }
+            int size = uvBounds is { IsEmpty: false } sb && (sb.Width > 1.5 || sb.Height > 1.5) ? 2048 : 1024;
+            _stickerAtlasTex = BakeStickerAtlasGpu(size, size, decals, stickerCache, uvBounds, out int applied);
+            return applied;
+        }
+
         public void SetMoonStickerOverlay(BitmapSource? stickerAtlas)
         {
             _moonStickerAtlasTex?.Dispose();
             _moonStickerAtlasTex = stickerAtlas != null ? CreateTextureFromBitmap(stickerAtlas) : null;
+        }
+
+        public void SetMoonStickerOverlay(byte[]? premulSrgbBgra, int width, int height)
+        {
+            _moonStickerAtlasTex?.Dispose();
+            _moonStickerAtlasTex = (premulSrgbBgra != null && width > 0 && height > 0)
+                ? CreateTextureFromBgra(premulSrgbBgra, width, height)
+                : null;
+        }
+
+        public int SetMoonStickerOverlayFromDecals(
+            IReadOnlyList<PlanetDecalInfo>? decals,
+            IReadOnlyDictionary<string, DecodedStickerImage>? stickerCache,
+            System.Windows.Rect? uvBounds)
+        {
+            _moonStickerAtlasTex?.Dispose();
+            if (decals == null || decals.Count == 0 || stickerCache == null || stickerCache.Count == 0)
+            {
+                _moonStickerAtlasTex = null;
+                return 0;
+            }
+            int size = uvBounds is { IsEmpty: false } sb && (sb.Width > 1.5 || sb.Height > 1.5) ? 2048 : 1024;
+            _moonStickerAtlasTex = BakeStickerAtlasGpu(size, size, decals, stickerCache, uvBounds, out int applied);
+            return applied;
+        }
+
+        /// <summary>
+        /// Bakes planet/moon decals directly on the GPU (matching cwlib-gl's DecalBaker.java):
+        /// composites BCn/BGRA sticker quads in linear light space onto a transient RGBA16F target
+        /// with wrap-around, then resolves to a premultiplied sRGB B8G8R8A8_UNorm atlas with mipmaps.
+        /// </summary>
+        private GpuTexture? BakeStickerAtlasGpu(
+            int width,
+            int height,
+            IReadOnlyList<PlanetDecalInfo> decals,
+            IReadOnlyDictionary<string, DecodedStickerImage> stickerCache,
+            System.Windows.Rect? uvBounds,
+            out int appliedCount)
+        {
+            appliedCount = 0;
+            if (_disposed || decals.Count == 0) return null;
+
+            bool isMultiTileBounds = uvBounds is { IsEmpty: false } b &&
+                                     b.Width > 1e-4 && b.Height > 1e-4 &&
+                                     (b.Left < -0.01 || b.Top < -0.01 || b.Right > 1.01 || b.Bottom > 1.01);
+            bool clampV = isMultiTileBounds || uvBounds.HasValue;
+
+            // Upload each unique sticker texture referenced by this decal list once (directly BCn if compressed).
+            var localTextures = new Dictionary<string, GpuTexture>(StringComparer.OrdinalIgnoreCase);
+            var ownedTempTextures = new List<GpuTexture>();
+            var verts = new List<DecalVertex>(decals.Count * 8);
+            var indices = new List<int>(decals.Count * 12);
+            var drawCmds = new List<(GpuTexture Tex, int FirstIndex, int IndexCount, Vector4 Tint)>(decals.Count);
+
+            try
+            {
+                foreach (var d in decals)
+                {
+                    string key = d.TextureRef.DisplayKey;
+                    if (!localTextures.TryGetValue(key, out var gpuTex))
+                    {
+                        if (!stickerCache.TryGetValue(key, out var img) || img.Width <= 0 || img.Height <= 0)
+                            continue;
+                        gpuTex = img.Compressed != null
+                            ? CreateTextureFromCompressed(img.Compressed)
+                            : CreateTextureFromBgra(img.BgraPixels, img.Width, img.Height);
+                        localTextures[key] = gpuTex;
+                        ownedTempTextures.Add(gpuTex);
+                    }
+
+                    double xVecU = d.XVecU;
+                    double xVecV = d.XVecV;
+                    double yVecU = d.YVecU;
+                    double yVecV = d.YVecV;
+                    double centerU, centerV;
+                    if (isMultiTileBounds)
+                    {
+                        var bounds = uvBounds!.Value;
+                        double invW = 1.0 / bounds.Width;
+                        double invH = 1.0 / bounds.Height;
+                        centerU = (d.U - bounds.Left) * invW;
+                        centerV = (d.V - bounds.Top) * invH;
+                        xVecU *= invW;
+                        xVecV *= invH;
+                        yVecU *= invW;
+                        yVecV *= invH;
+                    }
+                    else
+                    {
+                        centerU = ((d.U % 1.0) + 1.0) % 1.0;
+                        centerV = clampV ? d.V : (((d.V % 1.0) + 1.0) % 1.0);
+                    }
+
+                    double det = xVecU * yVecV - yVecU * xVecV;
+                    if (Math.Abs(det) < 1e-10) continue;
+
+                    float halfSpanU = (float)(Math.Abs(xVecU) + Math.Abs(yVecU));
+                    float halfSpanV = (float)(Math.Abs(xVecV) + Math.Abs(yVecV));
+                    float cu = (float)centerU;
+                    float cv = (float)centerV;
+                    float xu = (float)xVecU, xv = (float)xVecV;
+                    float yu = (float)yVecU, yv = (float)yVecV;
+
+                    int minDu = 0, maxDu = 0;
+                    int minDv = 0, maxDv = 0;
+                    if (isMultiTileBounds)
+                    {
+                        if (cu + halfSpanU < 0f || cu - halfSpanU > 1f || cv + halfSpanV < 0f || cv - halfSpanV > 1f)
+                            continue;
+                    }
+                    else
+                    {
+                        if (cu - halfSpanU < 0f) maxDu = 1;
+                        if (cu + halfSpanU > 1f) minDu = -1;
+                        if (!clampV)
+                        {
+                            if (cv - halfSpanV < 0f) maxDv = 1;
+                            if (cv + halfSpanV > 1f) minDv = -1;
+                        }
+                        else if (cv + halfSpanV < 0f || cv - halfSpanV > 1f)
+                        {
+                            continue;
+                        }
+                    }
+
+                    int firstIdx = indices.Count;
+                    for (int dv = minDv; dv <= maxDv; dv++)
+                    {
+                        for (int du = minDu; du <= maxDu; du++)
+                        {
+                            float ox = cu + du;
+                            float oy = cv + dv;
+                            int baseV = verts.Count;
+                            verts.Add(new DecalVertex { PosUv = new Vector2(ox - xu - yu, oy - xv - yv), TexUv = new Vector2(0f, 0f) });
+                            verts.Add(new DecalVertex { PosUv = new Vector2(ox + xu - yu, oy + xv - yv), TexUv = new Vector2(1f, 0f) });
+                            verts.Add(new DecalVertex { PosUv = new Vector2(ox + xu + yu, oy + xv + yv), TexUv = new Vector2(1f, 1f) });
+                            verts.Add(new DecalVertex { PosUv = new Vector2(ox - xu + yu, oy - xv + yv), TexUv = new Vector2(0f, 1f) });
+                            indices.Add(baseV + 0); indices.Add(baseV + 1); indices.Add(baseV + 2);
+                            indices.Add(baseV + 0); indices.Add(baseV + 2); indices.Add(baseV + 3);
+                        }
+                    }
+
+                    PlanetTextureCompositor.ComputeTintMultipliers(d.ColorRgb565, out float tr, out float tg, out float tb);
+                    float scorch = d.ScorchMark ? 0.58f : 1f;
+                    drawCmds.Add((gpuTex, firstIdx, indices.Count - firstIdx, new Vector4(tr * scorch, tg * scorch, tb * scorch, 1f)));
+                    appliedCount++;
+                }
+
+                if (drawCmds.Count == 0 || verts.Count == 0)
+                    return null;
+
+                using var vb = _device.CreateBuffer(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(verts), BindFlags.VertexBuffer);
+                using var ib = _device.CreateBuffer(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(indices), BindFlags.IndexBuffer);
+
+                using var linearTex = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.R16G16B16A16_Float,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+                });
+                using var linearRtv = _device.CreateRenderTargetView(linearTex);
+                using var linearSrv = _device.CreateShaderResourceView(linearTex);
+
+                var atlasTex = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    MipLevels = 0,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                    MiscFlags = ResourceOptionFlags.GenerateMips
+                });
+                var atlasRtv = _device.CreateRenderTargetView(atlasTex);
+                var atlasSrv = _device.CreateShaderResourceView(atlasTex);
+
+                try
+                {
+                    // Pass 1: Composite all decals in linear light space (premultiplied source-over).
+                    _context.OMSetRenderTargets(linearRtv, null!);
+                    _context.RSSetViewport(0, 0, width, height);
+                    _context.ClearRenderTargetView(linearRtv, new Color4(0f, 0f, 0f, 0f));
+                    _context.RSSetState(_rsNoCull);
+                    _context.OMSetDepthStencilState(_dsDisabled);
+                    _context.OMSetBlendState(_blendAlpha);
+                    _context.IASetInputLayout(_decalLayout);
+                    _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                    _context.IASetVertexBuffer(0, vb, (uint)Marshal.SizeOf<DecalVertex>());
+                    _context.IASetIndexBuffer(ib, Format.R32_UInt, 0);
+                    _context.VSSetShader(_decalVs);
+                    _context.PSSetShader(_decalPs);
+                    _context.PSSetConstantBuffer(0, _decalCb);
+                    _context.PSSetSampler(0, _samplerClamp);
+
+                    ID3D11ShaderResourceView? lastSrv = null;
+                    for (int i = 0; i < drawCmds.Count; i++)
+                    {
+                        var cmd = drawCmds[i];
+                        var tint = cmd.Tint;
+                        WriteConstantBuffer(_decalCb, ref tint);
+                        if (!ReferenceEquals(lastSrv, cmd.Tex.Srv))
+                        {
+                            lastSrv = cmd.Tex.Srv;
+                            _context.PSSetShaderResource(0, cmd.Tex.Srv);
+                        }
+                        _context.DrawIndexed((uint)cmd.IndexCount, (uint)cmd.FirstIndex, 0);
+                    }
+                    _context.PSSetShaderResource(0, null!);
+
+                    // Pass 2: Convert premultiplied linear -> premultiplied sRGB B8G8R8A8_UNorm + full mip chain.
+                    _context.OMSetRenderTargets(atlasRtv, null!);
+                    _context.ClearRenderTargetView(atlasRtv, new Color4(0f, 0f, 0f, 0f));
+                    _context.OMSetBlendState(null!);
+                    _context.IASetInputLayout(null!);
+                    _context.VSSetShader(_blurVs);
+                    _context.PSSetShader(_decalResolvePs);
+                    _context.PSSetShaderResource(0, linearSrv);
+                    _context.Draw(3, 0);
+                    _context.PSSetShaderResource(0, null!);
+                    _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), null!);
+
+                    _context.GenerateMips(atlasSrv);
+                    return new GpuTexture { Texture = atlasTex, Srv = atlasSrv };
+                }
+                catch
+                {
+                    atlasSrv.Dispose();
+                    atlasTex.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    atlasRtv.Dispose();
+                }
+            }
+            finally
+            {
+                foreach (var t in ownedTempTextures) t.Dispose();
+            }
         }
 
         public void SetMoonAsset(LbpCommonMeshes.LoadedLbpMeshAsset? asset, double targetRadius = 0.50, int editorColorArgb = -1)
@@ -3379,6 +3689,11 @@ namespace LbpArchiveToolkit.Rendering
 
         internal static bool HasMeaningfulAlpha(DecodedStickerImage img)
         {
+            if (img.KnownHasMeaningfulAlpha.HasValue)
+                return img.KnownHasMeaningfulAlpha.Value;
+            if (img.Compressed != null)
+                return img.Compressed.HasMeaningfulAlpha;
+
             var px = img.BgraPixels;
             int total = Math.Min(px.Length / 4, img.Width * img.Height);
             for (int i = 0; i < total; i++)
@@ -3427,10 +3742,12 @@ namespace LbpArchiveToolkit.Rendering
             List<GpuMesh> ownedMeshes,
             bool keepCpuGeometry = false)
         {
-            var key = new MeshCacheKey(prim.Geometry, prim.DecalGeometry, prim.DecalUvs, decalBounds, prim.Uv1Geometry, prim.Uv1Uvs, prim.PackedTangents);
+            var key = new MeshCacheKey(prim.WpfGeometry, prim.RawGeometry, prim.DecalGeometry, prim.DecalUvs, decalBounds, prim.Uv1Geometry, prim.Uv1Uvs, prim.PackedTangents);
             if (meshCache != null && meshCache.TryGetValue(key, out var cached))
                 return cached;
-            var created = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false, keepCpuGeometry: keepCpuGeometry, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
+            var created = prim.RawGeometry != null
+                ? CreateGpuMeshFromRaw(prim.RawGeometry, decalBounds, isDynamic: false, keepCpuGeometry: keepCpuGeometry)
+                : CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: false, keepCpuGeometry: keepCpuGeometry, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
             if (meshCache != null)
                 meshCache[key] = created;
             ownedMeshes.Add(created);
@@ -3442,9 +3759,21 @@ namespace LbpArchiveToolkit.Rendering
             List<GpuTexture> ownedTextures,
             HashSet<GpuTexture> groupTexSet)
         {
-            if (img.Width <= 0 || img.Height <= 0 || img.BgraPixels == null || img.BgraPixels.Length < img.Width * img.Height * 4)
+            if (img.Width <= 0 || img.Height <= 0)
                 return null;
-            var key = new TextureCacheKey(img.BgraPixels, img.Width, img.Height);
+
+            TextureCacheKey key;
+            if (img.Compressed != null)
+            {
+                key = new TextureCacheKey(img.Compressed.Data, img.Width, img.Height, img.Compressed.Format);
+            }
+            else
+            {
+                if (img.BgraPixels == null || img.BgraPixels.Length < img.Width * img.Height * 4)
+                    return null;
+                key = new TextureCacheKey(img.BgraPixels, img.Width, img.Height);
+            }
+
             if (_sharedTexCache.TryGetValue(key, out var cached))
             {
                 if (groupTexSet.Add(cached))
@@ -3455,7 +3784,10 @@ namespace LbpArchiveToolkit.Rendering
                 }
                 return cached;
             }
-            var created = CreateTextureFromBgra(img.BgraPixels, img.Width, img.Height);
+
+            var created = img.Compressed != null
+                ? CreateTextureFromCompressed(img.Compressed)
+                : CreateTextureFromBgra(img.BgraPixels!, img.Width, img.Height);
             _sharedTexCache[key] = created;
             _texRefCounts[created] = (key, 1);
             groupTexSet.Add(created);
@@ -3511,7 +3843,9 @@ namespace LbpArchiveToolkit.Rendering
                 GpuMesh gpuMesh;
                 if (isDynamicSoftbody)
                 {
-                    gpuMesh = CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true, keepCpuGeometry: true, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
+                    gpuMesh = prim.RawGeometry != null
+                        ? CreateGpuMeshFromRaw(prim.RawGeometry, decalBounds, isDynamic: true, keepCpuGeometry: true)
+                        : CreateGpuMeshFromWpf(prim.Geometry, prim.DecalGeometry, decalBounds, prim.Uv1Geometry, prim.PackedTangents, isDynamic: true, keepCpuGeometry: true, decalUvs: prim.DecalUvs, uv1Uvs: prim.Uv1Uvs);
                     ownedMeshes.Add(gpuMesh);
                     softbodyTargets!.Add((gpuMesh, prim.SourceVertexIndices!));
                 }
@@ -3582,9 +3916,19 @@ namespace LbpArchiveToolkit.Rendering
                 {
                     var dt = effectiveDiffuse.Value;
                     if (checkSeamlessTiling && md?.HasDualUvDiffuseMultiply != true && (addrU == TextureAddressMode.Wrap || addrV == TextureAddressMode.Wrap)
-                        && dt.BgraPixels != null && dt.Width > 0 && dt.Height > 0 && dt.BgraPixels.Length >= dt.Width * dt.Height * 4)
+                        && dt.Width > 0 && dt.Height > 0)
                     {
-                        useSeamless = HasHardTileSeam(dt.BgraPixels, dt.Width, dt.Height, addrU == TextureAddressMode.Wrap, addrV == TextureAddressMode.Wrap);
+                        var seamCheckImg = dt.IsCompressed ? PlanetTextureCompositor.EnsureBgra(dt) : dt;
+                        if (seamCheckImg.HasValue && seamCheckImg.Value.BgraPixels != null &&
+                            seamCheckImg.Value.BgraPixels.Length >= seamCheckImg.Value.Width * seamCheckImg.Value.Height * 4)
+                        {
+                            useSeamless = HasHardTileSeam(
+                                seamCheckImg.Value.BgraPixels,
+                                seamCheckImg.Value.Width,
+                                seamCheckImg.Value.Height,
+                                addrU == TextureAddressMode.Wrap,
+                                addrV == TextureAddressMode.Wrap);
+                        }
                     }
                     diffTex = GetOrCreateTextureFromBgra(dt, ownedTextures, groupTexSet);
                 }
@@ -3941,6 +4285,59 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
+        private GpuMesh CreateGpuMeshFromRaw(
+            LbpRawPrimitiveGeometry raw,
+            System.Windows.Rect? decalUvBounds = null,
+            bool isDynamic = false,
+            bool keepCpuGeometry = false)
+        {
+            bool remapDecal = decalUvBounds is { IsEmpty: false } db && db.Width > 1e-4 && db.Height > 1e-4;
+            int vCount = raw.Vertices.Length;
+            Vertex[] verts;
+
+            if (!remapDecal && raw.HasValidPackedTangents && !isDynamic)
+            {
+                // Identical StructLayout.Sequential binary layout: single contiguous block copy.
+                verts = new Vertex[vCount];
+                var srcBytes = MemoryMarshal.AsBytes(raw.Vertices.AsSpan());
+                var dstBytes = MemoryMarshal.AsBytes(verts.AsSpan());
+                srcBytes.CopyTo(dstBytes);
+                return CreateGpuMesh(verts, raw.Indices, isDynamic: false, keepCpuGeometry: keepCpuGeometry);
+            }
+
+            verts = new Vertex[vCount];
+            var src = raw.Vertices;
+            if (remapDecal)
+            {
+                float dbLeft = (float)decalUvBounds!.Value.Left;
+                float dbTop = (float)decalUvBounds!.Value.Top;
+                float dbInvW = (float)(1.0 / decalUvBounds!.Value.Width);
+                float dbInvH = (float)(1.0 / decalUvBounds!.Value.Height);
+                for (int i = 0; i < vCount; i++)
+                {
+                    var sv = src[i];
+                    verts[i] = new Vertex
+                    {
+                        Position = sv.Position,
+                        Normal = sv.Normal,
+                        Tangent = sv.Tangent,
+                        Uv0 = sv.Uv0,
+                        UvDecal = new Vector2((sv.UvDecal.X - dbLeft) * dbInvW, (sv.UvDecal.Y - dbTop) * dbInvH),
+                        Uv1 = sv.Uv1
+                    };
+                }
+            }
+            else
+            {
+                MemoryMarshal.AsBytes(src.AsSpan()).CopyTo(MemoryMarshal.AsBytes(verts.AsSpan()));
+            }
+
+            if (!raw.HasValidPackedTangents)
+                ComputeTangents(verts, raw.Indices);
+
+            return CreateGpuMesh(verts, raw.Indices, isDynamic, keepCpuGeometry || isDynamic);
+        }
+
         private GpuMesh CreateGpuMeshFromWpf(
             MeshGeometry3D geom,
             MeshGeometry3D? decalGeom = null,
@@ -4165,6 +4562,45 @@ namespace LbpArchiveToolkit.Rendering
             return CreateTextureFromBgra(pixels, w, h);
         }
 
+        private unsafe GpuTexture CreateTextureFromCompressed(CompressedTextureData compressed)
+        {
+            var dxgiFormat = compressed.Format switch
+            {
+                CompressedTextureFormat.Bc1 => Format.BC1_UNorm,
+                CompressedTextureFormat.Bc2 => Format.BC2_UNorm,
+                CompressedTextureFormat.Bc3 => Format.BC3_UNorm,
+                _ => throw new ArgumentOutOfRangeException(nameof(compressed.Format))
+            };
+
+            var desc = new Texture2DDescription
+            {
+                Width = (uint)compressed.Width,
+                Height = (uint)compressed.Height,
+                MipLevels = (uint)compressed.MipCount,
+                ArraySize = 1,
+                Format = dxgiFormat,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Immutable,
+                BindFlags = BindFlags.ShaderResource
+            };
+
+            var subresources = new SubresourceData[compressed.MipCount];
+            fixed (byte* basePtr = compressed.Data)
+            {
+                for (int m = 0; m < compressed.MipCount; m++)
+                {
+                    subresources[m] = new SubresourceData(
+                        (IntPtr)(basePtr + compressed.MipOffsets[m]),
+                        (uint)compressed.MipRowPitches[m],
+                        (uint)compressed.MipSizes[m]);
+                }
+
+                var tex = _device.CreateTexture2D(desc, subresources);
+                var srv = _device.CreateShaderResourceView(tex);
+                return new GpuTexture { Texture = tex, Srv = srv };
+            }
+        }
+
         private unsafe GpuTexture CreateTextureFromBgra(byte[] pixels, int width, int height)
         {
             var desc = new Texture2DDescription
@@ -4294,6 +4730,11 @@ namespace LbpArchiveToolkit.Rendering
             _atmoLayout.Dispose();
             _atmoPs.Dispose();
             _atmoVs.Dispose();
+            _decalCb.Dispose();
+            _decalLayout.Dispose();
+            _decalResolvePs.Dispose();
+            _decalPs.Dispose();
+            _decalVs.Dispose();
             _blurCb.Dispose();
             _compositePs.Dispose();
             _blurPs.Dispose();

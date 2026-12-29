@@ -8,6 +8,25 @@ using System.Runtime.Intrinsics;
 
 namespace LbpArchiveToolkit.Utils
 {
+    public enum CompressedTextureFormat : byte
+    {
+        None = 0,
+        Bc1 = 1, // DXT1
+        Bc2 = 2, // DXT3
+        Bc3 = 3  // DXT5
+    }
+
+    public sealed record CompressedTextureData(
+        CompressedTextureFormat Format,
+        int Width,
+        int Height,
+        int MipCount,
+        byte[] Data,
+        int[] MipOffsets,
+        int[] MipRowPitches,
+        int[] MipSizes,
+        bool HasMeaningfulAlpha);
+
     public static class TextureDecoder
     {
         public static byte[] EncodeBgraToPng(byte[] bgraPixels, int width, int height)
@@ -142,6 +161,393 @@ namespace LbpArchiveToolkit.Utils
                 static (bgra, w, h) => (bgra, w, h),
                 static externalBytes => (externalBytes.ToArray(), 0, 0),
                 (null, 0, 0));
+        }
+
+        /// <summary>
+        /// Attempts to extract a GPU-ready BC1/BC2/BC3 (DXT1/DXT3/DXT5) texture payload with its
+        /// authored mipmap chain directly from a DDS, TEX+DDS, or GTF resource without decoding
+        /// blocks on the CPU. Returns false for non-BC formats, cubemaps/3D textures, dimensions
+        /// not divisible by 4, or large single-mip textures that still need GPU mip generation.
+        /// </summary>
+        public static bool TryDecodeToCompressed(byte[]? resourceData, int dataLength, out CompressedTextureData? compressed)
+        {
+            compressed = null;
+            if (resourceData == null) return false;
+            if (dataLength == -1) dataLength = resourceData.Length;
+            if (dataLength < 36 || dataLength > resourceData.Length) return false;
+
+            uint magic = BinaryPrimitives.ReadUInt32BigEndian(resourceData.AsSpan(0, 4));
+            if (magic == MAGIC_PNG || (magic & MAGIC_JPEG_MASK) == MAGIC_JPEG)
+                return false;
+
+            if (magic == MAGIC_DDS)
+                return TryBuildCompressedFromDds(resourceData.AsSpan(0, dataLength), out compressed);
+
+            byte res0 = resourceData[0], res1 = resourceData[1], res2 = resourceData[2], method = resourceData[3];
+            bool isTex = res0 == (byte)'T' && res1 == (byte)'E' && res2 == (byte)'X';
+            bool isGtf = res0 == (byte)'G' && res1 == (byte)'T' && res2 == (byte)'F';
+            if (!isTex && !isGtf) return false;
+            if (method != (byte)' ' && method != (byte)'b' && !(isGtf && method == (byte)'s')) return false;
+
+            byte format = 0;
+            bool isLinear = false;
+            bool isStandardGtfHeader = false;
+            int mipCount = 1, width = 0, height = 0;
+            int chunkHeaderPos;
+
+            if (isGtf)
+            {
+                if (TryReadGtfHeader(resourceData, dataLength, 0x04, out format, out isLinear, out mipCount, out width, out height, out int stdChunkPos))
+                {
+                    if (resourceData[0x04 + 2] != 2 || resourceData[0x04 + 3] != 0)
+                        return false;
+                    isStandardGtfHeader = true;
+                    chunkHeaderPos = stdChunkPos;
+                }
+                else if (dataLength >= 48 && TryReadGtfHeader(resourceData, dataLength, 0x14, out format, out isLinear, out mipCount, out width, out height, out int legacyChunkPos))
+                {
+                    if (resourceData[0x14 + 2] != 2 || resourceData[0x14 + 3] != 0)
+                        return false;
+                    chunkHeaderPos = legacyChunkPos;
+                }
+                else
+                {
+                    return false;
+                }
+
+                if (format != FMT_DXT1 && format != FMT_DXT3 && format != FMT_DXT5)
+                    return false;
+                if (width < 4 || height < 4 || (width & 3) != 0 || (height & 3) != 0)
+                    return false;
+            }
+            else
+            {
+                if (dataLength < 44) return false;
+                chunkHeaderPos = 4;
+            }
+
+            if (chunkHeaderPos + 4 > dataLength) return false;
+            ushort numChunks = BinaryPrimitives.ReadUInt16BigEndian(resourceData.AsSpan(chunkHeaderPos + 2, 2));
+            int tablePos = chunkHeaderPos + 4;
+            if ((long)numChunks * 4 > dataLength - tablePos) return false;
+
+            long totalDecompSize = 0;
+            for (int i = 0; i < numChunks; i++)
+                totalDecompSize += BinaryPrimitives.ReadUInt16BigEndian(resourceData.AsSpan(tablePos + i * 4 + 2, 2));
+
+            const long MaxAllowedTextureSize = 32 * 1024 * 1024;
+            if (totalDecompSize <= 0 || totalDecompSize > MaxAllowedTextureSize)
+                return false;
+
+            byte[] finalData = ArrayPool<byte>.Shared.Rent((int)totalDecompSize);
+            byte[]? unswizzled = null;
+            ZLibDecoder? zlibDecoder = null;
+            bool decoderUsed = false;
+
+            try
+            {
+                int srcPos = tablePos + numChunks * 4;
+                int dstPos = 0;
+                for (int i = 0; i < numChunks; i++)
+                {
+                    ushort compSize = BinaryPrimitives.ReadUInt16BigEndian(resourceData.AsSpan(tablePos + i * 4, 2));
+                    ushort decompSize = BinaryPrimitives.ReadUInt16BigEndian(resourceData.AsSpan(tablePos + i * 4 + 2, 2));
+                    if (compSize > dataLength - srcPos) return false;
+
+                    if (compSize == decompSize)
+                    {
+                        Buffer.BlockCopy(resourceData, srcPos, finalData, dstPos, compSize);
+                    }
+                    else
+                    {
+                        zlibDecoder ??= new ZLibDecoder();
+                        if (decoderUsed) zlibDecoder.Reset();
+                        decoderUsed = true;
+
+                        var status = zlibDecoder.Decompress(
+                            resourceData.AsSpan(srcPos, compSize),
+                            finalData.AsSpan(dstPos, decompSize),
+                            out _,
+                            out int bytesWritten);
+                        if (status != OperationStatus.Done || bytesWritten != decompSize)
+                            return false;
+                    }
+                    srcPos += compSize;
+                    dstPos += decompSize;
+                }
+
+                if (isTex)
+                {
+                    if (totalDecompSize < 128 || finalData[0] != 'D' || finalData[1] != 'D' || finalData[2] != 'S' || finalData[3] != ' ')
+                        return false;
+                    return TryBuildCompressedFromDds(finalData.AsSpan(0, (int)totalDecompSize), out compressed);
+                }
+
+                // GTF DXT1/3/5 path (matches DecodeToBgraOrExternal byte ordering & unswizzle rules).
+                int validLen = (int)totalDecompSize;
+                if (!isLinear && !isStandardGtfHeader)
+                {
+                    unswizzled = Unswizzle(finalData, format, width, height, mipCount);
+                    var tmp = finalData;
+                    finalData = unswizzled;
+                    unswizzled = tmp;
+                    validLen = Math.Min(validLen, finalData.Length);
+                }
+
+                if (!isStandardGtfHeader)
+                {
+                    var span16 = MemoryMarshal.Cast<byte, ushort>(finalData.AsSpan(0, validLen));
+                    ref ushort spanRef = ref MemoryMarshal.GetReference(span16);
+                    int i = 0;
+                    if (Vector256.IsHardwareAccelerated && span16.Length >= 16)
+                    {
+                        for (; i <= span16.Length - 16; i += 16)
+                        {
+                            var v = Vector256.LoadUnsafe(ref spanRef, (nuint)i);
+                            Vector256.BitwiseOr(Vector256.ShiftRightLogical(v, 8), Vector256.ShiftLeft(v, 8))
+                                .StoreUnsafe(ref spanRef, (nuint)i);
+                        }
+                    }
+                    for (; i < span16.Length; i++)
+                        System.Runtime.CompilerServices.Unsafe.Add(ref spanRef, i) = BinaryPrimitives.ReverseEndianness(System.Runtime.CompilerServices.Unsafe.Add(ref spanRef, i));
+                }
+
+                var bcFmt = MapCompressedFormat(format);
+                return TryBuildCompressedFromRawDxt(finalData.AsSpan(0, validLen), bcFmt, width, height, mipCount, out compressed);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(finalData);
+                if (unswizzled != null && !ReferenceEquals(unswizzled, finalData))
+                    ArrayPool<byte>.Shared.Return(unswizzled);
+                zlibDecoder?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Decodes mip 0 of a compressed BC1/BC2/BC3 texture to BGRA32 (used lazily only when a
+        /// CPU consumer such as material baking or tile-seam inspection needs raw pixels).
+        /// </summary>
+        public static DecodedStickerImage? TryDecompressCompressedToBgra(CompressedTextureData? compressed)
+        {
+            if (compressed == null || compressed.Width <= 0 || compressed.Height <= 0 || compressed.MipOffsets.Length == 0)
+                return null;
+
+            byte fmt = compressed.Format switch
+            {
+                CompressedTextureFormat.Bc1 => FMT_DXT1,
+                CompressedTextureFormat.Bc2 => FMT_DXT3,
+                CompressedTextureFormat.Bc3 => FMT_DXT5,
+                _ => (byte)0
+            };
+            if (fmt == 0) return null;
+
+            int mip0Offset = compressed.MipOffsets[0];
+            int mip0Size = compressed.MipSizes[0];
+            if (mip0Offset < 0 || mip0Size <= 0 || mip0Offset + mip0Size > compressed.Data.Length)
+                return null;
+
+            byte[] rented = DecodeFormatToBgra32(compressed.Data, mip0Offset, mip0Size, fmt, compressed.Width, compressed.Height);
+            int byteCount = compressed.Width * compressed.Height * 4;
+            if (rented.Length < byteCount)
+            {
+                if (rented.Length > 0) ArrayPool<byte>.Shared.Return(rented);
+                return null;
+            }
+            try
+            {
+                byte[] copy = new byte[byteCount];
+                Buffer.BlockCopy(rented, 0, copy, 0, byteCount);
+                return new DecodedStickerImage(copy, compressed.Width, compressed.Height)
+                {
+                    KnownHasMeaningfulAlpha = compressed.HasMeaningfulAlpha
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        private static CompressedTextureFormat MapCompressedFormat(byte fmt) => fmt switch
+        {
+            FMT_DXT1 => CompressedTextureFormat.Bc1,
+            FMT_DXT3 => CompressedTextureFormat.Bc2,
+            FMT_DXT5 => CompressedTextureFormat.Bc3,
+            _ => CompressedTextureFormat.None
+        };
+
+        private static bool TryBuildCompressedFromDds(ReadOnlySpan<byte> dds, out CompressedTextureData? compressed)
+        {
+            compressed = null;
+            if (dds.Length < 128) return false;
+
+            uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(dds.Slice(4, 4));
+            if (headerSize < 124 || headerSize > (uint)dds.Length - 4u) return false;
+            int dataOffset = 4 + (int)headerSize;
+            if (dataOffset >= dds.Length) return false;
+
+            int height = BinaryPrimitives.ReadInt32LittleEndian(dds.Slice(12, 4));
+            int width = BinaryPrimitives.ReadInt32LittleEndian(dds.Slice(16, 4));
+            int mipCount = BinaryPrimitives.ReadInt32LittleEndian(dds.Slice(28, 4));
+            if (mipCount <= 0) mipCount = 1;
+
+            uint pfFlags = BinaryPrimitives.ReadUInt32LittleEndian(dds.Slice(80, 4));
+            uint fourCC = BinaryPrimitives.ReadUInt32LittleEndian(dds.Slice(84, 4));
+            uint caps2 = BinaryPrimitives.ReadUInt32LittleEndian(dds.Slice(112, 4));
+
+            // Only 2D textures (skip cubemaps and 3D volume textures).
+            if ((caps2 & 0x0000FE00u) != 0 || (caps2 & 0x00200000u) != 0)
+                return false;
+            if ((pfFlags & 0x4u) == 0)
+                return false;
+
+            CompressedTextureFormat bcFmt = fourCC switch
+            {
+                FOURCC_DXT1 => CompressedTextureFormat.Bc1,
+                FOURCC_DXT3 => CompressedTextureFormat.Bc2,
+                FOURCC_DXT5 => CompressedTextureFormat.Bc3,
+                _ => CompressedTextureFormat.None
+            };
+            if (bcFmt == CompressedTextureFormat.None)
+                return false;
+
+            return TryBuildCompressedFromRawDxt(dds.Slice(dataOffset), bcFmt, width, height, mipCount, out compressed);
+        }
+
+        private static bool TryBuildCompressedFromRawDxt(
+            ReadOnlySpan<byte> payload,
+            CompressedTextureFormat bcFmt,
+            int width,
+            int height,
+            int requestedMips,
+            out CompressedTextureData? compressed)
+        {
+            compressed = null;
+            if (bcFmt == CompressedTextureFormat.None || width < 4 || height < 4 || (width & 3) != 0 || (height & 3) != 0)
+                return false;
+            if ((long)width * height > 4194304)
+                return false;
+
+            int blockBytes = bcFmt == CompressedTextureFormat.Bc1 ? 8 : 16;
+            int maxMips = Math.Clamp(requestedMips, 1, 16);
+
+            Span<int> tmpOffsets = stackalloc int[16];
+            Span<int> tmpPitches = stackalloc int[16];
+            Span<int> tmpSizes = stackalloc int[16];
+
+            int offset = 0;
+            int validMips = 0;
+            for (int m = 0; m < maxMips; m++)
+            {
+                int mw = Math.Max(1, width >> m);
+                int mh = Math.Max(1, height >> m);
+                int bx = (mw + 3) / 4;
+                int by = (mh + 3) / 4;
+                int rowPitch = bx * blockBytes;
+                long mipSizeLong = (long)rowPitch * by;
+                if (mipSizeLong <= 0 || offset + mipSizeLong > payload.Length)
+                    break;
+
+                int mipSize = (int)mipSizeLong;
+                tmpOffsets[validMips] = offset;
+                tmpPitches[validMips] = rowPitch;
+                tmpSizes[validMips] = mipSize;
+                validMips++;
+                offset += mipSize;
+
+                if (mw == 1 && mh == 1)
+                    break;
+            }
+
+            if (validMips == 0)
+                return false;
+            // Preserve identical angled-view filtering for large un-mipped textures by falling back
+            // to BGRA + GPU GenerateMips.
+            if (validMips == 1 && Math.Max(width, height) >= 64)
+                return false;
+
+            byte[] dataCopy = new byte[offset];
+            payload.Slice(0, offset).CopyTo(dataCopy);
+
+            bool hasAlpha = HasMeaningfulAlphaInCompressedMip0(bcFmt, dataCopy.AsSpan(0, tmpSizes[0]));
+            compressed = new CompressedTextureData(
+                bcFmt,
+                width,
+                height,
+                validMips,
+                dataCopy,
+                tmpOffsets[..validMips].ToArray(),
+                tmpPitches[..validMips].ToArray(),
+                tmpSizes[..validMips].ToArray(),
+                hasAlpha);
+            return true;
+        }
+
+        internal static bool HasMeaningfulAlphaInCompressedMip0(CompressedTextureFormat format, ReadOnlySpan<byte> mip0)
+        {
+            if (format == CompressedTextureFormat.Bc1)
+            {
+                for (int off = 0; off + 8 <= mip0.Length; off += 8)
+                {
+                    ushort c0 = BinaryPrimitives.ReadUInt16LittleEndian(mip0.Slice(off, 2));
+                    ushort c1 = BinaryPrimitives.ReadUInt16LittleEndian(mip0.Slice(off + 2, 2));
+                    if (c0 <= c1)
+                    {
+                        uint idx = BinaryPrimitives.ReadUInt32LittleEndian(mip0.Slice(off + 4, 4));
+                        if (((idx & (idx >> 1)) & 0x55555555u) != 0)
+                            return true;
+                    }
+                }
+                return false;
+            }
+
+            if (format == CompressedTextureFormat.Bc2)
+            {
+                for (int off = 0; off + 16 <= mip0.Length; off += 16)
+                {
+                    if (BinaryPrimitives.ReadUInt64LittleEndian(mip0.Slice(off, 8)) != ulong.MaxValue)
+                        return true;
+                }
+                return false;
+            }
+
+            if (format == CompressedTextureFormat.Bc3)
+            {
+                Span<int> alphas = stackalloc int[8];
+                for (int off = 0; off + 16 <= mip0.Length; off += 16)
+                {
+                    int a0 = mip0[off];
+                    int a1 = mip0[off + 1];
+                    if (a0 > a1 && a0 >= 250 && a1 >= 250)
+                        continue;
+
+                    alphas[0] = a0;
+                    alphas[1] = a1;
+                    if (a0 > a1)
+                    {
+                        for (int i = 2; i < 8; i++) alphas[i] = ((8 - i) * a0 + (i - 1) * a1) / 7;
+                    }
+                    else
+                    {
+                        for (int i = 2; i < 6; i++) alphas[i] = ((6 - i) * a0 + (i - 1) * a1) / 5;
+                        alphas[6] = 0;
+                        alphas[7] = 255;
+                    }
+
+                    ulong idx = BinaryPrimitives.ReadUInt32LittleEndian(mip0.Slice(off + 2, 4)) |
+                                ((ulong)BinaryPrimitives.ReadUInt16LittleEndian(mip0.Slice(off + 6, 2)) << 32);
+                    for (int p = 0; p < 16; p++)
+                    {
+                        if (alphas[(int)(idx & 7)] < 250)
+                            return true;
+                        idx >>= 3;
+                    }
+                }
+                return false;
+            }
+
+            return false;
         }
 
         internal static TResult DecodeToBgraOrExternal<TResult>(

@@ -1,11 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace LbpArchiveToolkit.Utils
 {
-    public readonly record struct DecodedStickerImage(byte[] BgraPixels, int Width, int Height);
+    public readonly record struct DecodedStickerImage(byte[] BgraPixels, int Width, int Height)
+    {
+        public CompressedTextureData? Compressed { get; init; }
+        public bool IsCompressed => Compressed != null;
+        public bool? KnownHasMeaningfulAlpha { get; init; }
+    }
 
     /// <summary>
     /// Composites decoded LBP stickers onto a BGRA32 equirectangular planet texture on the CPU.
@@ -14,17 +20,17 @@ namespace LbpArchiveToolkit.Utils
     /// </summary>
     public static class PlanetTextureCompositor
     {
-        private static readonly double[] SrgbToLinearLut = BuildSrgbToLinearLut();
+        private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();
         private static readonly byte[] LinearToSrgbLut = BuildLinearToSrgbLut();
         private const int LinearLutSize = 4096;
 
-        private static double[] BuildSrgbToLinearLut()
+        private static float[] BuildSrgbToLinearLut()
         {
-            var lut = new double[256];
+            var lut = new float[256];
             for (int i = 0; i < 256; i++)
             {
                 double s = i / 255.0;
-                lut[i] = s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+                lut[i] = (float)(s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4));
             }
             return lut;
         }
@@ -43,10 +49,10 @@ namespace LbpArchiveToolkit.Utils
             return lut;
         }
 
-        private static byte LinearToSrgbByte(double linear)
+        private static byte LinearToSrgbByte(float linear)
         {
-            double clamped = Math.Clamp(linear, 0.0, 1.0);
-            int idx = (int)(clamped * LinearLutSize + 0.5);
+            float clamped = Math.Clamp(linear, 0f, 1f);
+            int idx = (int)(clamped * LinearLutSize + 0.5f);
             return LinearToSrgbLut[idx];
         }
 
@@ -81,6 +87,50 @@ namespace LbpArchiveToolkit.Utils
             var bmp = BitmapSource.Create(width, height, 96, 96, PixelFormats.Pbgra32, null, composited, width * 4);
             bmp.Freeze();
             return bmp;
+        }
+
+        /// <summary>
+        /// Decodes raw LBP texture bytes for GPU upload, preserving BC1/BC2/BC3 (DXT1/3/5) blocks
+        /// and authored mipmap chains directly when supported, and falling back to BGRA32 otherwise.
+        /// </summary>
+        public static DecodedStickerImage? DecodeTextureForGpu(byte[]? rawTextureBytes)
+        {
+            if (rawTextureBytes == null || rawTextureBytes.Length < 4)
+                return null;
+
+            try
+            {
+                if (TextureDecoder.TryDecodeToCompressed(rawTextureBytes, rawTextureBytes.Length, out var compressed) &&
+                    compressed != null)
+                {
+                    return new DecodedStickerImage([], compressed.Width, compressed.Height)
+                    {
+                        Compressed = compressed,
+                        KnownHasMeaningfulAlpha = compressed.HasMeaningfulAlpha
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log("PlanetTextureCompositor.DecodeTextureForGpu", ex);
+            }
+
+            return DecodeStickerToBgra(rawTextureBytes);
+        }
+
+        /// <summary>
+        /// Returns a BGRA32-backed copy of <paramref name="image"/>, lazily decompressing BC1/BC2/BC3
+        /// payloads only when a CPU consumer (baking, procedural fallback, seam check) requires pixels.
+        /// </summary>
+        public static DecodedStickerImage? EnsureBgra(DecodedStickerImage? image)
+        {
+            if (!image.HasValue) return null;
+            var img = image.Value;
+            if (img.BgraPixels != null && img.Width > 0 && img.Height > 0 && img.BgraPixels.Length >= img.Width * img.Height * 4)
+                return img;
+            if (img.Compressed != null)
+                return TextureDecoder.TryDecompressCompressedToBgra(img.Compressed);
+            return null;
         }
 
         /// <summary>
@@ -254,66 +304,80 @@ namespace LbpArchiveToolkit.Utils
             }
 
             // Default LBP Decal RGB565 tint is 0xAD55 (neutral); treat it / white / zero as untinted.
-            ComputeTintMultipliers(d.ColorRgb565, out double tr, out double tg, out double tb);
+            ComputeTintMultipliers(d.ColorRgb565, out float tr, out float tg, out float tb);
 
             int srcW = src.Width;
             int srcH = src.Height;
             byte[] srcPx = src.BgraPixels;
-            double srcMaxX = srcW - 1;
-            double srcMaxY = srcH - 1;
-            double scorch = d.ScorchMark ? 0.58 : 1.0;
+            float srcMaxX = srcW - 1;
+            float srcMaxY = srcH - 1;
+            float scorch = d.ScorchMark ? 0.58f : 1f;
+            float trS = tr * scorch;
+            float tgS = tg * scorch;
+            float tbS = tb * scorch;
+            float fCenterU = (float)centerU;
+            float fCenterV = (float)centerV;
+            float fXVecU = (float)xVecU;
+            float fXVecV = (float)xVecV;
+            float fYVecU = (float)yVecU;
+            float fYVecV = (float)yVecV;
+            float fInvDet = (float)invDet;
+            float invDstW = 1f / dstW;
+            float invDstH = 1f / dstH;
 
-            for (int rawY = rawMinY; rawY <= rawMaxY; rawY++)
+            void RenderScanline(int rawY)
             {
                 int py = clampV ? rawY : (((rawY % dstH) + dstH) % dstH);
-                double v = (rawY + 0.5) / dstH;
-                double dv = v - centerV;
+                float v = (rawY + 0.5f) * invDstH;
+                float dv = v - fCenterV;
+                float yTermU = -fYVecU * dv;
+                float xTermU = fXVecU * dv;
                 int rowOffset = py * dstW;
 
                 for (int rawX = rawMinX; rawX <= rawMaxX; rawX++)
                 {
                     int px = isMultiTileBounds ? rawX : (((rawX % dstW) + dstW) % dstW);
-                    double u = (rawX + 0.5) / dstW;
-                    double du = u - centerU;
+                    float u = (rawX + 0.5f) * invDstW;
+                    float du = u - fCenterU;
 
                     // Inverse half-extent mapping from DecalBaker.java: sx, sy in [-1, 1].
-                    double sx = (yVecV * du - yVecU * dv) * invDet;
-                    double sy = (-xVecV * du + xVecU * dv) * invDet;
+                    float sx = (fYVecV * du + yTermU) * fInvDet;
+                    float sy = (-fXVecV * du + xTermU) * fInvDet;
 
-                    if (sx < -1.0 || sx > 1.0 || sy < -1.0 || sy > 1.0)
+                    if (sx < -1f || sx > 1f || sy < -1f || sy > 1f)
                         continue;
 
-                    double tu = 0.5 * (sx + 1.0) * srcMaxX;
-                    double tv = 0.5 * (sy + 1.0) * srcMaxY;
+                    float tu = 0.5f * (sx + 1f) * srcMaxX;
+                    float tv = 0.5f * (sy + 1f) * srcMaxY;
 
                     // Sample and blend in linear light space to match cwlib-gl's GL_FRAMEBUFFER_SRGB DecalBaker.
-                    SampleBilinearLinear(srcPx, srcW, srcH, tu, tv, out double srLin, out double sgLin, out double sbLin, out double sa);
-                    if (sa <= 0.004) continue;
+                    SampleBilinearLinear(srcPx, srcW, srcH, tu, tv, out float srLin, out float sgLin, out float sbLin, out float sa);
+                    if (sa <= 0.004f) continue;
 
-                    srLin = Math.Clamp(srLin * tr * scorch, 0.0, 1.0);
-                    sgLin = Math.Clamp(sgLin * tg * scorch, 0.0, 1.0);
-                    sbLin = Math.Clamp(sbLin * tb * scorch, 0.0, 1.0);
+                    srLin = Math.Clamp(srLin * trS, 0f, 1f);
+                    sgLin = Math.Clamp(sgLin * tgS, 0f, 1f);
+                    sbLin = Math.Clamp(sbLin * tbS, 0f, 1f);
 
                     int dstIdx = (rowOffset + px) * 4;
-                    double dbLin = SrgbToLinearLut[dst[dstIdx + 0]];
-                    double dgLin = SrgbToLinearLut[dst[dstIdx + 1]];
-                    double drLin = SrgbToLinearLut[dst[dstIdx + 2]];
+                    float dbLin = SrgbToLinearLut[dst[dstIdx + 0]];
+                    float dgLin = SrgbToLinearLut[dst[dstIdx + 1]];
+                    float drLin = SrgbToLinearLut[dst[dstIdx + 2]];
 
                     if (preserveAlpha)
                     {
-                        double da = dst[dstIdx + 3] / 255.0;
-                        double outA = sa + da * (1.0 - sa);
-                        if (outA <= 0.004) continue;
-                        double invOutA = 1.0 / outA;
-                        double wDst = da * (1.0 - sa);
+                        float da = dst[dstIdx + 3] * (1f / 255f);
+                        float outA = sa + da * (1f - sa);
+                        if (outA <= 0.004f) continue;
+                        float invOutA = 1f / outA;
+                        float wDst = da * (1f - sa);
                         dst[dstIdx + 0] = LinearToSrgbByte((sbLin * sa + dbLin * wDst) * invOutA);
                         dst[dstIdx + 1] = LinearToSrgbByte((sgLin * sa + dgLin * wDst) * invOutA);
                         dst[dstIdx + 2] = LinearToSrgbByte((srLin * sa + drLin * wDst) * invOutA);
-                        dst[dstIdx + 3] = (byte)Math.Clamp(Math.Round(outA * 255.0), 0, 255);
+                        dst[dstIdx + 3] = (byte)Math.Clamp((int)(outA * 255f + 0.5f), 0, 255);
                     }
                     else
                     {
-                        double invA = 1.0 - sa;
+                        float invA = 1f - sa;
                         dst[dstIdx + 0] = LinearToSrgbByte(sbLin * sa + dbLin * invA);
                         dst[dstIdx + 1] = LinearToSrgbByte(sgLin * sa + dgLin * invA);
                         dst[dstIdx + 2] = LinearToSrgbByte(srLin * sa + drLin * invA);
@@ -322,14 +386,19 @@ namespace LbpArchiveToolkit.Utils
                 }
             }
 
+            if ((long)(rawMaxY - rawMinY + 1) * (rawMaxX - rawMinX + 1) >= 65536 && rawMaxY - rawMinY >= 16)
+                Parallel.For(rawMinY, rawMaxY + 1, RenderScanline);
+            else
+                for (int rawY = rawMinY; rawY <= rawMaxY; rawY++) RenderScanline(rawY);
+
             return true;
         }
 
-        private static void ComputeTintMultipliers(ushort rgb565, out double r, out double g, out double b)
+        internal static void ComputeTintMultipliers(ushort rgb565, out float r, out float g, out float b)
         {
             if (rgb565 == 0 || rgb565 == 0xAD55 || rgb565 == 0xFFFF)
             {
-                r = g = b = 1.0;
+                r = g = b = 1f;
                 return;
             }
 
@@ -338,61 +407,61 @@ namespace LbpArchiveToolkit.Utils
             double cb = (rgb565 & 0x1F) / 31.0;
 
             // Normalize around LBP's neutral gray (0xAD55 ≈ 0.677) and convert from sRGB to linear
-            // because BlitDecal multiplies in linear light space.
+            // because BlitDecal and GPU decal baking multiply in linear light space.
             const double invNeutral = 1.0 / 0.6774;
             double sr = Math.Clamp(cr * invNeutral, 0.0, 1.35);
             double sg = Math.Clamp(cg * invNeutral, 0.0, 1.35);
             double sb = Math.Clamp(cb * invNeutral, 0.0, 1.35);
-            r = Math.Pow(sr, 2.2);
-            g = Math.Pow(sg, 2.2);
-            b = Math.Pow(sb, 2.2);
+            r = (float)Math.Pow(sr, 2.2);
+            g = (float)Math.Pow(sg, 2.2);
+            b = (float)Math.Pow(sb, 2.2);
         }
 
         private static void SampleBilinearLinear(
             byte[] src,
             int w,
             int h,
-            double x,
-            double y,
-            out double rLin,
-            out double gLin,
-            out double bLin,
-            out double a)
+            float x,
+            float y,
+            out float rLin,
+            out float gLin,
+            out float bLin,
+            out float a)
         {
-            int x0 = Math.Clamp((int)Math.Floor(x), 0, w - 1);
-            int y0 = Math.Clamp((int)Math.Floor(y), 0, h - 1);
+            int x0 = Math.Clamp((int)x, 0, w - 1);
+            int y0 = Math.Clamp((int)y, 0, h - 1);
             int x1 = Math.Min(x0 + 1, w - 1);
             int y1 = Math.Min(y0 + 1, h - 1);
 
-            double fx = x - x0;
-            double fy = y - y0;
-            double fx1 = 1.0 - fx;
-            double fy1 = 1.0 - fy;
+            float fx = x - x0;
+            float fy = y - y0;
+            float fx1 = 1f - fx;
+            float fy1 = 1f - fy;
 
-            double w00 = fx1 * fy1;
-            double w10 = fx * fy1;
-            double w01 = fx1 * fy;
-            double w11 = fx * fy;
+            float w00 = fx1 * fy1;
+            float w10 = fx * fy1;
+            float w01 = fx1 * fy;
+            float w11 = fx * fy;
 
             int i00 = (y0 * w + x0) * 4;
             int i10 = (y0 * w + x1) * 4;
             int i01 = (y1 * w + x0) * 4;
             int i11 = (y1 * w + x1) * 4;
 
-            double a00 = src[i00 + 3] / 255.0;
-            double a10 = src[i10 + 3] / 255.0;
-            double a01 = src[i01 + 3] / 255.0;
-            double a11 = src[i11 + 3] / 255.0;
+            float a00 = src[i00 + 3] * (1f / 255f);
+            float a10 = src[i10 + 3] * (1f / 255f);
+            float a01 = src[i01 + 3] * (1f / 255f);
+            float a11 = src[i11 + 3] * (1f / 255f);
 
             a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
-            if (a <= 0.004)
+            if (a <= 0.004f)
             {
-                rLin = gLin = bLin = 0;
+                rLin = gLin = bLin = 0f;
                 return;
             }
 
             // Premultiplied linear-space interpolation avoids dark fringes along transparent sticker edges.
-            double invA = 1.0 / a;
+            float invA = 1f / a;
             bLin = (SrgbToLinearLut[src[i00 + 0]] * a00 * w00 + SrgbToLinearLut[src[i10 + 0]] * a10 * w10 + SrgbToLinearLut[src[i01 + 0]] * a01 * w01 + SrgbToLinearLut[src[i11 + 0]] * a11 * w11) * invA;
             gLin = (SrgbToLinearLut[src[i00 + 1]] * a00 * w00 + SrgbToLinearLut[src[i10 + 1]] * a10 * w10 + SrgbToLinearLut[src[i01 + 1]] * a01 * w01 + SrgbToLinearLut[src[i11 + 1]] * a11 * w11) * invA;
             rLin = (SrgbToLinearLut[src[i00 + 2]] * a00 * w00 + SrgbToLinearLut[src[i10 + 2]] * a10 * w10 + SrgbToLinearLut[src[i01 + 2]] * a01 * w01 + SrgbToLinearLut[src[i11 + 2]] * a11 * w11) * invA;

@@ -11,7 +11,7 @@ namespace LbpArchiveToolkit.Utils
     /// rewritten in pure C# based on cwlib's FileArchive.
     /// Does not perform any decryption and never reads .edat/NPDRM files.
     /// </summary>
-    public sealed class GameFarcArchive
+    public sealed class GameFarcArchive : IDisposable
     {
         private const uint FarcMagic = 0x46415243; // "FARC"
         private const int FatEntrySize = 28;       // 20-byte SHA-1 + 4-byte offset + 4-byte size
@@ -24,11 +24,48 @@ namespace LbpArchiveToolkit.Utils
         public long FatOffset { get; }
         public Dictionary<Sha1Digest, FatLocation> Entries { get; }
 
+        private readonly System.Threading.Lock _handleLock = new();
+        private SafeFileHandle? _sharedHandle;
+        private bool _disposed;
+
         private GameFarcArchive(string archivePath, long fatOffset, Dictionary<Sha1Digest, FatLocation> entries)
         {
             ArchivePath = archivePath;
             FatOffset = fatOffset;
             Entries = entries;
+        }
+
+        private SafeFileHandle? AcquireSharedHandle(out bool addRefd)
+        {
+            addRefd = false;
+            lock (_handleLock)
+            {
+                if (_disposed) return null;
+                if (_sharedHandle == null || _sharedHandle.IsInvalid || _sharedHandle.IsClosed)
+                {
+                    _sharedHandle = File.OpenHandle(
+                        ArchivePath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        FileOptions.RandomAccess);
+                }
+                _sharedHandle.DangerousAddRef(ref addRefd);
+                return _sharedHandle;
+            }
+        }
+
+        public void Dispose()
+        {
+            SafeFileHandle? toDispose;
+            lock (_handleLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                toDispose = _sharedHandle;
+                _sharedHandle = null;
+            }
+            toDispose?.Dispose();
         }
 
         /// <summary>
@@ -119,22 +156,46 @@ namespace LbpArchiveToolkit.Utils
 
             try
             {
-                using SafeFileHandle handle = File.OpenHandle(ArchivePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.RandomAccess);
-                byte[] buffer = new byte[loc.Size];
-                int totalRead = 0;
-                while (totalRead < buffer.Length)
+                SafeFileHandle? shared = AcquireSharedHandle(out bool addRefd);
+                if (shared != null)
                 {
-                    int read = RandomAccess.Read(handle, buffer.AsSpan(totalRead), loc.Offset + totalRead);
-                    if (read == 0) return null;
-                    totalRead += read;
+                    try
+                    {
+                        return ReadAt(shared, loc);
+                    }
+                    finally
+                    {
+                        if (addRefd) shared.DangerousRelease();
+                    }
                 }
-                return buffer;
+
+                // Fallback if Dispose() raced with an in-flight lookup from GameDataService.
+                using SafeFileHandle handle = File.OpenHandle(
+                    ArchivePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    FileOptions.RandomAccess);
+                return ReadAt(handle, loc);
             }
             catch (Exception ex)
             {
                 LogManager.Log($"GameFarcArchive.TryExtract ({ArchivePath})", ex);
                 return null;
             }
+        }
+
+        private static byte[]? ReadAt(SafeFileHandle handle, FatLocation loc)
+        {
+            byte[] buffer = new byte[loc.Size];
+            int totalRead = 0;
+            while (totalRead < buffer.Length)
+            {
+                int read = RandomAccess.Read(handle, buffer.AsSpan(totalRead), loc.Offset + totalRead);
+                if (read == 0) return null;
+                totalRead += read;
+            }
+            return buffer;
         }
     }
 }

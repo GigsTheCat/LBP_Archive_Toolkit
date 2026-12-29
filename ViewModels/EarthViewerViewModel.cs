@@ -35,9 +35,18 @@ namespace LbpArchiveToolkit.ViewModels
             LbpCommonMeshes.LoadedLbpMeshAsset Asset,
             IReadOnlyList<DecodedStickerImage?>? BakedDiffuseOverrides = null);
 
+        public sealed record StickerBakePayload(
+            IReadOnlyList<PlanetDecalInfo> Decals,
+            IReadOnlyDictionary<string, DecodedStickerImage> StickerCache,
+            System.Windows.Rect? UvBounds);
+
         private byte[]? _basePlanetBgra;
         private BitmapSource? _basePlanetBitmap;
         private BitmapSource? _stickeredPlanetBitmap;
+        private StickerBakePayload? _earthStickerBakePayload;
+        private StickerBakePayload? _moonStickerBakePayload;
+        private string _lastStickerStatusSuffix = string.Empty;
+        private int _proceduralFallbackComposeRunning;
         // Single reference swap so background planet loads never tear against Export Planet clicks.
         private volatile Tuple<string, byte[]>? _cachedPlanetEntry;
         private List<LoadedEarthDecoration> _loadedDecorations = [];
@@ -88,6 +97,63 @@ namespace LbpArchiveToolkit.ViewModels
             : System.Numerics.Vector3.Zero;
         public BitmapSource? StickerOverlayBitmap => _stickerOverlayBitmap;
         public BitmapSource? MoonStickerOverlayBitmap => _moonStickerOverlayBitmap;
+        public StickerBakePayload? EarthStickerBakePayload => _earthStickerBakePayload;
+        public StickerBakePayload? MoonStickerBakePayload => _moonStickerBakePayload;
+        public byte[]? BasePlanetBgra => _basePlanetBgra;
+        public int BasePlanetWidth => PlanetTexWidth;
+        public int BasePlanetHeight => PlanetTexHeight;
+
+        public void ReportEarthStickersApplied(int applied)
+        {
+            var payload = _earthStickerBakePayload;
+            if (payload == null) return;
+            int total = payload.Decals.Count;
+            int missing = total - applied;
+            string summary = missing > 0
+                ? $"Stickers: {applied}/{total} ({missing} missing)"
+                : $"Stickers: {applied}";
+            PlanetsArchiveStatusText = summary + _lastStickerStatusSuffix;
+        }
+
+        private void EnsureProceduralStickerFallbackAsync()
+        {
+            if (_stickeredPlanetBitmap != null || _earthStickerBakePayload == null || _basePlanetBgra == null)
+                return;
+            if (Interlocked.Exchange(ref _proceduralFallbackComposeRunning, 1) != 0)
+                return;
+
+            var payload = _earthStickerBakePayload;
+            var baseBgra = _basePlanetBgra;
+            var token = _lifetimeCts.Token;
+            _ = RunSafeAsync(async () =>
+            {
+                try
+                {
+                    var bmpBase = await Task.Run(() =>
+                    {
+                        var bgraCache = new Dictionary<string, DecodedStickerImage>(payload.StickerCache.Count, StringComparer.OrdinalIgnoreCase);
+                        foreach (var kvp in payload.StickerCache)
+                        {
+                            var bgra = PlanetTextureCompositor.EnsureBgra(kvp.Value);
+                            if (bgra.HasValue) bgraCache[kvp.Key] = bgra.Value;
+                        }
+                        return PlanetTextureCompositor.CompositeToBitmap(
+                            baseBgra, PlanetTexWidth, PlanetTexHeight, payload.Decals, bgraCache, out _);
+                    }, token).ConfigureAwait(false);
+
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (_isCleanedUp || token.IsCancellationRequested) return;
+                        _stickeredPlanetBitmap = bmpBase;
+                        PushCurrentPlanetTexture();
+                    }).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _proceduralFallbackComposeRunning, 0);
+                }
+            }, "EarthViewerViewModel.EnsureProceduralStickerFallbackAsync");
+        }
         public PlanetLevelData? PlanetLevelData => _planetLevelData;
         public PlanetBackdropData? PlanetBackdrop => _planetLevelData?.Backdrop;
         public PlanetGlobalSettingsData? PlanetGlobalSettings => _planetLevelData?.GlobalSettings;
@@ -216,6 +282,8 @@ namespace LbpArchiveToolkit.ViewModels
             {
                 if (SetProperty(ref field, value))
                 {
+                    if (!value && ShowStickers && _stickeredPlanetBitmap == null && _earthStickerBakePayload != null)
+                        EnsureProceduralStickerFallbackAsync();
                     PushCurrentPlanetTexture();
                     GlobeModelUpdated?.Invoke();
                 }
@@ -498,7 +566,12 @@ namespace LbpArchiveToolkit.ViewModels
 
             try
             {
-                EnsureBasePlanetTexture();
+                if (_basePlanetBitmap == null)
+                {
+                    await Task.Run(EnsureBasePlanetTexture, _lifetimeCts.Token);
+                    if (_isCleanedUp) return;
+                    PushCurrentPlanetTexture();
+                }
 
                 var data = await _viewService.DatabaseService.GetCreatorEarthDataAsync(_creatorHandle, _lifetimeCts.Token);
                 if (_isCleanedUp) return;
@@ -748,7 +821,6 @@ namespace LbpArchiveToolkit.ViewModels
             var bmp = BitmapSource.Create(PlanetTexWidth, PlanetTexHeight, 96, 96, PixelFormats.Bgra32, null, _basePlanetBgra, PlanetTexWidth * 4);
             bmp.Freeze();
             _basePlanetBitmap = bmp;
-            PushCurrentPlanetTexture();
         }
 
         private void PushCurrentPlanetTexture()
@@ -899,15 +971,22 @@ namespace LbpArchiveToolkit.ViewModels
                     var activeEarthLayers = earthBody.MaterialOverrides.Where(o => o.MaterialRef.HasValue).ToList();
                     earthLayersTotal = activeEarthLayers.Count;
 
-                    foreach (var ov in activeEarthLayers)
+                    var layerTasks = activeEarthLayers.Select(async ov =>
                     {
-                        if (token.IsCancellationRequested || _isCleanedUp) return;
-                        var tex = await ResolveMaterialDiffuseTextureAsync(ov.MaterialRef!.Value.DisplayKey, sharedMatMemo, sharedTexMemo, renderPreferredGame, token).ConfigureAwait(false);
+                        var tex = await ResolveMaterialDiffuseTextureAsync(ov.MaterialRef!.Value, sharedMatMemo, sharedTexMemo, renderPreferredGame, token).ConfigureAwait(false);
+                        return (ov.LayerIndex, Tex: tex);
+                    }).ToArray();
+
+                    var layerResults = await Task.WhenAll(layerTasks).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                    foreach (var (layerIndex, tex) in layerResults)
+                    {
                         if (tex.HasValue)
                         {
                             earthLayersResolved++;
-                            if (ov.LayerIndex >= 0 && ov.LayerIndex <= 4)
-                                layerTextures[ov.LayerIndex] = tex.Value;
+                            if (layerIndex >= 0 && layerIndex <= 4)
+                                layerTextures[layerIndex] = tex.Value;
                         }
                     }
                 }
@@ -920,7 +999,7 @@ namespace LbpArchiveToolkit.ViewModels
                 if (GameDataService.IsConfigured)
                 {
                     string earthMeshKey = earthBody?.MeshRef?.DisplayKey ?? $"{LbpCommonMeshes.EarthMeshGuid:x8}";
-                    var realEarth = await LbpCommonMeshes.LoadMeshAssetAsync(
+                    var earthTask = LbpCommonMeshes.LoadMeshAssetAsync(
                         earthMeshKey,
                         _viewService.HttpClient,
                         renderPreferredGame,
@@ -930,17 +1009,16 @@ namespace LbpArchiveToolkit.ViewModels
                         earthOverrides,
                         applySkinning: true,
                         boneLocalPoses: earthBody?.BoneLocalPoses,
-                        meshPreferredGame: earthMeshPreferredGame).ConfigureAwait(false);
-                    if (realEarth != null)
-                        stickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realEarth);
+                        meshPreferredGame: earthMeshPreferredGame);
 
-                    LbpCommonMeshes.LoadedLbpMeshAsset? realMoon = null;
+                    Task<LbpCommonMeshes.LoadedLbpMeshAsset?>? moonTask = null;
+                    IReadOnlyList<PlanetRegionOverride>? activeMoonLayers = null;
                     if (moonBody != null)
                     {
-                        var activeMoonLayers = moonBody.MaterialOverrides.Where(o => o.MaterialRef.HasValue).ToList();
+                        activeMoonLayers = moonBody.MaterialOverrides.Where(o => o.MaterialRef.HasValue).ToList();
                         moonLayersTotal = activeMoonLayers.Count;
                         string moonMeshKey = moonBody.MeshRef?.DisplayKey ?? $"{LbpCommonMeshes.MoonMeshGuid:x8}";
-                        realMoon = await LbpCommonMeshes.LoadMeshAssetAsync(
+                        moonTask = LbpCommonMeshes.LoadMeshAssetAsync(
                             moonMeshKey,
                             _viewService.HttpClient,
                             renderPreferredGame,
@@ -950,12 +1028,23 @@ namespace LbpArchiveToolkit.ViewModels
                             moonBody.OverridesByRegion,
                             applySkinning: true,
                             boneLocalPoses: moonBody.BoneLocalPoses,
-                            meshPreferredGame: earthMeshPreferredGame).ConfigureAwait(false);
-                        if (realMoon != null)
-                        {
-                            moonStickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realMoon);
-                            moonLayersResolved = activeMoonLayers.Count(o => o.MaterialRef.HasValue && sharedMatMemo.TryGetValue(o.MaterialRef.Value.DisplayKey, out var md) && md != null);
-                        }
+                            meshPreferredGame: earthMeshPreferredGame);
+                    }
+
+                    if (moonTask != null)
+                        await Task.WhenAll(earthTask, moonTask).ConfigureAwait(false);
+                    else
+                        await earthTask.ConfigureAwait(false);
+
+                    var realEarth = earthTask.Result;
+                    if (realEarth != null)
+                        stickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realEarth);
+
+                    var realMoon = moonTask?.Result;
+                    if (realMoon != null && activeMoonLayers != null)
+                    {
+                        moonStickerAtlasUvBounds = LbpCommonMeshes.GetEffectiveDecalUvBounds(realMoon);
+                        moonLayersResolved = activeMoonLayers.Count(o => o.MaterialRef.HasValue && sharedMatMemo.TryGetValue(o.MaterialRef.Value.DisplayKey, out var md) && md != null);
                     }
 
                     if (!token.IsCancellationRequested && !_isCleanedUp && (realEarth != null || realMoon != null))
@@ -979,8 +1068,9 @@ namespace LbpArchiveToolkit.ViewModels
                 bool hasRealEarth = _realEarthAsset != null;
                 if (layerTextures.Count > 0 && !(PreferDirect3DStickerAtlas && hasRealEarth))
                 {
+                    var bgraLayers = LbpCommonMeshes.EnsureBgraMap(layerTextures);
                     layeredBgra = await Task.Run(() =>
-                        EarthTextureGenerator.GeneratePlanetBgra(_creatorHandle, PlanetTexWidth, PlanetTexHeight, layerTextures), token).ConfigureAwait(false);
+                        EarthTextureGenerator.GeneratePlanetBgra(_creatorHandle, PlanetTexWidth, PlanetTexHeight, bgraLayers), token).ConfigureAwait(false);
                     var layeredBmp = BitmapSource.Create(PlanetTexWidth, PlanetTexHeight, 96, 96, PixelFormats.Bgra32, null, layeredBgra, PlanetTexWidth * 4);
                     layeredBmp.Freeze();
                     await _viewService.InvokeOnUIThreadAsync(() =>
@@ -1041,7 +1131,10 @@ namespace LbpArchiveToolkit.ViewModels
                             token).ConfigureAwait(false);
                         if (rawTex == null || token.IsCancellationRequested || _isCleanedUp) return;
 
-                        var decoded = PlanetTextureCompositor.DecodeStickerToBgra(rawTex);
+                        // Keep BC1/BC2/BC3 blocks compressed for direct D3D11 GPU decal baking when possible.
+                        var decoded = PreferDirect3DStickerAtlas && hasRealEarth
+                            ? PlanetTextureCompositor.DecodeTextureForGpu(rawTex)
+                            : PlanetTextureCompositor.DecodeStickerToBgra(rawTex);
                         if (decoded.HasValue)
                         {
                             stickerCache[texRef.DisplayKey] = decoded.Value;
@@ -1060,6 +1153,47 @@ namespace LbpArchiveToolkit.ViewModels
 
                 await Task.WhenAll(fetchTasks).ConfigureAwait(false);
                 if (token.IsCancellationRequested || _isCleanedUp || _basePlanetBgra == null) return;
+
+                string statusSuffix = layerNote + moonNote + bgNote;
+                if (levelData.TotalMeshDependencies > 0)
+                    statusSuffix += $" · {levelData.TotalMeshDependencies} mesh(es)";
+                if (_decorStatusNote != null)
+                    statusSuffix += $" · {_decorStatusNote}";
+
+                // Fast path: D3D11 bakes decals straight into VRAM (no CPU BlitDecal, no BitmapSource round-trip,
+                // and skips unused procedural globe compositing while the real earth2 mesh is active).
+                if (PreferDirect3DStickerAtlas && hasRealEarth)
+                {
+                    var earthPayload = parsedDecals.Count > 0
+                        ? new StickerBakePayload(parsedDecals, stickerCache, stickerAtlasUvBounds)
+                        : null;
+                    var moonPayload = parsedMoonDecals.Count > 0
+                        ? new StickerBakePayload(parsedMoonDecals, stickerCache, moonStickerAtlasUvBounds)
+                        : null;
+                    int resolvedFallback = parsedDecals.Count(d => stickerCache.ContainsKey(d.TextureRef.DisplayKey));
+
+                    await _viewService.InvokeOnUIThreadAsync(() =>
+                    {
+                        if (_isCleanedUp || token.IsCancellationRequested) return;
+                        _lastStickerStatusSuffix = statusSuffix;
+                        _earthStickerBakePayload = earthPayload;
+                        _moonStickerBakePayload = moonPayload;
+                        _stickerOverlayBitmap = null;
+                        _moonStickerOverlayBitmap = null;
+                        _stickeredPlanetBitmap = null;
+                        _layeredStickeredPlanetBitmap = null;
+
+                        int missing = parsedDecals.Count - resolvedFallback;
+                        string summary = missing > 0
+                            ? $"Stickers: {resolvedFallback}/{parsedDecals.Count} ({missing} missing)"
+                            : $"Stickers: {resolvedFallback}";
+                        PlanetsArchiveStatusText = summary + statusSuffix;
+
+                        StickerOverlayUpdated?.Invoke();
+                        MoonStickerOverlayUpdated?.Invoke();
+                    }).ConfigureAwait(false);
+                    return;
+                }
 
                 var (composited, layeredComposited, stickerOverlay, moonStickerOverlay, applied) = await Task.Run(() =>
                 {
@@ -1122,6 +1256,9 @@ namespace LbpArchiveToolkit.ViewModels
                 await _viewService.InvokeOnUIThreadAsync(() =>
                 {
                     if (_isCleanedUp || token.IsCancellationRequested) return;
+                    _lastStickerStatusSuffix = statusSuffix;
+                    _earthStickerBakePayload = null;
+                    _moonStickerBakePayload = null;
                     if (composited != null) _stickeredPlanetBitmap = composited;
                     if (layeredComposited != null) _layeredStickeredPlanetBitmap = layeredComposited;
                     _stickerOverlayBitmap = stickerOverlay;
@@ -1134,12 +1271,7 @@ namespace LbpArchiveToolkit.ViewModels
                     string summary = missing > 0
                         ? $"Stickers: {applied}/{parsedDecals.Count} ({missing} missing)"
                         : $"Stickers: {applied}";
-                    summary += layerNote + moonNote + bgNote;
-                    if (levelData.TotalMeshDependencies > 0)
-                        summary += $" · {levelData.TotalMeshDependencies} mesh(es)";
-                    if (_decorStatusNote != null)
-                        summary += $" · {_decorStatusNote}";
-                    PlanetsArchiveStatusText = summary;
+                    PlanetsArchiveStatusText = summary + statusSuffix;
                 }).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
@@ -1158,33 +1290,20 @@ namespace LbpArchiveToolkit.ViewModels
         }
 
         private async Task<DecodedStickerImage?> ResolveMaterialDiffuseTextureAsync(
-            string materialKey,
+            LbpResourceRef materialRef,
             ConcurrentDictionary<string, LbpMaterialData?> matMemo,
             ConcurrentDictionary<string, DecodedStickerImage?> texMemo,
             int preferredGame,
             CancellationToken token)
         {
-            LbpMaterialData? matData;
-            if (!matMemo.TryGetValue(materialKey, out matData))
-            {
-                byte[]? matBytes = await AssetDownloader.FetchResourceBytesAsync(
-                    materialKey, _viewService.HttpClient, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
-                matData = matBytes != null ? LbpMaterialData.TryParse(matBytes) : null;
-                matMemo[materialKey] = matData;
-            }
+            var matData = await LbpCommonMeshes.FetchMaterialDataAsync(
+                materialRef, _viewService.HttpClient, preferredGame, matMemo, token).ConfigureAwait(false);
 
             var texRef = matData?.PrimaryTextureRef;
             if (!texRef.HasValue) return null;
 
-            string texKey = texRef.Value.DisplayKey;
-            if (texMemo.TryGetValue(texKey, out var cachedTex))
-                return cachedTex;
-
-            byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
-                texKey, _viewService.HttpClient, preferredGame, maxBytes: 8 * 1024 * 1024, token).ConfigureAwait(false);
-            var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
-            texMemo[texKey] = decoded;
-            return decoded;
+            return await LbpCommonMeshes.FetchDecodedTextureAsync(
+                texRef, null, null, _viewService.HttpClient, preferredGame, texMemo, token).ConfigureAwait(false);
         }
 
         private async Task LoadBackdropPlanAsync(
@@ -1273,11 +1392,26 @@ namespace LbpArchiveToolkit.ViewModels
 
                 int staticLoaded = 0;
                 int staticFailed = 0;
-                foreach (var key in staticKeys.Take(48))
+                using var backdropThrottle = new SemaphoreSlim(6, 6);
+                var staticKeySlice = staticKeys.Take(48).ToList();
+                var staticResults = await Task.WhenAll(staticKeySlice.Select(async key =>
                 {
-                    if (token.IsCancellationRequested || _isCleanedUp) return;
-                    var asset = await LbpCommonMeshes.LoadStaticMeshAssetAsync(
-                        key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
+                    await backdropThrottle.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (token.IsCancellationRequested || _isCleanedUp) return null;
+                        return await LbpCommonMeshes.LoadStaticMeshAssetAsync(
+                            key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        backdropThrottle.Release();
+                    }
+                })).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                foreach (var asset in staticResults)
+                {
                     if (asset != null)
                     {
                         loaded.Add(asset);
@@ -1292,53 +1426,79 @@ namespace LbpArchiveToolkit.ViewModels
                 int dynLoaded = 0;
                 int dynFailed = 0;
                 int animLoaded = 0;
-                var animMemo = new ConcurrentDictionary<string, LbpAnimationData?>(StringComparer.OrdinalIgnoreCase);
+                var animInFlight = new ConcurrentDictionary<string, Lazy<Task<LbpAnimationData?>>>(StringComparer.OrdinalIgnoreCase);
+                Task<LbpAnimationData?> FetchAnimAsync(string animKey)
+                {
+                    var lazy = animInFlight.GetOrAdd(animKey, key => new Lazy<Task<LbpAnimationData?>>(async () =>
+                    {
+                        byte[]? animBytes = await AssetDownloader.FetchResourceBytesAsync(
+                            key, _viewService.HttpClient, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
+                        return animBytes != null ? LbpAnimationData.TryParse(animBytes) : null;
+                    }, LazyThreadSafetyMode.ExecutionAndPublication));
+                    return lazy.Value;
+                }
+
                 if (dynamicInstances.Count > 0)
                 {
-                    foreach (var inst in dynamicInstances.Take(64))
+                    var dynSlice = dynamicInstances.Take(64).ToList();
+                    var dynResults = await Task.WhenAll(dynSlice.Select(async inst =>
                     {
-                        if (token.IsCancellationRequested || _isCleanedUp) return;
-
-                        LbpAnimationData? animData = null;
-                        if (inst.AnimRef.HasValue)
+                        await backdropThrottle.WaitAsync(token).ConfigureAwait(false);
+                        try
                         {
-                            string animKey = inst.AnimRef.Value.DisplayKey;
-                            if (!animMemo.TryGetValue(animKey, out animData))
-                            {
-                                byte[]? animBytes = await AssetDownloader.FetchResourceBytesAsync(
-                                    animKey, _viewService.HttpClient, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
-                                animData = animBytes != null ? LbpAnimationData.TryParse(animBytes) : null;
-                                animMemo[animKey] = animData;
-                            }
-                        }
+                            if (token.IsCancellationRequested || _isCleanedUp)
+                                return (Asset: (LbpCommonMeshes.LoadedLbpMeshAsset?)null, Key: inst.MeshRef.DisplayKey, HasAnim: false);
 
-                        bool hasValidAnim = animData?.HasValidAnimation == true;
-                        var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
-                            inst.MeshRef.DisplayKey,
-                            _viewService.HttpClient,
-                            preferredGame,
-                            token,
-                            texMemo,
-                            matMemo,
-                            applySkinning: true,
-                            includeRawMeshForAnimation: hasValidAnim).ConfigureAwait(false);
-                        if (asset != null)
-                        {
+                            LbpAnimationData? animData = inst.AnimRef.HasValue
+                                ? await FetchAnimAsync(inst.AnimRef.Value.DisplayKey).ConfigureAwait(false)
+                                : null;
+
+                            bool hasValidAnim = animData?.HasValidAnimation == true;
+                            var asset = await LbpCommonMeshes.LoadMeshAssetAsync(
+                                inst.MeshRef.DisplayKey,
+                                _viewService.HttpClient,
+                                preferredGame,
+                                token,
+                                texMemo,
+                                matMemo,
+                                applySkinning: true,
+                                includeRawMeshForAnimation: hasValidAnim).ConfigureAwait(false);
+                            if (asset == null)
+                                return (Asset: (LbpCommonMeshes.LoadedLbpMeshAsset?)null, Key: inst.MeshRef.DisplayKey, HasAnim: false);
+
                             LbpCommonMeshes.BackdropAnimationInfo? animInfo = null;
+                            bool loadedAnim = false;
                             if (hasValidAnim && animData != null && asset.RawMeshData != null)
                             {
                                 animInfo = new LbpCommonMeshes.BackdropAnimationInfo(
                                     animData, inst.AnimPos, inst.AnimSpeed, inst.AnimLoop, inst.LoopStart, inst.LoopEnd);
-                                animLoaded++;
+                                loadedAnim = true;
                             }
 
-                            loaded.Add(asset with
-                            {
-                                WorldTransform = inst.WorldTransform,
-                                EditorColor = inst.EditorColor,
-                                Animation = animInfo
-                            });
-                            loadedDynamicKeys.Add(inst.MeshRef.DisplayKey);
+                            return (
+                                Asset: (LbpCommonMeshes.LoadedLbpMeshAsset?)(asset with
+                                {
+                                    WorldTransform = inst.WorldTransform,
+                                    EditorColor = inst.EditorColor,
+                                    Animation = animInfo
+                                }),
+                                Key: inst.MeshRef.DisplayKey,
+                                HasAnim: loadedAnim);
+                        }
+                        finally
+                        {
+                            backdropThrottle.Release();
+                        }
+                    })).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || _isCleanedUp) return;
+
+                    foreach (var (asset, key, loadedAnim) in dynResults)
+                    {
+                        if (asset != null)
+                        {
+                            loaded.Add(asset);
+                            loadedDynamicKeys.Add(key);
+                            if (loadedAnim) animLoaded++;
                             dynLoaded++;
                         }
                         else
@@ -1410,23 +1570,25 @@ namespace LbpArchiveToolkit.ViewModels
                     return;
                 }
 
-                // Fetch optional PSpriteLight falloff textures (reusing shared texture memo).
+                // Fetch optional PSpriteLight falloff textures in parallel (reusing shared memo + BCn path).
                 var lightFalloffs = new Dictionary<string, DecodedStickerImage>(StringComparer.OrdinalIgnoreCase);
-                foreach (var light in spriteLights)
+                var distinctFalloffRefs = spriteLights
+                    .Where(l => l.FalloffTexture.HasValue)
+                    .Select(l => l.FalloffTexture!.Value)
+                    .DistinctBy(r => r.DisplayKey, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (distinctFalloffRefs.Count > 0)
                 {
-                    if (!light.FalloffTexture.HasValue || token.IsCancellationRequested || _isCleanedUp) continue;
-                    string key = light.FalloffTexture.Value.DisplayKey;
-                    if (lightFalloffs.ContainsKey(key)) continue;
-                    if (texMemo.TryGetValue(key, out var cachedTex))
+                    var falloffResults = await Task.WhenAll(distinctFalloffRefs.Select(async texRef =>
                     {
-                        if (cachedTex.HasValue) lightFalloffs[key] = cachedTex.Value;
-                        continue;
+                        var img = await LbpCommonMeshes.FetchDecodedTextureAsync(
+                            texRef, null, null, _viewService.HttpClient, preferredGame, texMemo, token).ConfigureAwait(false);
+                        return (Key: texRef.DisplayKey, Img: img);
+                    })).ConfigureAwait(false);
+                    foreach (var (key, img) in falloffResults)
+                    {
+                        if (img.HasValue) lightFalloffs[key] = img.Value;
                     }
-                    byte[]? texBytes = await AssetDownloader.FetchResourceBytesAsync(
-                        key, _viewService.HttpClient, preferredGame, maxBytes: 4 * 1024 * 1024, token).ConfigureAwait(false);
-                    var decoded = texBytes != null ? PlanetTextureCompositor.DecodeStickerToBgra(texBytes) : null;
-                    texMemo[key] = decoded;
-                    if (decoded.HasValue) lightFalloffs[key] = decoded.Value;
                 }
 
                 await _viewService.InvokeOnUIThreadAsync(() =>
@@ -1574,7 +1736,11 @@ namespace LbpArchiveToolkit.ViewModels
                         {
                             var baked = bakedCache.GetOrAdd(
                                 (md, info.EditorColor),
-                                key => key.Mat.TryBakeDiffuse(prim.DiffuseGraphTextures, key.EditorColor, maxBakeDim: 256));
+                                key =>
+                                {
+                                    var bgraGraph = LbpCommonMeshes.EnsureBgraMap(prim.DiffuseGraphTextures);
+                                    return bgraGraph.Count > 0 ? key.Mat.TryBakeDiffuse(bgraGraph, key.EditorColor, maxBakeDim: 256) : null;
+                                });
                             if (baked.HasValue)
                             {
                                 bakedOverrides ??= new DecodedStickerImage?[asset.Primitives.Count];

@@ -1,11 +1,57 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Media3D;
 
 namespace LbpArchiveToolkit.Utils
 {
+    /// <summary>
+    /// Packed vertex layout matching <c>EarthD3D11Renderer.Vertex</c> byte-for-byte so D3D11 can
+    /// upload parsed meshes without round-tripping through WPF <see cref="MeshGeometry3D"/> collections.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LbpPackedVertex
+    {
+        public Vector3 Position;
+        public Vector3 Normal;
+        public Vector4 Tangent;
+        public Vector2 Uv0;
+        public Vector2 UvDecal;
+        public Vector2 Uv1;
+    }
+
+    public sealed class LbpRawPrimitiveGeometry
+    {
+        public required LbpPackedVertex[] Vertices { get; init; }
+        public required int[] Indices { get; init; }
+        public required bool HasValidPackedTangents { get; init; }
+        public int[]? SourceVertexIndices { get; init; }
+
+        public MeshGeometry3D ToWpfMesh()
+        {
+            int vCount = Vertices.Length;
+            var mesh = new MeshGeometry3D
+            {
+                Positions = new Point3DCollection(vCount),
+                Normals = new Vector3DCollection(vCount),
+                TextureCoordinates = new PointCollection(vCount),
+                TriangleIndices = new Int32Collection(Indices)
+            };
+            for (int i = 0; i < vCount; i++)
+            {
+                var v = Vertices[i];
+                mesh.Positions.Add(new Point3D(v.Position.X, v.Position.Y, v.Position.Z));
+                mesh.Normals.Add(new Vector3D(v.Normal.X, v.Normal.Y, v.Normal.Z));
+                mesh.TextureCoordinates.Add(new Point(v.Uv0.X, v.Uv0.Y));
+            }
+            mesh.Freeze();
+            return mesh;
+        }
+    }
     public sealed record LbpMeshPrimitive(
         LbpResourceRef? MaterialRef,
         int MinVert,
@@ -924,6 +970,100 @@ namespace LbpArchiveToolkit.Utils
             if (uv1List != null)
                 uv1Uvs = [.. uv1List];
             return mesh;
+        }
+
+        /// <summary>
+        /// Direct raw-array primitive builder bypassing WPF <see cref="MeshGeometry3D"/> Freezable
+        /// collections and using an <c>int[]</c> vertex remap table instead of a dictionary.
+        /// </summary>
+        public LbpRawPrimitiveGeometry? BuildRawGeometry(
+            LbpMeshPrimitive prim,
+            int uvChannel = 0,
+            bool includeSourceIndices = true)
+        {
+            int[] tris = ExpandTriangles(prim);
+            if (tris.Length < 3) return null;
+
+            var uvSource = uvChannel switch
+            {
+                -1 when UvDecal.Length == NumVerts => UvDecal,
+                1 when Uv1.Length == NumVerts => Uv1,
+                _ => Uv0
+            };
+            bool hasTangents = Tangents.Length == NumVerts;
+            bool hasDecal = UvDecal.Length == NumVerts;
+            bool hasUv1 = Uv1.Length == NumVerts;
+            bool hasNormals = Normals.Length == NumVerts;
+
+            int[] remap = new int[NumVerts];
+            Array.Fill(remap, -1);
+
+            var verts = new List<LbpPackedVertex>(Math.Min(NumVerts, tris.Length));
+            var indices = new int[tris.Length];
+            var srcList = includeSourceIndices ? new List<int>(Math.Min(NumVerts, tris.Length)) : null;
+            int outTri = 0;
+            int validPackedCount = 0;
+
+            for (int i = 0; i < tris.Length; i++)
+            {
+                int srcIdx = tris[i];
+                if ((uint)srcIdx >= (uint)NumVerts) return null;
+
+                int dstIdx = remap[srcIdx];
+                if (dstIdx < 0)
+                {
+                    dstIdx = verts.Count;
+                    remap[srcIdx] = dstIdx;
+                    srcList?.Add(srcIdx);
+
+                    var p = Positions[srcIdx];
+                    var n = hasNormals ? Normals[srcIdx] : new Vector3D(0, 1, 0);
+                    var nVec = n.LengthSquared > 1e-10
+                        ? Vector3.Normalize(new Vector3((float)n.X, (float)n.Y, (float)n.Z))
+                        : Vector3.UnitY;
+
+                    var tan = new Vector4(1, 0, 0, 1);
+                    if (hasTangents)
+                    {
+                        var pt = Tangents[srcIdx];
+                        if (pt.LengthSquared > 1e-8)
+                        {
+                            var tV = new Vector3((float)pt.X, (float)pt.Y, (float)pt.Z);
+                            tV -= nVec * Vector3.Dot(nVec, tV);
+                            if (tV.LengthSquared() > 1e-8f)
+                            {
+                                tan = new Vector4(Vector3.Normalize(tV), 1f);
+                                validPackedCount++;
+                            }
+                        }
+                    }
+
+                    var uv0 = uvSource[srcIdx];
+                    var duv = hasDecal ? UvDecal[srcIdx] : uv0;
+                    var uv1 = hasUv1 ? Uv1[srcIdx] : duv;
+
+                    verts.Add(new LbpPackedVertex
+                    {
+                        Position = new Vector3((float)p.X, (float)p.Y, (float)p.Z),
+                        Normal = nVec,
+                        Tangent = tan,
+                        Uv0 = new Vector2((float)uv0.X, (float)uv0.Y),
+                        UvDecal = new Vector2((float)duv.X, (float)duv.Y),
+                        Uv1 = new Vector2((float)uv1.X, (float)uv1.Y)
+                    });
+                }
+
+                indices[outTri++] = dstIdx;
+            }
+
+            if (outTri < 3) return null;
+            return new LbpRawPrimitiveGeometry
+            {
+                Vertices = [.. verts],
+                Indices = indices,
+                HasValidPackedTangents = hasTangents && validPackedCount >= verts.Count / 2,
+                SourceVertexIndices = srcList != null ? [.. srcList] : null
+            };
         }
 
         private static float ReadFloatBE(byte[] data, int offset) =>

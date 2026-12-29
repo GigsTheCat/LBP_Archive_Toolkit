@@ -114,7 +114,8 @@ namespace LbpArchiveToolkit
 
             lightsVisual.Transform = _lightsCameraTransform;
             BuildStarfield();
-            BuildGlobe(creatorHandle);
+            if (!_useD3D11)
+                BuildGlobe(creatorHandle);
             ApplyPlanetLighting();
             ApplyCamera();
 
@@ -680,9 +681,17 @@ namespace LbpArchiveToolkit
                 {
                     _d3dRenderer.SetGlobeAsset(_viewModel.RealEarthAsset, GlobeRadius, _viewModel.RealEarthEditorColor);
                 }
+                else if (_viewModel.BasePlanetBgra is { Length: > 0 } rawBgra && !_viewModel.ShowStickers)
+                {
+                    _d3dRenderer.SetGlobeProcedural(rawBgra, _viewModel.BasePlanetWidth, _viewModel.BasePlanetHeight, GlobeRadius);
+                }
                 else if (_lastProceduralPlanetBitmap != null)
                 {
                     _d3dRenderer.SetGlobeProcedural(_lastProceduralPlanetBitmap, GlobeRadius);
+                }
+                else if (_viewModel.BasePlanetBgra is { Length: > 0 } fallbackBgra)
+                {
+                    _d3dRenderer.SetGlobeProcedural(fallbackBgra, _viewModel.BasePlanetWidth, _viewModel.BasePlanetHeight, GlobeRadius);
                 }
 
                 RebuildStickerOverlay();
@@ -717,18 +726,37 @@ namespace LbpArchiveToolkit
         {
             if (!_viewModel.ShowStickers ||
                 !_viewModel.ShowLayers ||
-                _viewModel.RealEarthAsset == null ||
-                _viewModel.StickerOverlayBitmap == null)
+                _viewModel.RealEarthAsset == null)
             {
                 earthStickersVisual.Content = null;
-                _d3dRenderer?.SetStickerOverlay(null);
+                _d3dRenderer?.SetStickerOverlay((BitmapSource?)null);
                 RequestRender();
                 return;
             }
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.SetStickerOverlay(_viewModel.StickerOverlayBitmap);
+                if (_viewModel.EarthStickerBakePayload is { } bake)
+                {
+                    int applied = _d3dRenderer.SetStickerOverlayFromDecals(bake.Decals, bake.StickerCache, bake.UvBounds);
+                    _viewModel.ReportEarthStickersApplied(applied);
+                    RequestRender();
+                    return;
+                }
+                if (_viewModel.StickerOverlayBitmap != null)
+                {
+                    _d3dRenderer.SetStickerOverlay(_viewModel.StickerOverlayBitmap);
+                    RequestRender();
+                    return;
+                }
+                _d3dRenderer.SetStickerOverlay((BitmapSource?)null);
+                RequestRender();
+                return;
+            }
+
+            if (_viewModel.StickerOverlayBitmap == null)
+            {
+                earthStickersVisual.Content = null;
                 RequestRender();
                 return;
             }
@@ -782,10 +810,16 @@ namespace LbpArchiveToolkit
             if (!_useD3D11 || _d3dRenderer == null) return;
             if (!_viewModel.ShowStickers ||
                 !_viewModel.ShowMoon ||
-                _viewModel.RealMoonAsset == null ||
-                _viewModel.MoonStickerOverlayBitmap == null)
+                _viewModel.RealMoonAsset == null)
             {
-                _d3dRenderer.SetMoonStickerOverlay(null);
+                _d3dRenderer.SetMoonStickerOverlay((BitmapSource?)null);
+                RequestRender();
+                return;
+            }
+
+            if (_viewModel.MoonStickerBakePayload is { } bake)
+            {
+                _d3dRenderer.SetMoonStickerOverlayFromDecals(bake.Decals, bake.StickerCache, bake.UvBounds);
                 RequestRender();
                 return;
             }
@@ -902,7 +936,17 @@ namespace LbpArchiveToolkit
             _lastProceduralPlanetBitmap = bitmap;
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.UpdateProceduralGlobeTexture(bitmap);
+                if (!_d3dRenderer.UsesRealEarthStickers && !_d3dRenderer.HasGlobeDraws)
+                {
+                    if (_viewModel.BasePlanetBgra is { Length: > 0 } rawBgra && !_viewModel.ShowStickers)
+                        _d3dRenderer.SetGlobeProcedural(rawBgra, _viewModel.BasePlanetWidth, _viewModel.BasePlanetHeight, GlobeRadius);
+                    else
+                        _d3dRenderer.SetGlobeProcedural(bitmap, GlobeRadius);
+                }
+                else
+                {
+                    _d3dRenderer.UpdateProceduralGlobeTexture(bitmap);
+                }
                 RequestRender();
                 return;
             }

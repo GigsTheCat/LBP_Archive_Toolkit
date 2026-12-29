@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -28,24 +29,38 @@ namespace LbpArchiveToolkit.Utils
             byte[] pixels = new byte[width * height * 4];
             bool hasLayers = layerTextures != null && layerTextures.Count > 0;
 
-            for (int y = 0; y < height; y++)
+            // Precompute longitude trig & meridian grid mask once instead of per-pixel.
+            double[] uArr = new double[width];
+            double[] sinLon = new double[width];
+            double[] cosLon = new double[width];
+            bool[] isMeridian = new bool[width];
+            for (int x = 0; x < width; x++)
+            {
+                double u = (x + 0.5) / width;
+                double lon = u * Math.PI * 2.0;
+                uArr[x] = u;
+                sinLon[x] = Math.Sin(lon);
+                cosLon[x] = Math.Cos(lon);
+                isMeridian[x] = Math.Abs((u * 24.0) - Math.Round(u * 24.0)) < 0.022;
+            }
+
+            void RenderRow(int y)
             {
                 double v = (y + 0.5) / height;
                 double lat = (0.5 - v) * Math.PI;
                 double cosLat = Math.Cos(lat);
                 double sinLat = Math.Sin(lat);
                 double absLat = Math.Abs(sinLat);
-
                 bool isParallelLine = Math.Abs((v * 12.0) - Math.Round(v * 12.0)) < 0.025;
+                bool meridianBand = absLat < 0.92;
+                int rowOffset = y * width * 4;
 
                 for (int x = 0; x < width; x++)
                 {
-                    double u = (x + 0.5) / width;
-                    double lon = u * Math.PI * 2.0;
-
-                    double nx = cosLat * Math.Sin(lon);
+                    double u = uArr[x];
+                    double nx = cosLat * sinLon[x];
                     double ny = sinLat;
-                    double nz = cosLat * Math.Cos(lon);
+                    double nz = cosLat * cosLon[x];
 
                     double elev = SampleFbm3D(nx * 2.2, ny * 2.2, nz * 2.2, seed);
                     double detail = SampleFbm3D(nx * 6.5 + 11.3, ny * 6.5 - 4.7, nz * 6.5 + 2.1, seed ^ 0x5A3C);
@@ -96,8 +111,7 @@ namespace LbpArchiveToolkit.Utils
                     }
 
                     // Subtle stitched fabric/grid feel for LBP aesthetic
-                    bool isMeridianLine = Math.Abs((u * 24.0) - Math.Round(u * 24.0)) < 0.022 && absLat < 0.92;
-                    if (isParallelLine || isMeridianLine)
+                    if (isParallelLine || (meridianBand && isMeridian[x]))
                     {
                         r = LerpByte(r, 255, 0.08);
                         g = LerpByte(g, 255, 0.08);
@@ -113,13 +127,18 @@ namespace LbpArchiveToolkit.Utils
                         b = LerpByte(b, 255, ct);
                     }
 
-                    int offset = (y * width + x) * 4;
+                    int offset = rowOffset + x * 4;
                     pixels[offset + 0] = b;
                     pixels[offset + 1] = g;
                     pixels[offset + 2] = r;
                     pixels[offset + 3] = 255;
                 }
             }
+
+            if (width * height >= 16384)
+                Parallel.For(0, height, RenderRow);
+            else
+                for (int y = 0; y < height; y++) RenderRow(y);
 
             return pixels;
         }

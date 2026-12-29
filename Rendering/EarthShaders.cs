@@ -897,5 +897,70 @@ namespace LbpArchiveToolkit.Rendering
                 return gSourceTex.Sample(gSamplerClamp, input.Uv);
             }
             """;
+
+        public const string DecalBakeHlsl = """
+            cbuffer DecalCB : register(b0)
+            {
+                float4 gTintAndScorch; // rgb = linear tint * scorch, a = unused
+            };
+
+            Texture2D gDecalTex : register(t0);
+            SamplerState gSamplerClamp : register(s0);
+
+            struct VSInput
+            {
+                float2 PosUv : POSITION;
+                float2 TexUv : TEXCOORD0;
+            };
+
+            struct PSInput
+            {
+                float4 Position : SV_POSITION;
+                float2 Uv       : TEXCOORD0;
+            };
+
+            PSInput VS_Decal(VSInput input)
+            {
+                PSInput o;
+                o.Position = float4(input.PosUv.x * 2.0 - 1.0, 1.0 - input.PosUv.y * 2.0, 0.0, 1.0);
+                o.Uv = input.TexUv;
+                return o;
+            }
+
+            float3 SrgbToLinearExact(float3 c)
+            {
+                float3 lo = c / 12.92;
+                float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+                return lerp(lo, hi, step(0.04045, c));
+            }
+
+            float3 LinearToSrgbExact(float3 c)
+            {
+                c = saturate(c);
+                float3 lo = c * 12.92;
+                float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+                return lerp(lo, hi, step(0.0031308, c));
+            }
+
+            float4 PS_Decal(PSInput input) : SV_TARGET
+            {
+                float4 s = gDecalTex.Sample(gSamplerClamp, input.Uv);
+                float a = saturate(s.a);
+                if (a <= 0.004)
+                    discard;
+                float3 lin = saturate(SrgbToLinearExact(saturate(s.rgb)) * gTintAndScorch.rgb);
+                return float4(lin * a, a);
+            }
+
+            float4 PS_DecalResolve(PSInput input) : SV_TARGET
+            {
+                float4 c = gDecalTex.Sample(gSamplerClamp, input.Uv);
+                float a = saturate(c.a);
+                if (a <= 0.004)
+                    return float4(0.0, 0.0, 0.0, 0.0);
+                float3 srgb = LinearToSrgbExact(saturate(c.rgb / a));
+                return float4(srgb * a, a);
+            }
+            """;
     }
 }

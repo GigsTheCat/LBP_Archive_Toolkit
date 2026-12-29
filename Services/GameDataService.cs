@@ -55,20 +55,34 @@ namespace LbpArchiveToolkit.Services
             "NPUA81116", "NPEA00515", "NPJA00109", "NPHA80286" // Digital
         ];
 
-        private sealed class GameIndex
+        private sealed class GameIndex : IDisposable
         {
             public int GameVersion { get; init; }
             public Dictionary<uint, Sha1Digest> GuidToSha1 { get; } = new();
             public Dictionary<Sha1Digest, (GameFarcArchive Archive, GameFarcArchive.FatLocation Location)> Assets { get; } = new();
+            public List<GameFarcArchive> OpenedArchives { get; } = new();
             public int MapCount { get; set; }
             public int ArchiveCount { get; set; }
+
+            public void Dispose()
+            {
+                foreach (var archive in OpenedArchives)
+                    archive.Dispose();
+                OpenedArchives.Clear();
+            }
         }
 
-        private sealed class LoadedIndexes
+        private sealed class LoadedIndexes : IDisposable
         {
             public string Signature { get; init; } = string.Empty;
             public Dictionary<int, GameIndex> ByGame { get; } = new();
             public bool HasAnyData => ByGame.Values.Any(g => g.GuidToSha1.Count > 0 && g.Assets.Count > 0);
+
+            public void Dispose()
+            {
+                foreach (var idx in ByGame.Values)
+                    idx.Dispose();
+            }
         }
 
         private static readonly System.Threading.Lock _indexLock = new();
@@ -88,10 +102,13 @@ namespace LbpArchiveToolkit.Services
         /// </summary>
         public static void InvalidateCache()
         {
+            LoadedIndexes? old;
             lock (_indexLock)
             {
+                old = _cached;
                 _cached = null;
             }
+            old?.Dispose();
         }
 
         /// <summary>
@@ -243,15 +260,19 @@ namespace LbpArchiveToolkit.Services
         private static LoadedIndexes GetOrBuildIndexes()
         {
             string signature = GetCurrentConfigSignature();
+            LoadedIndexes? old = null;
+            LoadedIndexes result;
             lock (_indexLock)
             {
                 if (_cached != null && string.Equals(_cached.Signature, signature, StringComparison.OrdinalIgnoreCase))
                     return _cached;
 
-                var loaded = BuildIndexes(signature);
-                _cached = loaded;
-                return loaded;
+                old = _cached;
+                result = BuildIndexes(signature);
+                _cached = result;
             }
+            old?.Dispose();
+            return result;
         }
 
         private static LoadedIndexes BuildIndexes(string signature)
@@ -320,6 +341,10 @@ namespace LbpArchiveToolkit.Services
                 {
                     result.ByGame[spec.Version] = index;
                 }
+                else
+                {
+                    index.Dispose();
+                }
             }
 
             return result;
@@ -363,13 +388,19 @@ namespace LbpArchiveToolkit.Services
                 if (archive == null) continue;
 
                 index.ArchiveCount++;
+                bool anyUsed = false;
                 foreach (var kvp in archive.Entries)
                 {
                     if (neededHashes.Contains(kvp.Key))
                     {
                         index.Assets[kvp.Key] = (archive, kvp.Value);
+                        anyUsed = true;
                     }
                 }
+                if (anyUsed)
+                    index.OpenedArchives.Add(archive);
+                else
+                    archive.Dispose();
             }
 
             return index;
