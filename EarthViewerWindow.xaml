@@ -9,20 +9,17 @@
     <Grid Margin="18,16,18,18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <DockPanel Grid.Row="0" Margin="0,0,0,10">
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="10,4" Margin="0,0,8,0">
-                    <TextBlock Text="{Binding UserLocationText}" Foreground="{DynamicResource FgSecondary}" FontSize="11" FontWeight="SemiBold"/>
-                </Border>
-                <Border Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="10,4">
-                    <TextBlock Text="{Binding PlanetsArchiveStatusText}" Foreground="{DynamicResource LbpCyan}" FontSize="11" FontWeight="SemiBold"/>
-                </Border>
+                <Button Content="IMPORT TO GAME" Command="{Binding ImportPlanetToGameCommand}" Style="{DynamicResource BtnExtract}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Import this creator's Earth into My Planets → My Earths in your RPCS3 LBP2 or LBP3 save."/>
+                <Button Content="EXPORT PLANET" Command="{Binding ExportPlanetCommand}" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Save this creator's raw user.planets (.LVL) resource file to disk."/>
+                <Button Content="RESET VIEW" Click="BtnResetView_Click" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0"/>
+                <Button Content="REFRESH" Command="{Binding RefreshCommand}" Style="{DynamicResource BtnActionBlue}" Padding="11,5" FontSize="11"/>
             </StackPanel>
 
             <StackPanel>
@@ -34,57 +31,8 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Controls Toolbar -->
-        <ContentControl Grid.Row="1" Style="{DynamicResource PopitCard}" Padding="12,8" Margin="0,0,0,12">
-            <DockPanel LastChildFill="True">
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-                    <Button Content="IMPORT TO GAME" Command="{Binding ImportPlanetToGameCommand}" Style="{DynamicResource BtnExtract}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Import this creator's Earth into My Planets → My Earths in your RPCS3 LBP2 or LBP3 save."/>
-                    <Button Content="EXPORT PLANET" Command="{Binding ExportPlanetCommand}" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0" ToolTip="Save this creator's raw user.planets (.LVL) resource file to disk."/>
-                    <Button Content="RESET VIEW" Click="BtnResetView_Click" Style="{DynamicResource BtnSecondary}" Padding="11,5" FontSize="11" Margin="0,0,6,0"/>
-                    <Button Content="REFRESH" Command="{Binding RefreshCommand}" Style="{DynamicResource BtnActionBlue}" Padding="11,5" FontSize="11"/>
-                </StackPanel>
-
-                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="PROJECTION" Foreground="{DynamicResource FgSecondary}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" Margin="0,2,6,2"/>
-                    <ComboBox SelectedIndex="{Binding ProjectionModeIndex}" Width="155" Margin="0,2,12,2" ToolTip="Switch how dry.db uint16 locationX/locationY values map onto the sphere.">
-                        <ComboBoxItem Content="Spherical (dry.db)"/>
-                        <ComboBoxItem Content="Signed (±32768)"/>
-                        <ComboBoxItem Content="Crater Ring (LBP)"/>
-                    </ComboBox>
-
-                    <TextBlock Text="GAME" Foreground="{DynamicResource FgSecondary}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" Margin="0,2,6,2"/>
-                    <ComboBox SelectedIndex="{Binding GameFilterIndex}" Width="98" Margin="0,2,12,2">
-                        <ComboBoxItem Content="All Games"/>
-                        <ComboBoxItem Content="LBP1"/>
-                        <ComboBoxItem Content="LBP2"/>
-                        <ComboBoxItem Content="LBP3"/>
-                    </ComboBox>
-
-                    <TextBlock Text="RENDER" Foreground="{DynamicResource FgSecondary}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" Margin="0,2,6,2"/>
-                    <ComboBox SelectedIndex="{Binding RenderGameModeIndex}" Width="78" Margin="0,2,12,2"
-                              ToolTip="Choose which game's assets (.gmat / .mol / .tex) to prefer when rendering this Earth. Missing assets fall back automatically.">
-                        <ComboBoxItem Content="Auto"/>
-                        <ComboBoxItem Content="LBP2"/>
-                        <ComboBoxItem Content="LBP3"/>
-                    </ComboBox>
-
-                    <CheckBox Content="Sub-levels" IsChecked="{Binding ShowSubLevels}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2"/>
-                    <CheckBox Content="Pins" IsChecked="{Binding ShowPins}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2"/>
-                    <CheckBox Content="Layers" IsChecked="{Binding ShowLayers}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply Planet Material elevation layers (0–4) from PMaterialOverride onto the real earth2 mesh (or procedural bands)."/>
-                    <CheckBox Content="Moon" IsChecked="{Binding ShowMoon}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Show the creator's Moon (moon2, layers -1/-2) when local game data is configured."/>
-                    <CheckBox Content="Stickers" IsChecked="{Binding ShowStickers}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Composite stickers parsed from user.planets (.LVL) onto the Earth texture."/>
-                    <CheckBox Content="Decors" IsChecked="{Binding ShowDecorations}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Render 3D decoration meshes parsed from user.planets (GUID assets require local game data)."/>
-                    <CheckBox Content="Game badges" IsChecked="{Binding UseAuthenticBadges}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Use authentic LBP badge meshes (CommonMeshes) when local game data is configured."/>
-                    <CheckBox Content="Avatar" IsChecked="{Binding ShowAvatar}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Show the creator's polaroid avatar photo above the Earth."/>
-                    <CheckBox Content="Lighting" IsChecked="{Binding UsePlanetLighting}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Apply lighting parsed from the creator's planet PLevelSettings to the planet."/>
-                    <CheckBox Content="Backdrop" IsChecked="{Binding ShowBackground}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,10,2" ToolTip="Load and render the creator's planet backdrop plan/mesh and sprite lights when local game data is configured."/>
-                    <CheckBox Content="Auto-rotate" IsChecked="{Binding AutoRotate}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,4,2"/>
-                </WrapPanel>
-            </DockPanel>
-        </ContentControl>
-
         <!-- Main 3-Column Layout -->
-        <Grid Grid.Row="2">
+        <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="260" MinWidth="200"/>
                 <ColumnDefinition Width="12"/>
@@ -182,196 +130,155 @@
             </ContentControl>
 
             <!-- Center Column: 3D Earth Viewport -->
-            <Border x:Name="viewportBorder" Grid.Column="2" CornerRadius="14" ClipToBounds="True"
-                    BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" Background="#060811">
-                <Grid x:Name="viewportContainer" Background="#060811" SizeChanged="ViewportContainer_SizeChanged">
-                    <Grid x:Name="viewportHost" HorizontalAlignment="Center" VerticalAlignment="Center" ClipToBounds="True"
-                          SizeChanged="ViewportHost_SizeChanged"
-                          MouseLeftButtonDown="Viewport_MouseLeftButtonDown"
-                          MouseLeftButtonUp="Viewport_MouseLeftButtonUp"
-                          MouseMove="Viewport_MouseMove"
-                          MouseWheel="Viewport_MouseWheel"
-                          MouseLeave="Viewport_MouseLeave"
-                          Cursor="Hand">
-                        <Grid.Background>
-                            <RadialGradientBrush x:Name="viewportBgBrush" Center="0.5,0.45" RadiusX="0.78" RadiusY="0.78">
-                                <GradientStop x:Name="bgStopInner" Color="#19233D" Offset="0.0"/>
-                                <GradientStop x:Name="bgStopMid" Color="#0D1224" Offset="0.58"/>
-                                <GradientStop x:Name="bgStopOuter" Color="#060811" Offset="1.0"/>
-                            </RadialGradientBrush>
-                        </Grid.Background>
-                    <!-- Procedural Starfield -->
-                    <Canvas x:Name="starfieldCanvas" IsHitTestVisible="False"/>
+            <controls:EarthViewportControl x:Name="earthViewportControl" Grid.Column="2"/>
 
-                    <!-- Subtle 2D atmospheric halo tightly hugging the sphere limb (avoids D3D9 alpha-sorting artifacts) -->
-                    <Ellipse x:Name="atmosphereHalo" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center" Width="380" Height="380">
-                        <Ellipse.Fill>
-                            <RadialGradientBrush>
-                                <GradientStop x:Name="haloStop0" Color="#0038A8FF" Offset="0.0"/>
-                                <GradientStop x:Name="haloStop1" Color="#0038A8FF" Offset="0.72"/>
-                                <GradientStop x:Name="haloStop2" Color="#385CC4FF" Offset="0.86"/>
-                                <GradientStop x:Name="haloStop3" Color="#002266CC" Offset="1.0"/>
-                            </RadialGradientBrush>
-                        </Ellipse.Fill>
-                    </Ellipse>
+            <!-- Right Column: Selected Level or Creator Detail Card -->
+            <Grid Grid.Column="4">
+                <ContentControl Style="{DynamicResource PopitCard}" Padding="16"
+                                Visibility="{Binding IsLevelDetailsVisible, Converter={StaticResource BoolToVis}}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
 
-                    <!-- Direct3D 11 Hardware Viewport (D3DImage shared surface, zero airspace issues, 4x MSAA + HLSL shaders) -->
-                    <Image x:Name="d3dViewportImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"
-                           RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                        <controls:LevelIconBadge Grid.Row="0" Margin="0,0,0,12"
+                                                 IconSource="{Binding SelectedSlot.IconSource}"
+                                                 IsLocked="{Binding SelectedSlot.Level.IsLocked, FallbackValue=False}"
+                                                 IsMmPick="{Binding SelectedSlot.Level.IsMmPick, FallbackValue=False}"
+                                                 IconScale="{Binding SelectedIconScale}"
+                                                 IconStatusText="{Binding SelectedIconStatusText}"
+                                                 IsHearted="{Binding SelectedIsHearted}"
+                                                 CopyImageCommand="{Binding CopyImageCommand}"
+                                                 SaveImageCommand="{Binding SaveImageCommand}"/>
 
-                    <!-- Native WPF 3D Viewport (runtime fallback if D3D11/D3D9Ex interop is unavailable) -->
-                    <Viewport3D x:Name="earthViewport" ClipToBounds="True">
-                        <Viewport3D.Camera>
-                            <!-- hFOV 88.326° at 16:9 matches exact RSX Earth View vFOV = 1.0 rad (57.2958°). -->
-                            <PerspectiveCamera x:Name="earthCamera" FieldOfView="88.326" NearPlaneDistance="0.1" FarPlaneDistance="200"/>
-                        </Viewport3D.Camera>
-
-                        <ModelVisual3D x:Name="lightsVisual">
-                            <ModelVisual3D.Content>
-                                <Model3DGroup>
-                                    <AmbientLight Color="#5A647A"/>
-                                    <DirectionalLight Color="#FFF4DC" Direction="-0.6,-0.35,-0.72"/>
-                                    <DirectionalLight Color="#3D6EA8" Direction="0.7,0.4,0.45"/>
-                                </Model3DGroup>
-                            </ModelVisual3D.Content>
-                        </ModelVisual3D>
-
-                        <ModelVisual3D x:Name="backdropVisual"/>
-                        <ModelVisual3D x:Name="globeVisual"/>
-                        <ModelVisual3D x:Name="earthStickersVisual"/>
-                        <ModelVisual3D x:Name="moonVisual"/>
-                        <ModelVisual3D x:Name="decorationsVisual"/>
-                        <ModelVisual3D x:Name="polaroidVisual"/>
-                        <ModelVisual3D x:Name="badgesVisual"/>
-                    </Viewport3D>
-
-                    <!-- Hover Pill Overlay -->
-                    <Border x:Name="hoverTooltip" IsHitTestVisible="False" Visibility="Collapsed"
-                            HorizontalAlignment="Left" VerticalAlignment="Top"
-                            Background="#E6121726" BorderBrush="{DynamicResource LbpCyan}" BorderThickness="1.5"
-                            CornerRadius="8" Padding="10,6">
-                        <StackPanel>
-                            <TextBlock x:Name="hoverTitle" Foreground="White" FontWeight="Bold" FontSize="12"/>
-                            <TextBlock x:Name="hoverMeta" Foreground="{DynamicResource LbpCyan}" FontSize="10" FontWeight="SemiBold"/>
+                        <StackPanel Grid.Row="1" Margin="0,0,0,10">
+                            <TextBlock Text="{Binding SelectedSlot.Level.LevelName, TargetNullValue='Select a level'}"
+                                       Foreground="{DynamicResource FgPrimary}" FontWeight="Black" FontSize="16"
+                                       TextWrapping="Wrap" TextAlignment="Center"/>
+                            <TextBlock Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="12"
+                                       TextAlignment="Center" Margin="0,4,0,0"
+                                       Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}">
+                                <Run Text="{Binding SelectedSlot.GameLabel, Mode=OneWay}"/>
+                                <Run Text=" · "/>
+                                <Run Text="{Binding SelectedSlot.Level.Date, Mode=OneWay}"/>
+                                <Run Text=" · "/>
+                                <Run Text="{Binding SelectedSlot.Level.Genre, Mode=OneWay}"/>
+                            </TextBlock>
+                            <TextBlock Text="{Binding SelectedSlot.StatsSummary}"
+                                       Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" FontSize="11"
+                                       TextAlignment="Center" Margin="0,4,0,0"
+                                       Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}"/>
+                            <TextBlock Foreground="{DynamicResource LbpOrange}" FontWeight="SemiBold" FontSize="11"
+                                       TextAlignment="Center" Margin="0,4,0,0"
+                                       Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}">
+                                <Run Text="Coords: "/>
+                                <Run Text="{Binding SelectedSlot.CoordinatesText, Mode=OneWay}"/>
+                                <Run Text="  ·  "/>
+                                <Run Text="{Binding SelectedSlot.FlagsSummary, Mode=OneWay}"/>
+                            </TextBlock>
                         </StackPanel>
-                    </Border>
 
-                    <!-- Legend -->
-                    <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="12" Padding="10,6"
-                            Background="#CC0E1321" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8"
-                            IsHitTestVisible="False">
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="9" Height="9" Fill="#FF9838" Margin="0,0,5,0"/>
-                            <TextBlock Text="LBP1" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
-                            <Ellipse Width="9" Height="9" Fill="#35C6FF" Margin="0,0,5,0"/>
-                            <TextBlock Text="LBP2" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
-                            <Ellipse Width="9" Height="9" Fill="#FF5CA8" Margin="0,0,5,0"/>
-                            <TextBlock Text="LBP3" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
-                            <Ellipse Width="9" Height="9" Fill="#FFD447" Margin="0,0,5,0"/>
-                            <TextBlock Text="Adventure / MM Pick" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold"/>
+                        <DockPanel Grid.Row="2" Margin="0,0,0,12">
+                            <TextBlock DockPanel.Dock="Top" Text="DESCRIPTION" Foreground="{DynamicResource LbpPink}" FontWeight="Black" FontSize="11" Margin="0,0,0,6"/>
+                            <Border Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" CornerRadius="10" Padding="10">
+                                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                    <TextBlock Text="{Binding SelectedLevelDescription}" Foreground="{DynamicResource FgPrimary}" FontSize="13" TextWrapping="Wrap" LineHeight="19"/>
+                                </ScrollViewer>
+                            </Border>
+                        </DockPanel>
+
+                        <StackPanel Grid.Row="3">
+                            <Button Content="{Binding HeartLevelButtonText}" Command="{Binding HeartLevelCommand}" Style="{DynamicResource BtnSecondary}" Margin="0,0,0,6" Padding="10,5" FontSize="12"/>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Button Grid.Column="0" Content="COPY ID" Command="{Binding CopyLevelIdCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
+                                <Button Grid.Column="2" Content="COPY HASH" Command="{Binding CopyHashCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
+                            </Grid>
+                            <Button Content="EXTRACT &amp; BACKUP" Command="{Binding ExtractLevelCommand}" Style="{DynamicResource BtnExtract}" Margin="0,0,0,6" Padding="10,6" FontSize="12"/>
+                            <Button Content="VIEW CREATOR'S LEVELS" Command="{Binding ViewCreatorLevelsCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
                         </StackPanel>
-                    </Border>
-
-                    <!-- Empty / Loading Overlay -->
-                    <TextBlock Text="No levels match the current filter."
-                               HorizontalAlignment="Center" VerticalAlignment="Center"
-                               Foreground="White" FontSize="15" FontWeight="Bold" Opacity="0.7"
-                               IsHitTestVisible="False">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock">
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                                <Style.Triggers>
-                                    <MultiDataTrigger>
-                                        <MultiDataTrigger.Conditions>
-                                            <Condition Binding="{Binding VisibleSlots.Count}" Value="0"/>
-                                            <Condition Binding="{Binding IsLoading}" Value="False"/>
-                                        </MultiDataTrigger.Conditions>
-                                        <Setter Property="Visibility" Value="Visible"/>
-                                    </MultiDataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
                     </Grid>
-                </Grid>
-            </Border>
+                </ContentControl>
 
-            <!-- Right Column: Selected Level Detail Card -->
-            <ContentControl Grid.Column="4" Style="{DynamicResource PopitCard}" Padding="16">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
+                <ContentControl Style="{DynamicResource PopitCard}" Padding="16"
+                                Visibility="{Binding IsCreatorSelected, Converter={StaticResource BoolToVis}}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
 
-                    <controls:LevelIconBadge Grid.Row="0" Margin="0,0,0,12"
-                                             IconSource="{Binding SelectedSlot.IconSource}"
-                                             IsLocked="{Binding SelectedSlot.Level.IsLocked, FallbackValue=False}"
-                                             IsMmPick="{Binding SelectedSlot.Level.IsMmPick, FallbackValue=False}"
-                                             IconScale="{Binding SelectedIconScale}"
-                                             IconStatusText="{Binding SelectedIconStatusText}"
-                                             IsHearted="{Binding SelectedIsHearted}"
-                                             CopyImageCommand="{Binding CopyImageCommand}"
-                                             SaveImageCommand="{Binding SaveImageCommand}"/>
-
-                    <StackPanel Grid.Row="1" Margin="0,0,0,10">
-                        <TextBlock Text="{Binding SelectedSlot.Level.LevelName, TargetNullValue='Select a level'}"
-                                   Foreground="{DynamicResource FgPrimary}" FontWeight="Black" FontSize="16"
-                                   TextWrapping="Wrap" TextAlignment="Center"/>
-                        <TextBlock Foreground="{DynamicResource LbpCyan}" FontWeight="Bold" FontSize="12"
-                                   TextAlignment="Center" Margin="0,4,0,0"
-                                   Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}">
-                            <Run Text="{Binding SelectedSlot.GameLabel, Mode=OneWay}"/>
-                            <Run Text=" · "/>
-                            <Run Text="{Binding SelectedSlot.Level.Date, Mode=OneWay}"/>
-                            <Run Text=" · "/>
-                            <Run Text="{Binding SelectedSlot.Level.Genre, Mode=OneWay}"/>
-                        </TextBlock>
-                        <TextBlock Text="{Binding SelectedSlot.StatsSummary}"
-                                   Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" FontSize="11"
-                                   TextAlignment="Center" Margin="0,4,0,0"
-                                   Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}"/>
-                        <TextBlock Foreground="{DynamicResource LbpOrange}" FontWeight="SemiBold" FontSize="11"
-                                   TextAlignment="Center" Margin="0,4,0,0"
-                                   Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}">
-                            <Run Text="Coords: "/>
-                            <Run Text="{Binding SelectedSlot.CoordinatesText, Mode=OneWay}"/>
-                            <Run Text="  ·  "/>
-                            <Run Text="{Binding SelectedSlot.FlagsSummary, Mode=OneWay}"/>
-                        </TextBlock>
-                    </StackPanel>
-
-                    <DockPanel Grid.Row="2" Margin="0,0,0,12">
-                        <TextBlock DockPanel.Dock="Top" Text="DESCRIPTION" Foreground="{DynamicResource LbpPink}" FontWeight="Black" FontSize="11" Margin="0,0,0,6"/>
-                        <Border Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" CornerRadius="10" Padding="10">
-                            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <TextBlock Text="{Binding SelectedLevelDescription}" Foreground="{DynamicResource FgPrimary}" FontSize="13" TextWrapping="Wrap" LineHeight="19"/>
-                            </ScrollViewer>
+                        <!-- Polaroid Avatar Preview -->
+                        <Border Grid.Row="0" Width="164" Height="180" HorizontalAlignment="Center" Margin="0,4,0,14"
+                                Background="#C2BDC8" BorderBrush="#9E97A8" BorderThickness="1" CornerRadius="3" Padding="10,10,10,26">
+                            <Border Background="#1B2233" ClipToBounds="True">
+                                <Grid>
+                                    <Image Source="{Binding CreatorAvatarSource}" Stretch="UniformToFill"
+                                           Visibility="{Binding HasCreatorAvatar, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Text="No Avatar" Foreground="#8892A8" FontSize="12" FontWeight="SemiBold"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasCreatorAvatar}" Value="False">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </Border>
                         </Border>
-                    </DockPanel>
 
-                    <StackPanel Grid.Row="3">
-                        <Button Content="{Binding HeartLevelButtonText}" Command="{Binding HeartLevelCommand}" Style="{DynamicResource BtnSecondary}" Margin="0,0,0,6" Padding="10,5" FontSize="12"/>
-                        <Grid Margin="0,0,0,6">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="6"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Content="COPY ID" Command="{Binding CopyLevelIdCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
-                            <Button Grid.Column="2" Content="COPY HASH" Command="{Binding CopyHashCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
-                        </Grid>
-                        <Button Content="EXTRACT &amp; BACKUP" Command="{Binding ExtractLevelCommand}" Style="{DynamicResource BtnExtract}" Margin="0,0,0,6" Padding="10,6" FontSize="12"/>
-                        <Button Content="VIEW CREATOR'S LEVELS" Command="{Binding ViewCreatorLevelsCommand}" Style="{DynamicResource BtnActionBlue}" Padding="10,5" FontSize="11"/>
-                    </StackPanel>
-                </Grid>
-            </ContentControl>
+                        <StackPanel Grid.Row="1" Margin="0,0,0,12">
+                            <TextBlock Text="CREATOR PROFILE" Foreground="{DynamicResource LbpPink}" FontWeight="Black" FontSize="11" TextAlignment="Center" Margin="0,0,0,4"/>
+                            <TextBlock Text="{Binding CreatorHandle}" Foreground="{DynamicResource LbpCyan}" FontWeight="Black" FontSize="18" TextWrapping="Wrap" TextAlignment="Center"/>
+                            <TextBlock Text="{Binding UserStatsText}" Foreground="{DynamicResource FgPrimary}" FontWeight="SemiBold" FontSize="12" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0"/>
+                            <TextBlock Text="{Binding UserLocationText}" Foreground="{DynamicResource LbpOrange}" FontWeight="SemiBold" FontSize="11" TextAlignment="Center" Margin="0,4,0,0"/>
+                            <TextBlock Text="{Binding CreatorCommentsText}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" FontSize="11" TextAlignment="Center" Margin="0,2,0,0"/>
+                        </StackPanel>
+
+                        <Border Grid.Row="2" Background="{DynamicResource BgCardDarker}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" CornerRadius="10" Padding="10" Margin="0,0,0,12" VerticalAlignment="Top">
+                            <StackPanel>
+                                <TextBlock Text="PLANET ARCHIVE" Foreground="{DynamicResource LbpPink}" FontWeight="Black" FontSize="10" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding PlanetsArchiveStatusText}" Foreground="{DynamicResource FgSecondary}" FontSize="12" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel Grid.Row="3">
+                            <Button Content="{Binding HeartCreatorButtonText}" Command="{Binding HeartCreatorCommand}" Style="{DynamicResource BtnSecondary}" Margin="0,0,0,6" Padding="10,6" FontSize="12"/>
+                            <Button Content="VIEW CONTRIBUTIONS" Command="{Binding ViewCreatorContributionsCommand}"
+                                    Visibility="{Binding HasContributorsTable, Converter={StaticResource BoolToVis}}"
+                                    Style="{DynamicResource BtnActionBlue}" Margin="0,0,0,6" Padding="10,5" FontSize="11"/>
+                            <Button Content="VIEW OBJECTS BY" Command="{Binding ViewCreatorObjectsCommand}"
+                                    Visibility="{Binding HasObjectContributorsTable, Converter={StaticResource BoolToVis}}"
+                                    Style="{DynamicResource BtnActionBlue}" Margin="0,0,0,6" Padding="10,5" FontSize="11"/>
+                            <Button Content="VIEW CREATOR'S LEVELS" Command="{Binding ViewCreatorLevelsCommand}"
+                                    Style="{DynamicResource BtnActionBlue}" Margin="0,0,0,6" Padding="10,5" FontSize="11"/>
+                            <Button Content="DOWNLOAD ALL LEVELS" Command="{Binding DownloadAllCreatorLevelsCommand}"
+                                    Style="{DynamicResource BtnExtract}" Margin="0,0,0,6" Padding="10,6" FontSize="12"/>
+                            <Button Content="← BACK TO LEVEL" Command="{Binding BackToLevelCommand}"
+                                    Visibility="{Binding HasSelectedSlot, Converter={StaticResource BoolToVis}}"
+                                    Style="{DynamicResource BtnSecondary}" Padding="10,5" FontSize="11"/>
+                        </StackPanel>
+                    </Grid>
+                </ContentControl>
+            </Grid>
         </Grid>
 
         <!-- Footer Status -->
-        <DockPanel Grid.Row="3" Margin="0,10,0,0">
+        <DockPanel Grid.Row="2" Margin="0,10,0,0">
             <Button DockPanel.Dock="Right" Content="CLOSE" Command="{Binding CloseCommand}" Style="{DynamicResource BtnPink}" MinWidth="96" Padding="12,5" FontSize="12"/>
             <TextBlock Text="{Binding StatusText}" Foreground="{DynamicResource FgSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         </DockPanel>

@@ -412,7 +412,7 @@ namespace LbpArchiveToolkit
                 return;
             }
 
-            new EarthViewerWindow(npHandle, this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
+            new EarthViewerWindow(npHandle, this, _viewModel.GameIndex) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
         }
 
         private async Task OpenCreatorEarthWithPatchPromptAsync(string npHandle)
@@ -435,7 +435,7 @@ namespace LbpArchiveToolkit
 
             if (shouldOpen && IsLoaded)
             {
-                new EarthViewerWindow(npHandle, this) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
+                new EarthViewerWindow(npHandle, this, _viewModel.GameIndex) { Owner = ResolveOwnerWindow(this) }.ShowDialog();
             }
         }
         public void OpenPlaylists() => new PlaylistsWindow(this) { Owner = this }.ShowDialog();

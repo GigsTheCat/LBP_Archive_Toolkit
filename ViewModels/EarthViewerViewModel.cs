@@ -217,13 +217,47 @@ namespace LbpArchiveToolkit.ViewModels
                     BackdropModelUpdated?.Invoke();
                 }
             }
-        } = false;
+        } = true;
 
         private CreatorEarthData? _earthData;
         private List<EarthSlotItem> _allSlots = [];
 
         public string CreatorHandle => _creatorHandle;
         public string WindowTitle => $"Earth Viewer — {_creatorHandle}";
+
+        public bool IsCreatorSelected
+        {
+            get => field;
+            set
+            {
+                if (SetProperty(ref field, value))
+                {
+                    OnPropertyChanged(nameof(IsLevelDetailsVisible));
+                }
+            }
+        }
+
+        public bool IsLevelDetailsVisible => !IsCreatorSelected;
+
+        public bool IsCreatorHearted =>
+            !string.IsNullOrWhiteSpace(_creatorHandle) && HeartedCreatorsManager.IsHearted(_creatorHandle);
+
+        public string HeartCreatorButtonText =>
+            IsCreatorHearted ? "♡ UNHEART CREATOR" : "♥ HEART CREATOR";
+
+        public bool HasContributorsTable => _viewService.HasContributorsTable;
+        public bool HasObjectContributorsTable => _viewService.HasObjectContributorsTable;
+
+        public string CreatorCommentsText =>
+            UserInfo == null ? string.Empty : (UserInfo.CommentsEnabled ? "Comments enabled" : "Comments disabled");
+
+        public void SelectCreator()
+        {
+            IsCreatorSelected = true;
+            OnPropertyChanged(nameof(IsCreatorHearted));
+            OnPropertyChanged(nameof(HeartCreatorButtonText));
+            OnPropertyChanged(nameof(CreatorCommentsText));
+        }
 
         public EarthUserInfo? UserInfo
         {
@@ -236,6 +270,9 @@ namespace LbpArchiveToolkit.ViewModels
                     OnPropertyChanged(nameof(PlanetsArchiveStatusText));
                     OnPropertyChanged(nameof(UserLocationText));
                     OnPropertyChanged(nameof(HasPlanetsResource));
+                    OnPropertyChanged(nameof(CreatorCommentsText));
+                    OnPropertyChanged(nameof(IsCreatorHearted));
+                    OnPropertyChanged(nameof(HeartCreatorButtonText));
                     InvalidateCommands();
                 }
             }
@@ -338,7 +375,11 @@ namespace LbpArchiveToolkit.ViewModels
                 if (SetProperty(ref field, value))
                 {
                     if (previous != null) previous.IsSelected = false;
-                    if (value != null) value.IsSelected = true;
+                    if (value != null)
+                    {
+                        value.IsSelected = true;
+                        IsCreatorSelected = false;
+                    }
 
                     OnPropertyChanged(nameof(HasSelectedSlot));
                     OnPropertyChanged(nameof(SelectedLevelDescription));
@@ -473,6 +514,11 @@ namespace LbpArchiveToolkit.ViewModels
         public ICommand ExportPlanetCommand { get; }
         public ICommand ImportPlanetToGameCommand { get; }
         public ICommand ViewCreatorLevelsCommand { get; }
+        public ICommand HeartCreatorCommand { get; }
+        public ICommand ViewCreatorContributionsCommand { get; }
+        public ICommand ViewCreatorObjectsCommand { get; }
+        public ICommand DownloadAllCreatorLevelsCommand { get; }
+        public ICommand BackToLevelCommand { get; }
         public ICommand CopyLevelIdCommand { get; }
         public ICommand CopyHashCommand { get; }
         public ICommand HeartLevelCommand { get; }
@@ -495,10 +541,17 @@ namespace LbpArchiveToolkit.ViewModels
         public event Action<byte[], string>? RequestImportPlanet;
         public event Action? RequestClose;
 
-        public EarthViewerViewModel(string creatorHandle, IViewService viewService) : base(viewService)
+        public EarthViewerViewModel(string creatorHandle, IViewService viewService, int initialGameFilterIndex = 0) : base(viewService)
         {
             _creatorHandle = creatorHandle ?? string.Empty;
             _viewService = viewService;
+            GameFilterIndex = Math.Clamp(initialGameFilterIndex, 0, 3);
+            RenderGameModeIndex = GameFilterIndex switch
+            {
+                2 => 1, // LBP2
+                3 => 2, // LBP3
+                _ => 0  // Auto (All Games / LBP1)
+            };
 
             RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(), _ => !IsLoading, ex => StatusText = $"Load failed: {ex.Message}");
             ExportPlanetCommand = new AsyncRelayCommand(_ => ExportPlanetAsync(), _ => !IsLoading && HasPlanetsResource,
@@ -510,6 +563,29 @@ namespace LbpArchiveToolkit.ViewModels
                 RequestClose?.Invoke();
                 _viewService.InitiateCreatorSearch(_creatorHandle);
             }, _ => !string.IsNullOrWhiteSpace(_creatorHandle));
+
+            HeartCreatorCommand = new RelayCommand(_ => ToggleHeartCreator(), _ => !string.IsNullOrWhiteSpace(_creatorHandle));
+
+            ViewCreatorContributionsCommand = new RelayCommand(_ =>
+            {
+                RequestClose?.Invoke();
+                _viewService.InitiateContributionsSearch(_creatorHandle);
+            }, _ => !string.IsNullOrWhiteSpace(_creatorHandle) && _viewService.HasContributorsTable);
+
+            ViewCreatorObjectsCommand = new RelayCommand(_ =>
+            {
+                RequestClose?.Invoke();
+                _viewService.InitiateObjectsSearch(_creatorHandle);
+            }, _ => !string.IsNullOrWhiteSpace(_creatorHandle) && _viewService.HasObjectContributorsTable);
+
+            DownloadAllCreatorLevelsCommand = new AsyncRelayCommand(async _ =>
+            {
+                var userItem = BuildCreatorUserItem();
+                RequestClose?.Invoke();
+                await _viewService.InitiateBatchDownloadAsync(userItem);
+            }, _ => !string.IsNullOrWhiteSpace(_creatorHandle), ex => _viewService.Alert($"Batch download failed: {ex.Message}", "Error"));
+
+            BackToLevelCommand = new RelayCommand(_ => IsCreatorSelected = false, _ => HasSelectedSlot);
 
             CopyLevelIdCommand = new RelayCommand(_ =>
             {
@@ -550,6 +626,38 @@ namespace LbpArchiveToolkit.ViewModels
             (CopyHashCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (HeartLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
             (ExtractLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (HeartCreatorCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewCreatorContributionsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (ViewCreatorObjectsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (DownloadAllCreatorLevelsCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+            (BackToLevelCommand as IRaiseCanExecuteCommand)?.RaiseCanExecuteChanged();
+        }
+
+        private UserItem BuildCreatorUserItem() => new()
+        {
+            NpHandle = !string.IsNullOrWhiteSpace(UserInfo?.NpHandle) ? UserInfo.NpHandle : _creatorHandle,
+            IconHash = UserInfo?.IconHash ?? string.Empty,
+            HeartCount = UserInfo?.HeartCount ?? 0,
+            Lbp1UsedSlots = UserInfo?.Lbp1UsedSlots ?? 0,
+            Lbp2UsedSlots = UserInfo?.Lbp2UsedSlots ?? 0,
+            Lbp3UsedSlots = UserInfo?.Lbp3UsedSlots ?? 0
+        };
+
+        private void ToggleHeartCreator()
+        {
+            if (string.IsNullOrWhiteSpace(_creatorHandle)) return;
+            if (HeartedCreatorsManager.IsHearted(_creatorHandle))
+            {
+                HeartedCreatorsManager.Remove(_creatorHandle);
+                StatusText = $"Unhearted creator {_creatorHandle}.";
+            }
+            else
+            {
+                HeartedCreatorsManager.Add(BuildCreatorUserItem());
+                StatusText = $"Hearted creator {_creatorHandle}.";
+            }
+            OnPropertyChanged(nameof(IsCreatorHearted));
+            OnPropertyChanged(nameof(HeartCreatorButtonText));
         }
 
         public async Task LoadAsync()
@@ -1590,9 +1698,10 @@ namespace LbpArchiveToolkit.ViewModels
                 {
                     if (!token.IsCancellationRequested && !_isCleanedUp)
                     {
+                        string extraDiag = string.IsNullOrEmpty(backdrop.DiagnosticInfo) ? string.Empty : $", {backdrop.DiagnosticInfo}";
                         LogManager.Log("EarthViewerViewModel.LoadBackdropPlanAsync",
                             new InvalidOperationException(
-                                $"Backdrop produced no renderable assets (plan={backdrop.BackdropPlanRef?.DisplayKey ?? "none"}, mesh={backdrop.BackdropMeshRef?.DisplayKey ?? "none"}, visitedPlans={visitedPlans.Count}, staticKeys={staticKeys.Count}, dynamicKeys={dynamicKeys.Count}, dynamicInstances={dynamicInstances.Count}, spriteLights={spriteLights.Count})."));
+                                $"Backdrop produced no renderable assets (plan={backdrop.BackdropPlanRef?.DisplayKey ?? "none"}, mesh={backdrop.BackdropMeshRef?.DisplayKey ?? "none"}, visitedPlans={visitedPlans.Count}, staticKeys={staticKeys.Count}, dynamicKeys={dynamicKeys.Count}, dynamicInstances={dynamicInstances.Count}, spriteLights={spriteLights.Count}{extraDiag})."));
                     }
                     return;
                 }

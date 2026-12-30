@@ -86,7 +86,8 @@ namespace LbpArchiveToolkit.Utils
         float BackgroundSkyHeight = 0f,
         float BackdropOffsetX = 0f,
         float BackdropOffsetY = 0f,
-        float BackdropOffsetZ = 0f)
+        float BackdropOffsetZ = 0f,
+        string? DiagnosticInfo = null)
     {
         /// <summary>
         /// Returns the active planet lighting settings. Many real LBP2/LBP3 planet archives leave
@@ -249,6 +250,12 @@ namespace LbpArchiveToolkit.Utils
             try
             {
                 backdrop = TryParseBackdrop(container);
+                if (backdrop != null && !backdrop.BackdropPlanRef.HasValue && !backdrop.BackdropMeshRef.HasValue)
+                {
+                    var worldPlan = TryParseWorldBackdropPlan(container);
+                    if (worldPlan.HasValue)
+                        backdrop = backdrop with { BackdropPlanRef = worldPlan, DiagnosticInfo = null };
+                }
                 if (backdrop != null && (container.RevisionHead >> 16) >= 0x6d)
                 {
                     var offset = TryParseWorldBackdropOffset(container);
@@ -1298,11 +1305,123 @@ namespace LbpArchiveToolkit.Utils
                         ? new LbpResourceRef(planGuid, string.Empty, LbpResourceContainer.ResTypePlan)
                         : null;
 
-                    return new PlanetBackdropData(planRef, mainSettings, presets, ambience, backdropMesh, bgRepeatFlags, bgSkyHeight);
+                    // Pre-0x321 levels (or migrated levels with planGUID == 0) store the backdrop plan
+                    // inside Part.REF (0x15 / PRef.plan) on the backdrop Thing (see cwlib RLevel.java).
+                    const int partRefBit = 0x15;
+                    const ulong partsBetweenLevelSettingsAndRef = ((1UL << partRefBit) - (1UL << (PartLevelSettingsBit + 1)));
+                    if (!planRef.HasValue && !backdropMesh.HasValue &&
+                        (partFlags & (1UL << partRefBit)) != 0 &&
+                        (partFlags & partsBetweenLevelSettingsAndRef) == 0)
+                    {
+                        int refPartId = r.ReadI32();
+                        if (refPartId > 0 && refPartId <= 1_000_000)
+                        {
+                            var pRefPlan = r.ReadResourceDescriptor(
+                                version, LbpResourceContainer.ResTypePlan, isDescriptor: true, isClassPointer: false);
+                            if (pRefPlan.HasValue)
+                                planRef = pRefPlan;
+                        }
+                    }
+
+                    string? diag = null;
+                    if (!planRef.HasValue && !backdropMesh.HasValue)
+                    {
+                        var planDeps = container.Dependencies
+                            .Where(d => d.ResourceTypeId == LbpResourceContainer.ResTypePlan)
+                            .Select(d => d.DisplayKey)
+                            .Take(10)
+                            .ToArray();
+                        var smhDeps = container.Dependencies
+                            .Where(d => d.ResourceTypeId == LbpResourceContainer.ResTypeStaticMesh)
+                            .Select(d => d.DisplayKey)
+                            .Take(6)
+                            .ToArray();
+                        diag = $"rev=0x{container.RevisionHead:X} v=0x{version:X} sub=0x{subVersion:X} flags=0x{partFlags:X} amb='{ambience}' planDeps=[{string.Join(",", planDeps)}] smhDeps=[{string.Join(",", smhDeps)}]";
+                    }
+
+                    return new PlanetBackdropData(planRef, mainSettings, presets, ambience, backdropMesh, bgRepeatFlags, bgSkyHeight, DiagnosticInfo: diag);
                 }
                 catch
                 {
                     // Not the backdrop Thing; keep scanning.
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Reads LBP2/LBP3 <c>PWorld.backdropPlan</c> (and <c>backdropNewPlan</c> fallback) for levels
+        /// with <c>version &gt;= 0x321</c> where the backdrop Thing's <c>planGUID</c> is 0.
+        /// Validates the deterministic PWorld tail fields from cwlib's <c>PWorld.java</c> to avoid false matches.
+        /// </summary>
+        internal static LbpResourceRef? TryParseWorldBackdropPlan(LbpResourceContainer container)
+        {
+            int version = container.Version;
+            if (version < 0x321) return null;
+
+            int subVersion = container.RevisionHead >> 16;
+            byte[] data = container.Data;
+            if (data.Length < 12) return null;
+
+            var planDepKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dep in container.Dependencies)
+            {
+                if (dep.ResourceTypeId == LbpResourceContainer.ResTypePlan)
+                    planDepKeys.Add(dep.DisplayKey);
+            }
+            if (planDepKeys.Count == 0) return null;
+
+            for (int pos = 0; pos < data.Length - 6; pos++)
+            {
+                byte flag = data[pos];
+                if (flag > 3) continue; // valid ResourceDescriptor flags: 0=none, 1=hash, 2=guid, 3=both
+
+                try
+                {
+                    var r = new LbpBinaryReader(data, container.CompressionFlags) { Position = pos };
+                    var candPlan = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypePlan, isDescriptor: true, isClassPointer: false);
+                    if (candPlan.HasValue && !planDepKeys.Contains(candPlan.Value.DisplayKey))
+                        continue;
+
+                    var candNewPlan = r.ReadResourceDescriptor(version, LbpResourceContainer.ResTypePlan, isDescriptor: true, isClassPointer: false);
+                    if (candNewPlan.HasValue && !planDepKeys.Contains(candNewPlan.Value.DisplayKey))
+                        continue;
+
+                    var chosen = candPlan ?? candNewPlan;
+                    if (!chosen.HasValue) continue;
+
+                    // Validate deterministic PWorld fields immediately following backdropNewPlan (cwlib PWorld.java L683-L750).
+                    if (version >= 0x352 && r.ReadByte() > 1) continue; // subLevel
+                    if (version >= 0x38a && r.ReadByte() > 1) continue; // scoreLocked
+                    if (version >= 0x38b)
+                    {
+                        int debugTime = r.ReadS32();
+                        if (debugTime < 0 || debugTime > 10_000_000) continue;
+                    }
+                    if (version >= 0x3ac && r.ReadByte() > 1) continue; // useEvenNewerCheckpointCode
+                    if (version >= 0x3bd && subVersion <= 0x117)
+                    {
+                        int moveCursorCount = r.ReadI32();
+                        if (moveCursorCount != 0) continue; // planets have no active Move cursors
+                    }
+                    if (subVersion > 0x215 && r.ReadByte() > 1) continue; // singlePlayer
+                    if (version >= 0x3d0)
+                    {
+                        byte minPlayers = r.ReadByte();
+                        byte maxPlayers = r.ReadByte();
+                        byte moveRecommended = r.ReadByte();
+                        if (minPlayers > 4 || maxPlayers > 4 || maxPlayers < minPlayers || moveRecommended > 1)
+                            continue;
+                    }
+                    if (version >= 0x3dd && r.ReadByte() > 1) continue; // fixInvalidInOutMoverContacts
+                    if (version >= 0x3f1 && r.ReadByte() > 1) continue; // continueMusic
+
+                    return chosen;
+                }
+                catch
+                {
+                    // Not PWorld.backdropPlan; keep scanning.
                 }
             }
 

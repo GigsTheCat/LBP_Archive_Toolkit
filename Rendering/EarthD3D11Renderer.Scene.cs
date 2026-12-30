@@ -610,7 +610,7 @@ namespace LbpArchiveToolkit.Rendering
             if (avatarImage == null) return;
 
             var frameMesh = EarthGeometryHelper.BuildOrientedSlab(cardCenter, frontNormal, right, up, frameHalfW, frameHalfH, frameHalfThick);
-            var frameGpuMesh = CreateGpuMeshFromWpf(frameMesh);
+            var frameGpuMesh = CreateGpuMeshFromWpf(frameMesh, keepCpuGeometry: true);
             _ownedPolaroidMeshes.Add(frameGpuMesh);
             _polaroidDraws.Add(new DrawItem
             {
@@ -626,7 +626,7 @@ namespace LbpArchiveToolkit.Rendering
             var photoTex = CreateTextureFromImageSource(avatarImage);
             _ownedPolaroidTextures.Add(photoTex);
 
-            var photoGpuMesh = CreateGpuMeshFromWpf(photoMesh);
+            var photoGpuMesh = CreateGpuMeshFromWpf(photoMesh, keepCpuGeometry: true);
             _ownedPolaroidMeshes.Add(photoGpuMesh);
             _polaroidDraws.Add(new DrawItem
             {
@@ -976,12 +976,10 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        public BadgeHitHandle? HitTestBadge(System.Windows.Point screenPos, double viewWidth, double viewHeight,
+        private static (Vector3 Origin, Vector3 Dir) BuildPickRay(
+            System.Windows.Point screenPos, double viewWidth, double viewHeight,
             Point3D camPos, Vector3D lookDir, Vector3D upHint, double hFovDeg)
         {
-            if (_badgeHandles.Count == 0 || viewWidth <= 1 || viewHeight <= 1)
-                return null;
-
             double aspect = viewWidth / viewHeight;
             double halfTanX = Math.Tan(hFovDeg * 0.5 * (Math.PI / 180.0));
             double halfTanY = halfTanX / aspect;
@@ -996,6 +994,28 @@ namespace LbpArchiveToolkit.Rendering
 
             var rayOrigin = ToVec3(camPos);
             var rayDir = Vector3.Normalize(forward + right * (float)(ndcX * halfTanX) + up * (float)(ndcY * halfTanY));
+            return (rayOrigin, rayDir);
+        }
+
+        public bool HitTestPolaroid(System.Windows.Point screenPos, double viewWidth, double viewHeight,
+            Point3D camPos, Vector3D lookDir, Vector3D upHint, double hFovDeg)
+        {
+            if (_polaroidDraws.Count == 0 || viewWidth <= 1 || viewHeight <= 1)
+                return false;
+
+            var (rayOrigin, rayDir) = BuildPickRay(screenPos, viewWidth, viewHeight, camPos, lookDir, upHint, hFovDeg);
+            float globeT = RaycastList(_globeDraws, rayOrigin, rayDir, Matrix4x4.Identity);
+            float polaroidT = RaycastList(_polaroidDraws, rayOrigin, rayDir, Matrix4x4.Identity);
+            return polaroidT < globeT && float.IsFinite(polaroidT);
+        }
+
+        public BadgeHitHandle? HitTestBadge(System.Windows.Point screenPos, double viewWidth, double viewHeight,
+            Point3D camPos, Vector3D lookDir, Vector3D upHint, double hFovDeg)
+        {
+            if (_badgeHandles.Count == 0 || viewWidth <= 1 || viewHeight <= 1)
+                return null;
+
+            var (rayOrigin, rayDir) = BuildPickRay(screenPos, viewWidth, viewHeight, camPos, lookDir, upHint, hFovDeg);
 
             float bestT = float.PositiveInfinity;
             BadgeHitHandle? bestHandle = null;

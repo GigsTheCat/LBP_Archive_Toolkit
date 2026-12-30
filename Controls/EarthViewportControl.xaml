@@ -1,0 +1,128 @@
+<UserControl x:Class="LbpArchiveToolkit.Controls.EarthViewportControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Border x:Name="viewportBorder" CornerRadius="14" ClipToBounds="True"
+            BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" Background="#060811">
+        <Grid x:Name="viewportContainer" Background="#060811" SizeChanged="ViewportContainer_SizeChanged">
+            <Grid x:Name="viewportHost" HorizontalAlignment="Center" VerticalAlignment="Center" ClipToBounds="True"
+                  SizeChanged="ViewportHost_SizeChanged"
+                  MouseLeftButtonDown="Viewport_MouseLeftButtonDown"
+                  MouseLeftButtonUp="Viewport_MouseLeftButtonUp"
+                  MouseMove="Viewport_MouseMove"
+                  MouseWheel="Viewport_MouseWheel"
+                  MouseLeave="Viewport_MouseLeave"
+                  Cursor="Hand">
+                <Grid.Background>
+                    <RadialGradientBrush x:Name="viewportBgBrush" Center="0.5,0.45" RadiusX="0.78" RadiusY="0.78">
+                        <GradientStop x:Name="bgStopInner" Color="#19233D" Offset="0.0"/>
+                        <GradientStop x:Name="bgStopMid" Color="#0D1224" Offset="0.58"/>
+                        <GradientStop x:Name="bgStopOuter" Color="#060811" Offset="1.0"/>
+                    </RadialGradientBrush>
+                </Grid.Background>
+                <!-- Procedural Starfield -->
+                <Canvas x:Name="starfieldCanvas" IsHitTestVisible="False"/>
+
+                <!-- Subtle 2D atmospheric halo tightly hugging the sphere limb (avoids D3D9 alpha-sorting artifacts) -->
+                <Ellipse x:Name="atmosphereHalo" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center" Width="380" Height="380">
+                    <Ellipse.Fill>
+                        <RadialGradientBrush>
+                            <GradientStop x:Name="haloStop0" Color="#0038A8FF" Offset="0.0"/>
+                            <GradientStop x:Name="haloStop1" Color="#0038A8FF" Offset="0.72"/>
+                            <GradientStop x:Name="haloStop2" Color="#385CC4FF" Offset="0.86"/>
+                            <GradientStop x:Name="haloStop3" Color="#002266CC" Offset="1.0"/>
+                        </RadialGradientBrush>
+                    </Ellipse.Fill>
+                </Ellipse>
+
+                <!-- Direct3D 11 Hardware Viewport (D3DImage shared surface, zero airspace issues, 4x MSAA + HLSL shaders) -->
+                <Image x:Name="d3dViewportImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"
+                       RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+
+                <!-- Native WPF 3D Viewport (runtime fallback if D3D11/D3D9Ex interop is unavailable) -->
+                <Viewport3D x:Name="earthViewport" ClipToBounds="True">
+                    <Viewport3D.Camera>
+                        <!-- hFOV 88.326° at 16:9 matches exact RSX Earth View vFOV = 1.0 rad (57.2958°). -->
+                        <PerspectiveCamera x:Name="earthCamera" FieldOfView="88.326" NearPlaneDistance="0.1" FarPlaneDistance="200"/>
+                    </Viewport3D.Camera>
+
+                    <ModelVisual3D x:Name="lightsVisual">
+                        <ModelVisual3D.Content>
+                            <Model3DGroup>
+                                <AmbientLight Color="#5A647A"/>
+                                <DirectionalLight Color="#FFF4DC" Direction="-0.6,-0.35,-0.72"/>
+                                <DirectionalLight Color="#3D6EA8" Direction="0.7,0.4,0.45"/>
+                            </Model3DGroup>
+                        </ModelVisual3D.Content>
+                    </ModelVisual3D>
+
+                    <ModelVisual3D x:Name="backdropVisual"/>
+                    <ModelVisual3D x:Name="globeVisual"/>
+                    <ModelVisual3D x:Name="earthStickersVisual"/>
+                    <ModelVisual3D x:Name="moonVisual"/>
+                    <ModelVisual3D x:Name="decorationsVisual"/>
+                    <ModelVisual3D x:Name="polaroidVisual"/>
+                    <ModelVisual3D x:Name="badgesVisual"/>
+                </Viewport3D>
+
+                <!-- Hover Pill Overlay -->
+                <Border x:Name="hoverTooltip" IsHitTestVisible="False" Visibility="Collapsed"
+                        HorizontalAlignment="Left" VerticalAlignment="Top"
+                        Background="#E6121726" BorderBrush="{DynamicResource LbpCyan}" BorderThickness="1.5"
+                        CornerRadius="8" Padding="10,6">
+                    <StackPanel>
+                        <TextBlock x:Name="hoverTitle" Foreground="White" FontWeight="Bold" FontSize="12"/>
+                        <TextBlock x:Name="hoverMeta" Foreground="{DynamicResource LbpCyan}" FontSize="10" FontWeight="SemiBold"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Planet Metadata Overlay -->
+                <Border x:Name="infoOverlay" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12" Padding="10,5"
+                        Background="#CC0E1321" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8"
+                        IsHitTestVisible="False">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{Binding UserLocationText}" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold"/>
+                        <TextBlock Text="  ·  " Foreground="{DynamicResource BorderSubtle}" FontSize="10" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding PlanetsArchiveStatusText}" Foreground="{DynamicResource LbpCyan}" FontSize="10" FontWeight="SemiBold"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Legend -->
+                <Border x:Name="legendOverlay" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="12" Padding="10,6"
+                        Background="#CC0E1321" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8"
+                        IsHitTestVisible="False">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse Width="9" Height="9" Fill="#FF9838" Margin="0,0,5,0"/>
+                        <TextBlock Text="LBP1" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
+                        <Ellipse Width="9" Height="9" Fill="#35C6FF" Margin="0,0,5,0"/>
+                        <TextBlock Text="LBP2" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
+                        <Ellipse Width="9" Height="9" Fill="#FF5CA8" Margin="0,0,5,0"/>
+                        <TextBlock Text="LBP3" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold" Margin="0,0,10,0"/>
+                        <Ellipse Width="9" Height="9" Fill="#FFD447" Margin="0,0,5,0"/>
+                        <TextBlock Text="Adventure / MM Pick" Foreground="{DynamicResource FgSecondary}" FontSize="10" FontWeight="SemiBold"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Empty / Loading Overlay -->
+                <TextBlock x:Name="emptyOverlay" Text="No levels match the current filter."
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="White" FontSize="15" FontWeight="Bold" Opacity="0.7"
+                           IsHitTestVisible="False">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding VisibleSlots.Count}" Value="0"/>
+                                        <Condition Binding="{Binding IsLoading}" Value="False"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </MultiDataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

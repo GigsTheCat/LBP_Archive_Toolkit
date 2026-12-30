@@ -1633,6 +1633,62 @@ public sealed class EarthD3D11ShaderTests
     }
 
     [Fact]
+    public void EarthD3D11Renderer_HitTestPolaroid_HitsFrontAndRejectsBackAndMiss()
+    {
+        Exception? threadError = null;
+        string? skipReason = null;
+
+        var thread = new System.Threading.Thread(() =>
+        {
+            EarthD3D11Renderer? renderer = null;
+            try
+            {
+                renderer = new EarthD3D11Renderer();
+                renderer.EnsureSize(320, 180);
+                var tex = LbpArchiveToolkit.Utils.EarthTextureGenerator.GeneratePlanetTexture("polaroid_test", 128, 64);
+                renderer.SetGlobeProcedural(tex, 1.65);
+
+                var frontNormal = new System.Windows.Media.Media3D.Vector3D(0, 0, 1);
+                var right = new System.Windows.Media.Media3D.Vector3D(1, 0, 0);
+                var up = new System.Windows.Media.Media3D.Vector3D(0, 1, 0);
+                var cardCenter = new System.Windows.Media.Media3D.Point3D(0, 0, 1.77);
+                renderer.SetPolaroid(tex, cardCenter, frontNormal, right, up, 0.285, 0.310, 0.008, 0.250, 0.022);
+
+                // Camera directly in front sees the polaroid at center (160, 90) and misses at edge (10, 10).
+                var frontCam = new System.Windows.Media.Media3D.Point3D(0, 0, 4.73);
+                var frontLook = new System.Windows.Media.Media3D.Vector3D(0, 0, -1);
+                Assert.True(renderer.HitTestPolaroid(new System.Windows.Point(160, 90), 320, 180, frontCam, frontLook, up, 88.326));
+                Assert.False(renderer.HitTestPolaroid(new System.Windows.Point(10, 10), 320, 180, frontCam, frontLook, up, 88.326));
+
+                // Camera on the opposite side is occluded by the globe.
+                var backCam = new System.Windows.Media.Media3D.Point3D(0, 0, -4.73);
+                var backLook = new System.Windows.Media.Media3D.Vector3D(0, 0, 1);
+                Assert.False(renderer.HitTestPolaroid(new System.Windows.Point(160, 90), 320, 180, backCam, backLook, up, 88.326));
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (
+                ex.ResultCode == unchecked((int)0x887A0004) ||
+                ex.ResultCode == unchecked((int)0x8876086A))
+            {
+                skipReason = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+            finally
+            {
+                renderer?.Dispose();
+            }
+        });
+        thread.SetApartmentState(System.Threading.ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.True(threadError == null, $"HitTestPolaroid test failed: {threadError}");
+        _ = skipReason;
+    }
+
+    [Fact]
     public void EarthD3D11Renderer_SharesGpuMeshesAndTexturesAcrossInstances()
     {
         Exception? threadError = null;
@@ -1742,7 +1798,7 @@ public sealed class EarthD3D11ShaderTests
         bool isMinimized, bool isFocusingCamera, bool isDragging, bool autoRotate,
         bool hasHoveredBadge, bool hasActiveD3DAnimations, bool hasActiveWpfAnimations, bool expected)
     {
-        Assert.Equal(expected, LbpArchiveToolkit.EarthViewerWindow.ShouldRunContinuousRenderLoop(
+        Assert.Equal(expected, LbpArchiveToolkit.Controls.EarthViewportControl.ShouldRunContinuousRenderLoop(
             isMinimized, isFocusingCamera, isDragging, autoRotate,
             hasHoveredBadge, hasActiveD3DAnimations, hasActiveWpfAnimations));
     }
@@ -2518,6 +2574,50 @@ public sealed class EarthD3D11ShaderTests
             OpacityConstant = 0.50f
         };
         Assert.False(EarthD3D11Renderer.IsSolidGlassMaterial(lampGlass, hasOpacityTex: false, isAdditive: false));
+    }
+
+    [Fact]
+    public void TryParseWorldBackdropPlan_ReadsLbp2BackdropPlanWithTailValidation()
+    {
+        // Mirrors LBP2 v0x3F8 PWorld.backdropPlan followed by PWorld tail booleans/counts.
+        var bytes = new List<byte>
+        {
+            0x00, 0x00, 0x00, // leading padding
+            // Unrelated plan ref with invalid tail (should be ignored)
+            0x02, 0x00, 0x00, 0xCC, 0x6A,
+            0x00, // backdropNewPlan = null
+            0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99,
+            // Real PWorld.backdropPlan = 0x00046189
+            0x02, 0x00, 0x04, 0x61, 0x89,
+            0x00, // backdropNewPlan = null
+            0x00, // subLevel
+            0x00, // scoreLocked
+            0x00, 0x00, 0x00, 0x00, // debugTimeInLevel (uncompressed)
+            0x01, // useEvenNewerCheckpointCode
+            0x00, 0x00, 0x00, 0x00, // moveCursorCount = 0
+            0x01, // minPlayers
+            0x04, // maxPlayers
+            0x00, // moveRecommended
+            0x01, // fixInvalidInOutMoverContacts
+            0x00  // continueMusic
+        };
+
+        var container = new LbpResourceContainer
+        {
+            ResourceMagic = "LVL",
+            RevisionHead = 0x3F8,
+            CompressionFlags = 0,
+            Data = [.. bytes],
+            Dependencies =
+            [
+                new LbpResourceRef(0x0000CC6Au, string.Empty, LbpResourceContainer.ResTypePlan),
+                new LbpResourceRef(0x00046189u, string.Empty, LbpResourceContainer.ResTypePlan)
+            ]
+        };
+
+        var result = PlanetLevelParser.TryParseWorldBackdropPlan(container);
+        Assert.NotNull(result);
+        Assert.Equal("00046189", result!.Value.DisplayKey);
     }
 
     [Fact]
