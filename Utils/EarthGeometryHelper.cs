@@ -272,17 +272,53 @@ namespace LbpArchiveToolkit.Utils
             EarthProjectionMode mode,
             double globeRadius,
             Func<Vector3D, double>? surfaceRadiusSampler = null,
-            bool showPins = true)
+            bool showPins = true,
+            Vector3D? avoidNormal = null,
+            double avoidAngularRadius = 0.0)
         {
             var results = new List<ResolvedEarthBadge>(slots.Count);
             if (slots.Count == 0) return results;
 
-            var placedNormals = new List<Vector3D>(slots.Count);
+            double safeGlobeRadius = Math.Max(0.2, globeRadius);
+            var normals = new Vector3D[slots.Count];
+            var angularRadii = new double[slots.Count];
+            var scales = new double[slots.Count];
+            var elevations = new double[slots.Count];
+            var halfSizes = new double[slots.Count];
+            var usedFallbacks = new bool[slots.Count];
+            var spiralSteps = new int[slots.Count];
+
             const double goldenAngle = 2.399963229728653;
+            const double badgeRingFactor = 1.16; // accounts for border ring outside the badge icon
+            const double pairPadding = 0.025;    // small visible breathing room between badges
+
+            Vector3D? unitAvoid = null;
+            if (avoidNormal.HasValue && avoidNormal.Value.LengthSquared > 1e-8 && avoidAngularRadius > 0.0)
+            {
+                var n = avoidNormal.Value;
+                n.Normalize();
+                unitAvoid = n;
+            }
 
             for (int i = 0; i < slots.Count; i++)
             {
                 var slot = slots[i];
+                double scale = slot.IsAdventurePlanet ? 1.28 : (slot.Level.IsSubLevel ? 0.85 : 1.0);
+                // Matched to RSX orbit sphere (3398 / 3276.7 = 1.037 * R_earth => +0.061 above 1.65)
+                // and foreshortened on-screen badge ratio from real-game ima_taka & yu-kamone shots
+                // (at D=4.73, front badges enlarge by 4.43/3.02 = 1.47x, so halfW=0.165 puts the
+                // icon disc at ~14.7% and 3D backing ring at ~18.8% of globe diameter).
+                double elevation = showPins
+                    ? (slot.IsAdventurePlanet ? 0.082 : (slot.Level.IsSubLevel ? 0.048 : 0.061))
+                    : (slot.IsAdventurePlanet ? 0.056 : (slot.Level.IsSubLevel ? 0.035 : 0.045));
+                double halfW = 0.165 * scale;
+                double angRadius = (halfW * badgeRingFactor) / safeGlobeRadius;
+
+                scales[i] = scale;
+                elevations[i] = elevation;
+                halfSizes[i] = halfW;
+                angularRadii[i] = angRadius;
+
                 var baseNormal = LocationToUnitVector(
                     slot.LocationX,
                     slot.LocationY,
@@ -291,37 +327,101 @@ namespace LbpArchiveToolkit.Utils
                     slot.GameVersion,
                     slot.HasLocation,
                     out bool usedFallback);
+                usedFallbacks[i] = usedFallback;
 
                 // Spread overlapping or tightly clustered coordinates on the local tangent plane
-                // using a golden-angle spiral until clear of every previously placed badge.
+                // using a golden-angle spiral until clear of every previously placed badge and the polaroid.
                 var adjusted = baseNormal;
                 int spiralStep = 0;
-                const double overlapMaxDot = 0.988;
-                if (HasOverlap(adjusted, placedNormals, overlapMaxDot))
+                if (HasAngularOverlap(adjusted, angRadius, normals, angularRadii, i, pairPadding, unitAvoid, avoidAngularRadius))
                 {
                     ComputeTangentBasis(baseNormal, out var baseRight, out var baseUp);
-                    for (spiralStep = 1; spiralStep <= 200; spiralStep++)
+                    for (spiralStep = 1; spiralStep <= 250; spiralStep++)
                     {
-                        double radius = 0.185 * Math.Sqrt(spiralStep);
+                        double radius = (angRadius * 1.45) * Math.Sqrt(spiralStep);
                         double angle = spiralStep * goldenAngle;
                         var candidate = baseNormal + baseRight * (Math.Cos(angle) * radius) + baseUp * (Math.Sin(angle) * radius);
                         candidate.Normalize();
                         adjusted = candidate;
-                        if (!HasOverlap(adjusted, placedNormals, overlapMaxDot))
+                        if (!HasAngularOverlap(adjusted, angRadius, normals, angularRadii, i, pairPadding, unitAvoid, avoidAngularRadius))
                             break;
                     }
                 }
 
-                placedNormals.Add(adjusted);
-                ComputeTangentBasis(adjusted, out var right, out var up);
+                normals[i] = adjusted;
+                spiralSteps[i] = spiralStep;
+            }
 
-                double scale = slot.IsAdventurePlanet ? 1.28 : (slot.Level.IsSubLevel ? 0.85 : 1.0);
-                double elevation = showPins
-                    ? (slot.IsAdventurePlanet ? 0.105 : (slot.Level.IsSubLevel ? 0.062 : 0.080))
-                    : (slot.IsAdventurePlanet ? 0.056 : (slot.Level.IsSubLevel ? 0.035 : 0.045));
-                double badgeRadiusSize = 0.195 * scale;
-                double halfW = badgeRadiusSize;
-                double halfH = badgeRadiusSize;
+            // Gentle iterative pairwise repulsion relaxation on the sphere (matching LBP's badge pushing)
+            // to guarantee no residual overlap between badges or with the creator's Polaroid.
+            const int relaxIterations = 12;
+            for (int iter = 0; iter < relaxIterations; iter++)
+            {
+                bool moved = false;
+
+                if (unitAvoid is { } pNorm)
+                {
+                    for (int i = 0; i < slots.Count; i++)
+                    {
+                        double minAng = avoidAngularRadius + angularRadii[i] + pairPadding;
+                        double dot = Math.Clamp(Vector3D.DotProduct(normals[i], pNorm), -1.0, 1.0);
+                        double ang = Math.Acos(dot);
+                        if (ang < minAng)
+                        {
+                            var push = normals[i] - pNorm * dot;
+                            if (push.LengthSquared < 1e-10)
+                            {
+                                ComputeTangentBasis(pNorm, out push, out _);
+                            }
+                            else
+                            {
+                                push.Normalize();
+                            }
+                            var next = normals[i] + push * (minAng - ang);
+                            next.Normalize();
+                            normals[i] = next;
+                            moved = true;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    for (int j = i + 1; j < slots.Count; j++)
+                    {
+                        double minAng = angularRadii[i] + angularRadii[j] + pairPadding;
+                        double dot = Math.Clamp(Vector3D.DotProduct(normals[i], normals[j]), -1.0, 1.0);
+                        double ang = Math.Acos(dot);
+                        if (ang < minAng)
+                        {
+                            var delta = normals[i] - normals[j];
+                            if (delta.LengthSquared < 1e-10)
+                            {
+                                ComputeTangentBasis(normals[i], out delta, out _);
+                            }
+                            else
+                            {
+                                delta.Normalize();
+                            }
+                            double halfPush = (minAng - ang) * 0.52;
+                            var ni = normals[i] + delta * halfPush;
+                            var nj = normals[j] - delta * halfPush;
+                            ni.Normalize();
+                            nj.Normalize();
+                            normals[i] = ni;
+                            normals[j] = nj;
+                            moved = true;
+                        }
+                    }
+                }
+
+                if (!moved) break;
+            }
+
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var adjusted = normals[i];
+                ComputeTangentBasis(adjusted, out var right, out var up);
 
                 double localRadius = surfaceRadiusSampler != null
                     ? surfaceRadiusSampler(adjusted)
@@ -332,32 +432,48 @@ namespace LbpArchiveToolkit.Utils
                     adjusted.Y * localRadius,
                     adjusted.Z * localRadius);
 
-                double badgeRadius = localRadius + elevation + ((spiralStep % 4) * 0.008);
+                double badgeRadius = localRadius + elevations[i] + ((spiralSteps[i] % 4) * 0.008);
                 var badgeCenter = new Point3D(
                     adjusted.X * badgeRadius,
                     adjusted.Y * badgeRadius,
                     adjusted.Z * badgeRadius);
 
                 results.Add(new ResolvedEarthBadge(
-                    slot,
+                    slots[i],
                     adjusted,
                     surfacePoint,
                     badgeCenter,
                     right,
                     up,
-                    halfW,
-                    halfH,
-                    usedFallback));
+                    halfSizes[i],
+                    halfSizes[i],
+                    usedFallbacks[i]));
             }
 
             return results;
         }
 
-        private static bool HasOverlap(Vector3D candidate, List<Vector3D> placed, double maxDot)
+        private static bool HasAngularOverlap(
+            Vector3D candidate,
+            double candidateRadius,
+            Vector3D[] placed,
+            double[] placedRadii,
+            int count,
+            double padding,
+            Vector3D? avoidNormal,
+            double avoidAngularRadius)
         {
-            for (int j = 0; j < placed.Count; j++)
+            if (avoidNormal is { } pNorm)
             {
-                if (Vector3D.DotProduct(candidate, placed[j]) > maxDot)
+                double minDot = Math.Cos(Math.Min(Math.PI, avoidAngularRadius + candidateRadius + padding));
+                if (Vector3D.DotProduct(candidate, pNorm) > minDot)
+                    return true;
+            }
+
+            for (int j = 0; j < count; j++)
+            {
+                double minDot = Math.Cos(Math.Min(Math.PI, candidateRadius + placedRadii[j] + padding));
+                if (Vector3D.DotProduct(candidate, placed[j]) > minDot)
                     return true;
             }
             return false;
@@ -522,6 +638,222 @@ namespace LbpArchiveToolkit.Utils
 
             mesh.Freeze();
             return mesh;
+        }
+
+        /// <summary>
+        /// Builds a 3D accordion-pleated Team Picked rosette with two overlapping swallowtail ribbon tails
+        /// and a beveled inner rim mesh. Uses flat per-facet normals so lighting produces crisp folded creases.
+        /// </summary>
+        public static (MeshGeometry3D RibbonMesh, MeshGeometry3D InnerRimMesh) BuildPleatedRosette(
+            Point3D badgeCenter,
+            Vector3D normal,
+            Vector3D right,
+            Vector3D up,
+            double badgeRadius,
+            int pleats = 26)
+        {
+            pleats = Math.Max(12, pleats);
+            var n = normal;
+            if (n.LengthSquared > 1e-12) n.Normalize();
+
+            var ribbon = new MeshGeometry3D();
+            var rim = new MeshGeometry3D();
+
+            void AddFlatQuad(MeshGeometry3D target, Point3D p0, Point3D p1, Point3D p2, Point3D p3)
+            {
+                var fn = Vector3D.CrossProduct(p1 - p0, p2 - p0);
+                if (fn.LengthSquared < 1e-14)
+                    fn = n;
+                else
+                    fn.Normalize();
+
+                int b = target.Positions.Count;
+                target.Positions.Add(p0);
+                target.Positions.Add(p1);
+                target.Positions.Add(p2);
+                target.Positions.Add(p3);
+                target.Normals.Add(fn);
+                target.Normals.Add(fn);
+                target.Normals.Add(fn);
+                target.Normals.Add(fn);
+                target.TextureCoordinates.Add(new Point(0, 0));
+                target.TextureCoordinates.Add(new Point(1, 0));
+                target.TextureCoordinates.Add(new Point(1, 1));
+                target.TextureCoordinates.Add(new Point(0, 1));
+                target.TriangleIndices.Add(b);
+                target.TriangleIndices.Add(b + 1);
+                target.TriangleIndices.Add(b + 2);
+                target.TriangleIndices.Add(b);
+                target.TriangleIndices.Add(b + 2);
+                target.TriangleIndices.Add(b + 3);
+            }
+
+            void AddFlatTri(MeshGeometry3D target, Point3D p0, Point3D p1, Point3D p2)
+            {
+                var fn = Vector3D.CrossProduct(p1 - p0, p2 - p0);
+                if (fn.LengthSquared < 1e-14)
+                    fn = n;
+                else
+                    fn.Normalize();
+
+                int b = target.Positions.Count;
+                target.Positions.Add(p0);
+                target.Positions.Add(p1);
+                target.Positions.Add(p2);
+                target.Normals.Add(fn);
+                target.Normals.Add(fn);
+                target.Normals.Add(fn);
+                target.TextureCoordinates.Add(new Point(0, 0));
+                target.TextureCoordinates.Add(new Point(1, 0));
+                target.TextureCoordinates.Add(new Point(0.5, 1));
+                target.TriangleIndices.Add(b);
+                target.TriangleIndices.Add(b + 1);
+                target.TriangleIndices.Add(b + 2);
+            }
+
+            Point3D Pt(double x, double y, double z) =>
+                badgeCenter + right * x + up * y + n * z;
+
+            double foldDepth = badgeRadius * 0.085;
+            double collarZ = -badgeRadius * 0.130;
+
+            double innerPeakR = badgeRadius * 1.05;
+            double innerValleyR = badgeRadius * 1.03;
+            double outerPeakR = badgeRadius * 1.50;
+            double outerValleyR = badgeRadius * 1.38;
+
+            double zInnerPeak = collarZ + foldDepth * 0.35;
+            double zInnerValley = collarZ - foldDepth * 0.25;
+            double zOuterPeak = collarZ + foldDepth * 0.90;
+            double zOuterValley = collarZ - foldDepth * 0.90;
+            double zBack = collarZ - foldDepth * 1.15;
+
+            int steps = pleats * 2;
+            double stepAngle = (Math.PI * 2.0) / steps;
+
+            // 1. 3D accordion-pleated collar + outer thickness skirt.
+            for (int i = 0; i < steps; i++)
+            {
+                int iNext = (i + 1) % steps;
+                bool isPeak0 = (i % 2) == 0;
+                bool isPeak1 = (iNext % 2) == 0;
+
+                double a0 = i * stepAngle;
+                double a1 = iNext * stepAngle;
+                double c0 = Math.Cos(a0), s0 = Math.Sin(a0);
+                double c1 = Math.Cos(a1), s1 = Math.Sin(a1);
+
+                double rIn0 = isPeak0 ? innerPeakR : innerValleyR;
+                double rOut0 = isPeak0 ? outerPeakR : outerValleyR;
+                double zIn0 = isPeak0 ? zInnerPeak : zInnerValley;
+                double zOut0 = isPeak0 ? zOuterPeak : zOuterValley;
+
+                double rIn1 = isPeak1 ? innerPeakR : innerValleyR;
+                double rOut1 = isPeak1 ? outerPeakR : outerValleyR;
+                double zIn1 = isPeak1 ? zInnerPeak : zInnerValley;
+                double zOut1 = isPeak1 ? zOuterPeak : zOuterValley;
+
+                var inP0 = Pt(c0 * rIn0, s0 * rIn0, zIn0);
+                var outP0 = Pt(c0 * rOut0, s0 * rOut0, zOut0);
+                var outP1 = Pt(c1 * rOut1, s1 * rOut1, zOut1);
+                var inP1 = Pt(c1 * rIn1, s1 * rIn1, zIn1);
+
+                // Winding: radial (in -> out) x tangent (a0 -> a1) = +normal
+                AddFlatQuad(ribbon, inP0, outP0, outP1, inP1);
+
+                // Outer zigzag edge skirt so oblique angles look solid instead of paper-thin.
+                var backOut0 = Pt(c0 * rOut0, s0 * rOut0, zBack);
+                var backOut1 = Pt(c1 * rOut1, s1 * rOut1, zBack);
+                AddFlatQuad(ribbon, outP0, backOut0, backOut1, outP1);
+            }
+
+            // 2. Two overlapping V-notched swallowtail ribbon tails tucked behind the bottom of the pleats.
+            void AddTail(double anchorX, double anchorY, double angleRad, double length, double topHalfW, double botHalfW, double notchDepth, double zStart, double zEnd, double creaseZ)
+            {
+                // Direction pointing down along the tail, rotated by angleRad from -up (+angle leans right).
+                double dirX = Math.Sin(angleRad);
+                double dirY = -Math.Cos(angleRad);
+                // Perpendicular pointing right across the tail width.
+                double perpX = Math.Cos(angleRad);
+                double perpY = Math.Sin(angleRad);
+
+                Point3D TailPt(double across, double along, double zOff) =>
+                    Pt(anchorX + perpX * across + dirX * along,
+                       anchorY + perpY * across + dirY * along,
+                       zOff);
+
+                var topL = TailPt(-topHalfW, 0.0, zStart);
+                var topC = TailPt(0.0, 0.0, zStart + creaseZ);
+                var topR = TailPt(topHalfW, 0.0, zStart);
+
+                double notchAlong = length - notchDepth;
+                double notchT = notchAlong / Math.Max(1e-6, length);
+                double zNotch = zStart + (zEnd - zStart) * notchT;
+
+                var midC = TailPt(0.0, notchAlong, zNotch + creaseZ);
+                var botL = TailPt(-botHalfW, length, zEnd);
+                var botR = TailPt(botHalfW, length, zEnd);
+
+                // Left half (outer edge to central crease) — CCW outward normal points toward +n.
+                AddFlatTri(ribbon, topL, botL, midC);
+                AddFlatTri(ribbon, topL, midC, topC);
+                // Right half (central crease to outer edge).
+                AddFlatTri(ribbon, topC, midC, botR);
+                AddFlatTri(ribbon, topC, botR, topR);
+            }
+
+            // Back-left tail (slightly longer, leans gently left)
+            AddTail(
+                anchorX: -badgeRadius * 0.07,
+                anchorY: -badgeRadius * 0.80,
+                angleRad: -0.15,
+                length: badgeRadius * 1.48,
+                topHalfW: badgeRadius * 0.25,
+                botHalfW: badgeRadius * 0.30,
+                notchDepth: badgeRadius * 0.48,
+                zStart: collarZ - foldDepth * 1.45,
+                zEnd: collarZ - foldDepth * 1.85,
+                creaseZ: badgeRadius * 0.028);
+
+            // Front-right tail (slightly shorter, overlaps across the front of the left tail)
+            AddTail(
+                anchorX: badgeRadius * 0.08,
+                anchorY: -badgeRadius * 0.78,
+                angleRad: 0.19,
+                length: badgeRadius * 1.32,
+                topHalfW: badgeRadius * 0.24,
+                botHalfW: badgeRadius * 0.29,
+                notchDepth: badgeRadius * 0.44,
+                zStart: collarZ - foldDepth * 1.20,
+                zEnd: collarZ - foldDepth * 1.55,
+                creaseZ: badgeRadius * 0.028);
+
+            // 3. Thin glowing beveled inner rim hugging the badge face right inside the pleats.
+            int rimSegs = Math.Max(32, pleats * 2);
+            double rimStep = (Math.PI * 2.0) / rimSegs;
+            double rimInR = badgeRadius * 1.00;
+            double rimOutR = badgeRadius * 1.10;
+            double rimZIn = -badgeRadius * 0.025;
+            double rimZOut = -badgeRadius * 0.070;
+
+            for (int i = 0; i < rimSegs; i++)
+            {
+                int iNext = (i + 1) % rimSegs;
+                double a0 = i * rimStep;
+                double a1 = iNext * rimStep;
+                double c0 = Math.Cos(a0), s0 = Math.Sin(a0);
+                double c1 = Math.Cos(a1), s1 = Math.Sin(a1);
+
+                var rIn0 = Pt(c0 * rimInR, s0 * rimInR, rimZIn);
+                var rOut0 = Pt(c0 * rimOutR, s0 * rimOutR, rimZOut);
+                var rOut1 = Pt(c1 * rimOutR, s1 * rimOutR, rimZOut);
+                var rIn1 = Pt(c1 * rimInR, s1 * rimInR, rimZIn);
+                AddFlatQuad(rim, rIn0, rOut0, rOut1, rIn1);
+            }
+
+            ribbon.Freeze();
+            rim.Freeze();
+            return (ribbon, rim);
         }
 
         public static MeshGeometry3D BuildOrientedQuad(

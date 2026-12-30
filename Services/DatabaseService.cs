@@ -601,7 +601,8 @@ namespace LbpArchiveToolkit.Services
                         .Append(Schema.ColLocationY).Append(", ")
                         .Append(Schema.ColIsAdventurePlanet).Append(", ")
                         .Append(Schema.ColBackground).Append(", ")
-                        .Append(Schema.ColDesc)
+                        .Append(Schema.ColDesc).Append(", ")
+                        .Append(Schema.ColLevelType)
                         .Append(" FROM slot WHERE npHandle = @handle COLLATE NOCASE");
 
             if (Schema.ColHeart != "NULL")
@@ -630,6 +631,9 @@ namespace LbpArchiveToolkit.Services
                 ushort locY = hasLoc ? ReadUInt16Safe(reader, 20) : (ushort)0;
                 bool isAdventure = !reader.IsDBNull(21) && reader.GetBoolean(21);
                 uint bgGuid = reader.IsDBNull(22) ? 0u : unchecked((uint)reader.GetInt64(22));
+                int levelType = 0;
+                if (!reader.IsDBNull(24))
+                    _ = int.TryParse(reader.GetValue(24).ToString(), out levelType);
 
                 int gameVer = level.Game switch
                 {
@@ -646,6 +650,7 @@ namespace LbpArchiveToolkit.Services
                     LocationY = locY,
                     HasLocation = hasLoc,
                     IsAdventurePlanet = isAdventure,
+                    LevelType = levelType,
                     BackgroundGuid = bgGuid,
                     GameVersion = gameVer
                 });

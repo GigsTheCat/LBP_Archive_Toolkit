@@ -2010,7 +2010,8 @@ public sealed class EarthViewerTests : IDisposable
         WriteBE32(file, 6); // indexBufferSize
         WriteBE32(file, 96); // vertexStreamSize
 
-        // StaticPrimitive
+        // StaticPrimitive (preceded by serializer.arraylist i32 count)
+        WriteBE32(file, 1); // primitives arraylist count
         for (int i = 0; i < 8; i++) WriteF32(file, 0f); // min/max v4
         WriteBE32(file, 0); file.Add(2); WriteBE32(file, 77777); // gmat GUID 77777
         WriteBE32(file, 0); // vertexStart
@@ -2018,7 +2019,8 @@ public sealed class EarthViewerTests : IDisposable
         WriteBE32(file, 3); // numIndices
         file.Add(LbpStaticMeshData.PrimitiveTriangles);
 
-        // 1 StaticMeshTreeNode (32 bytes)
+        // 1 StaticMeshTreeNode (preceded by serializer.arraylist i32 count, 32 bytes each)
+        WriteBE32(file, 1); // nodes arraylist count
         for (int i = 0; i < 32; i++) file.Add(0);
         WriteBE32(file, 0x48454C50); // "HELP"
 
@@ -2233,6 +2235,70 @@ public sealed class EarthViewerTests : IDisposable
         Assert.Equal((byte)0x07, parsed.CompressionFlags);
         Assert.True(parsed.IsCompressed);
         Assert.Equal(payload, parsed.Data);
+    }
+
+    [Fact]
+    public void ResolveSlotPositions_SeparatesOverlappingBadgesAndAvoidsPolaroid()
+    {
+        var slots = Enumerable.Range(0, 4).Select(i => new EarthSlotItem
+        {
+            Level = new LbpArchiveToolkit.Models.LevelItem { LevelName = $"L{i}" },
+            LocationX = 32768,
+            LocationY = 32768,
+            HasLocation = true,
+            GameVersion = 2
+        }).ToList();
+
+        double globeRadius = 1.65;
+        var polaroidNormal = EarthGeometryHelper.LocationToUnitVector(32768, 32768, EarthProjectionMode.SphericalUInt16, 0, 2, true, out _);
+        double polaroidAvoid = 0.48 / globeRadius;
+
+        var resolved = EarthGeometryHelper.ResolveSlotPositions(
+            slots,
+            EarthProjectionMode.SphericalUInt16,
+            globeRadius,
+            avoidNormal: polaroidNormal,
+            avoidAngularRadius: polaroidAvoid);
+
+        Assert.Equal(4, resolved.Count);
+        for (int i = 0; i < resolved.Count; i++)
+        {
+            double ri = (resolved[i].HalfWidth * 1.16) / globeRadius;
+            double angP = Math.Acos(Math.Clamp(Vector3D.DotProduct(resolved[i].UnitNormal, polaroidNormal), -1.0, 1.0));
+            Assert.True(angP >= polaroidAvoid + ri - 0.01, $"Badge {i} overlaps polaroid (ang={angP:F3} < {polaroidAvoid + ri:F3})");
+
+            for (int j = i + 1; j < resolved.Count; j++)
+            {
+                double rj = (resolved[j].HalfWidth * 1.16) / globeRadius;
+                double ang = Math.Acos(Math.Clamp(Vector3D.DotProduct(resolved[i].UnitNormal, resolved[j].UnitNormal), -1.0, 1.0));
+                Assert.True(ang >= ri + rj - 0.01, $"Badges {i} and {j} overlap (ang={ang:F3} < {ri + rj:F3})");
+            }
+        }
+    }
+
+    [Fact]
+    public void PlanetLevelParser_Adria22GlobalSettings_SkipsSubnormalFalsePositive()
+    {
+        string? workspaceDir = FindSamplePlanetsDirectory();
+        if (workspaceDir == null) return;
+        string path = Path.Combine(workspaceDir, "Adria22-12-2002_planet_b88d6ee2.bin");
+        if (!File.Exists(path)) return;
+
+        var parsed = PlanetLevelParser.Parse(File.ReadAllBytes(path));
+        Assert.NotNull(parsed?.GlobalSettings);
+        var gs = parsed!.GlobalSettings!;
+        Assert.Equal(1.0f, gs.LightingFactor, 3);
+        Assert.Equal(0.1f, gs.ColorCorrectionFactor, 3);
+        Assert.Equal(0.0f, gs.FogFactor, 3);
+        Assert.Equal(0.375f, gs.FogTintFactor, 3);
+        Assert.Equal(0.0f, gs.DarknessFactor, 3);
+
+        var eff = parsed.Backdrop?.GetEffectiveSettings();
+        Assert.NotNull(eff);
+        var (rawNear, rawFar, _, _) = LbpArchiveToolkit.Rendering.EarthD3D11Renderer.ComputePlanetFogParams(eff!.FogNear, eff.FogFar, 1.65f);
+        var (fogNear, fogFar) = LbpArchiveToolkit.Rendering.EarthD3D11Renderer.PushFogBehindGlobe(rawNear, rawFar, 1.65f);
+        Assert.True(fogNear >= 1.65f * 6f - 0.01f, $"Expected short 2D fog range pushed behind globe, got near={fogNear}");
+        Assert.True(fogFar > fogNear, $"Expected fogFar > fogNear, got {fogNear}..{fogFar}");
     }
 
     private static string? FindSamplePlanetsDirectory()

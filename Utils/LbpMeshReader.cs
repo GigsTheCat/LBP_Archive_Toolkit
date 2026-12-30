@@ -72,7 +72,10 @@ namespace LbpArchiveToolkit.Utils
     public sealed record LbpSoftbodyData(
         Point3D[] RestPositions,
         LbpSoftbodySpring[] Springs,
-        float[] Mass)
+        float[] Mass,
+        LbpResourceRef? SoftPhysSettingsRef = null,
+        LbpSoftPhysSettings? Settings = null,
+        bool HasClusters = true)
     {
         public bool HasActiveSimulation
         {
@@ -117,6 +120,7 @@ namespace LbpArchiveToolkit.Utils
         public List<LbpMeshPrimitive> Primitives { get; init; } = [];
         public LbpMeshBone[] Bones { get; init; } = [];
         public LbpSoftbodyData? SoftbodyData { get; init; }
+        internal string? SoftbodyDiag { get; init; }
         public Point3D BoundsMin { get; init; }
         public Point3D BoundsMax { get; init; }
         public double MaxVertexRadius { get; init; }
@@ -215,10 +219,16 @@ namespace LbpArchiveToolkit.Utils
                 LbpMeshBone[] bones = [];
                 LbpSoftbodySpring[] softbodySprings = [];
                 float[] softbodyMass = [];
+                LbpResourceRef? softPhysSettingsRef = null;
+                string? softbodyDiag = null;
                 if (TryReadBonesAndPrimitiveType(r, version, morphCount, out byte parsedPrimType, out var parsedBones))
                 {
                     primitiveType = parsedPrimType;
-                    TryReadSoftbodyData(r, numVerts, out softbodySprings, out softbodyMass);
+                    TryReadSoftbodyData(r, version, numVerts, out softbodySprings, out softbodyMass, out softPhysSettingsRef, out softbodyDiag);
+                }
+                else
+                {
+                    softbodyDiag = $"bones-failed ver=0x{version:X} nv={numVerts} morphs={morphCount} rem={r.Remaining}";
                 }
                 if (parsedBones.Length > 0)
                 {
@@ -315,9 +325,38 @@ namespace LbpArchiveToolkit.Utils
                 LbpSoftbodyData? softbodyData = null;
                 if (softbodySprings.Length > 0 && softbodyMass.Length == numVerts)
                 {
-                    var sb = new LbpSoftbodyData(positions, softbodySprings, softbodyMass);
+                    var sb = new LbpSoftbodyData(positions, softbodySprings, softbodyMass, softPhysSettingsRef, HasClusters: true);
                     if (sb.HasActiveSimulation)
                         softbodyData = sb;
+                }
+                else if (softbodySprings.Length > 0 && posStream.Length == streamSize)
+                {
+                    // Spring-only softbody meshes (e.g. purple_flower01, dcc_leaf, unthemed_tassels, mup_fur_green)
+                    // omit mass[] when clusterCount == 0 (cwlib RMesh.java:448) and store per-vertex stiffness
+                    // weights in posStream byte 15 (0xFF = pinned/stiff, 0x00 = free; cwlib RMesh.getSoftbodyWeights).
+                    var derivedMass = new float[numVerts];
+                    float minW = 1f, maxW = 0f;
+                    int pinnedCount = 0;
+                    for (int i = 0; i < numVerts; i++)
+                    {
+                        float stiffness = posStream[i * 16 + 15] / 255f;
+                        if (stiffness < minW) minW = stiffness;
+                        if (stiffness > maxW) maxW = stiffness;
+                        float freeMass = Math.Clamp(1f - stiffness, 0f, 1f);
+                        derivedMass[i] = freeMass;
+                        if (freeMass <= 0.0001f) pinnedCount++;
+                    }
+
+                    softbodyDiag = $"{softbodyDiag ?? ""} posW=[{minW:F2}..{maxW:F2},pin={pinnedCount}/{numVerts}]".Trim();
+                    var sb = new LbpSoftbodyData(positions, softbodySprings, derivedMass, softPhysSettingsRef, HasClusters: false);
+                    if (sb.HasActiveSimulation)
+                        softbodyData = sb;
+                    else if (softPhysSettingsRef.HasValue)
+                        softbodyData = sb;
+                }
+                else if (softPhysSettingsRef.HasValue)
+                {
+                    softbodyData = new LbpSoftbodyData(positions, softbodySprings, softbodyMass, softPhysSettingsRef, HasClusters: false);
                 }
 
                 return new LbpMeshData
@@ -338,6 +377,7 @@ namespace LbpArchiveToolkit.Utils
                     Primitives = primitives,
                     Bones = bones,
                     SoftbodyData = softbodyData,
+                    SoftbodyDiag = softbodyDiag,
                     BoundsMin = boundsMin,
                     BoundsMax = boundsMax,
                     MaxVertexRadius = maxVertexRadius
@@ -738,38 +778,46 @@ namespace LbpArchiveToolkit.Utils
 
         private static void TryReadSoftbodyData(
             LbpBinaryReader r,
+            int version,
             int numVerts,
             out LbpSoftbodySpring[] springs,
-            out float[] mass)
+            out float[] mass,
+            out LbpResourceRef? softPhysSettingsRef,
+            out string? diag)
         {
             springs = [];
             mass = [];
+            softPhysSettingsRef = null;
+            diag = null;
+            int clusterCount = -1, springCount = -1, equivCount = -1, massCount = -1;
+            int pinnedCount = 0;
+            float minMass = float.PositiveInfinity, maxMass = float.NegativeInfinity;
             try
             {
                 // Match cwlib RMesh.java + SoftbodyClusterData.java:
                 //   clusterCount, restCOM[v4], restDyadicSum[m44], restQuadraticDyadicSum[f32], names[32 bytes]
-                int clusterCount = r.ReadI32();
-                if (clusterCount < 0 || clusterCount > 1024) return;
+                clusterCount = r.ReadI32();
+                if (clusterCount < 0 || clusterCount > 1024) { diag = $"bad-clusters={clusterCount} rem={r.Remaining}"; return; }
 
                 int comCount = r.ReadI32();
-                if (comCount < 0 || comCount > 1024) return;
+                if (comCount < 0 || comCount > 1024) { diag = $"bad-com={comCount} cl={clusterCount}"; return; }
                 for (int i = 0; i < comCount; i++) _ = r.ReadV4();
 
                 int dyadicCount = r.ReadI32();
-                if (dyadicCount < 0 || dyadicCount > 1024) return;
+                if (dyadicCount < 0 || dyadicCount > 1024) { diag = $"bad-dyadic={dyadicCount} cl={clusterCount}"; return; }
                 for (int i = 0; i < dyadicCount; i++) _ = r.ReadM44();
 
                 int quadCount = r.ReadI32();
-                if (quadCount < 0 || quadCount > 1024 * 81 || (long)quadCount * 4 > r.Remaining) return;
+                if (quadCount < 0 || quadCount > 1024 * 81 || (long)quadCount * 4 > r.Remaining) { diag = $"bad-quad={quadCount} cl={clusterCount}"; return; }
                 r.Position += quadCount * 4;
 
                 int nameCount = r.ReadI32();
-                if (nameCount < 0 || nameCount > 1024 || (long)nameCount * 32 > r.Remaining) return;
+                if (nameCount < 0 || nameCount > 1024 || (long)nameCount * 32 > r.Remaining) { diag = $"bad-names={nameCount} cl={clusterCount}"; return; }
                 r.Position += nameCount * 32;
 
                 // SoftbodySpring[]: (i16 A, i16 B, f32 restLengthSq)
-                int springCount = r.ReadI32();
-                if (springCount < 0 || springCount > 50_000) return;
+                springCount = r.ReadI32();
+                if (springCount < 0 || springCount > 50_000) { diag = $"bad-springs={springCount} cl={clusterCount}"; return; }
 
                 var parsedSprings = new List<LbpSoftbodySpring>(springCount);
                 for (int i = 0; i < springCount; i++)
@@ -785,8 +833,8 @@ namespace LbpArchiveToolkit.Utils
                 }
 
                 // SoftbodyVertEquivalence[]: (i16 first, i16 count)
-                int equivCount = r.ReadI32();
-                if (equivCount < 0 || equivCount > 50_000) return;
+                equivCount = r.ReadI32();
+                if (equivCount < 0 || equivCount > 50_000) { diag = $"bad-equiv={equivCount} cl={clusterCount} sp={springCount}"; return; }
                 for (int i = 0; i < equivCount; i++)
                 {
                     _ = r.ReadI16();
@@ -794,24 +842,84 @@ namespace LbpArchiveToolkit.Utils
                 }
 
                 // mass: float[]
-                int massCount = r.ReadI32();
-                if (massCount < 0 || massCount > 250_000 || (long)massCount * 4 > r.Remaining) return;
-                if (massCount != numVerts) return;
-
-                var parsedMass = new float[massCount];
-                for (int i = 0; i < massCount; i++)
+                massCount = r.ReadI32();
+                if (massCount < 0 || massCount > 250_000 || (long)massCount * 4 > r.Remaining) { diag = $"bad-mass={massCount} cl={clusterCount} sp={springCount}"; return; }
+                float[] parsedMass = [];
+                if (massCount == numVerts)
                 {
-                    float m = r.ReadF32();
-                    parsedMass[i] = float.IsFinite(m) && m >= 0f ? m : 0f;
+                    parsedMass = new float[massCount];
+                    for (int i = 0; i < massCount; i++)
+                    {
+                        float m = r.ReadF32();
+                        float v = float.IsFinite(m) && m >= 0f ? m : 0f;
+                        parsedMass[i] = v;
+                        if (v < minMass) minMass = v;
+                        if (v > maxMass) maxMass = v;
+                        if (v <= 0.0001f) pinnedCount++;
+                    }
+                }
+                else
+                {
+                    r.Position += massCount * 4;
                 }
 
                 springs = [.. parsedSprings];
                 mass = parsedMass;
+
+                // Continue past implicit collision primitives (cwlib RMesh.java:453-467) to read softPhysSettings.
+                // Any bounds failure here preserves springs/mass parsed above.
+                try
+                {
+                    int ellipsoidCount = r.ReadI32();
+                    if (ellipsoidCount < 0 || ellipsoidCount > 4096) return;
+                    for (int i = 0; i < ellipsoidCount; i++)
+                    {
+                        _ = r.ReadM44(); // transform
+                        _ = r.ReadI32(); // parentBone
+                        _ = r.ReadI32(); // affectWorldOnly
+                    }
+
+                    int clusterEllipsoidCount = r.ReadI32();
+                    if (clusterEllipsoidCount < 0 || clusterEllipsoidCount > 4096) return;
+                    for (int i = 0; i < clusterEllipsoidCount; i++)
+                        _ = r.ReadM44();
+
+                    int insideEllipsoidCount = r.ReadI32();
+                    if (insideEllipsoidCount < 0 || insideEllipsoidCount > 4096) return;
+                    for (int i = 0; i < insideEllipsoidCount; i++)
+                    {
+                        _ = r.ReadM44(); // transform
+                        _ = r.ReadI32(); // parentBone
+                        _ = r.ReadI32(); // affectWorldOnly
+                    }
+
+                    int planeCount = r.ReadI32();
+                    if (planeCount < 0 || planeCount > 4096) return;
+                    for (int i = 0; i < planeCount; i++)
+                    {
+                        _ = r.ReadV4(); // planeNormal
+                        _ = r.ReadV4(); // pointInPlane
+                        _ = r.ReadI32(); // parentBone
+                    }
+
+                    softPhysSettingsRef = r.ReadResourceDescriptor(version, 14 /* SETTINGS_SOFT_PHYS */);
+                }
+                catch (Exception ex)
+                {
+                    softPhysSettingsRef = null;
+                    diag = $"sph-tail-err={ex.GetType().Name} cl={clusterCount} sp={springCount} m={massCount}/{numVerts}";
+                    return;
+                }
+
+                string mRange = massCount == numVerts && numVerts > 0 ? $"[{minMass:G3}..{maxMass:G3},pin={pinnedCount}]" : "[]";
+                diag = $"cl={clusterCount} sp={springCount}(ok={springs.Length}) eq={equivCount} m={massCount}/{numVerts}{mRange} sph={softPhysSettingsRef?.DisplayKey ?? "null"}";
             }
-            catch
+            catch (Exception ex)
             {
                 springs = [];
                 mass = [];
+                softPhysSettingsRef = null;
+                diag = $"sb-err={ex.GetType().Name} cl={clusterCount} sp={springCount} eq={equivCount} m={massCount}/{numVerts} rem={r.Remaining}";
             }
         }
 

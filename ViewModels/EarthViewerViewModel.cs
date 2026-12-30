@@ -1342,8 +1342,11 @@ namespace LbpArchiveToolkit.ViewModels
                     AddStaticKey(backdrop.BackdropMeshRef.Value.DisplayKey);
 
                 // BFS across the backdrop plan and up to 2 levels of nested PRef sub-plans.
+                // When PLevelSettings.backdropMesh is explicitly set (e.g. Adria22-12-2002 using
+                // env_tutorial_background.smh alongside a modded backdropPlan), render the explicit
+                // backdropMesh directly instead of layering the plan's geometry on top (matching LBP).
                 var planQueue = new Queue<(string Key, int Depth)>();
-                if (backdrop.BackdropPlanRef.HasValue)
+                if (!backdrop.BackdropMeshRef.HasValue && backdrop.BackdropPlanRef.HasValue)
                     planQueue.Enqueue((backdrop.BackdropPlanRef.Value.DisplayKey, 0));
 
                 while (planQueue.Count > 0 && visitedPlans.Count < 16)
@@ -1400,8 +1403,32 @@ namespace LbpArchiveToolkit.ViewModels
                     try
                     {
                         if (token.IsCancellationRequested || _isCleanedUp) return null;
-                        return await LbpCommonMeshes.LoadStaticMeshAssetAsync(
+                        var smAsset = await LbpCommonMeshes.LoadStaticMeshAssetAsync(
                             key, _viewService.HttpClient, preferredGame, token, texMemo, matMemo).ConfigureAwait(false);
+                        if (smAsset == null && !token.IsCancellationRequested && !_isCleanedUp)
+                        {
+                            byte[]? raw = await Services.AssetDownloader.FetchResourceBytesAsync(
+                                key, _viewService.HttpClient, preferredGame, maxBytes: 16 * 1024 * 1024, token).ConfigureAwait(false);
+                            if (raw == null || raw.Length == 0)
+                            {
+                                string detail = key.Length <= 8
+                                    ? Services.GameDataService.DiagnoseGuidLookup(key, preferredGame)
+                                    : "SHA-1 fetch returned null";
+                                LogManager.LogInfo($"MissingStaticBackdrop({key})", $"Fetch failed: {detail}");
+                            }
+                            else
+                            {
+                                var c = LbpResourceContainer.TryParse(raw);
+                                int hLen = Math.Min(8, raw.Length);
+                                string hHex = Convert.ToHexString(raw, 0, hLen);
+                                LogManager.LogInfo(
+                                    $"MissingStaticBackdrop({key})",
+                                    c == null
+                                        ? $"Container parse failed: {raw.Length}B head=0x{hHex} ({LbpResourceContainer.DiagnoseParseFailure(raw)})"
+                                        : $"StaticMesh parse failed: magic='{c.ResourceMagic}{(char)c.Method}' rev=0x{c.RevisionHead:X} meshInfo={(c.MeshInfo != null ? $"prims={c.MeshInfo.Primitives.Count},vBytes={c.MeshInfo.VertexStreamSize},iBytes={c.MeshInfo.IndexBufferSize}" : "null")} payload={c.Data.Length}B");
+                            }
+                        }
+                        return smAsset;
                     }
                     finally
                     {

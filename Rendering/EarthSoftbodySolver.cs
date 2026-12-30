@@ -19,6 +19,11 @@ namespace LbpArchiveToolkit.Rendering
         private readonly Vector3 _pivot;
         private readonly Vector3 _axis;
         private readonly float _phaseSeed;
+        private readonly float _ambientBreezeScale;
+        private readonly float _windFreq;
+        private readonly float _stiffness;
+        private readonly float _damping;
+        private readonly bool _hasClusters;
 
         // 2-axis pendulum angles & angular velocities (radians, in local orthogonal frame around _axis)
         private readonly Vector3 _tangentA;
@@ -28,7 +33,8 @@ namespace LbpArchiveToolkit.Rendering
         private float _velA;
         private float _velB;
         private double _lastTime = double.NaN;
-        private bool _hasLocalGrav;
+        private bool _hasLocalCache;
+        private Matrix4x4 _invWorld = Matrix4x4.Identity;
         private Vector3 _localGrav;
         private Quaternion _currentRot = Quaternion.Identity;
 
@@ -43,6 +49,17 @@ namespace LbpArchiveToolkit.Rendering
             _pos = new Vector3[n];
             _bendWeight = new float[n];
             _phaseSeed = phaseSeed;
+            _hasClusters = data.HasClusters;
+            _ambientBreezeScale = ResolveAmbientBreezeScale(data.SoftPhysSettingsRef, data.Settings, data.HasClusters);
+            _windFreq = data.Settings != null && float.IsFinite(data.Settings.WindFrequency) && data.Settings.WindFrequency > 0.05f
+                ? Math.Clamp(data.Settings.WindFrequency, 0.25f, 3.0f)
+                : 1.0f;
+            _stiffness = data.HasClusters ? 11.0f : 18.0f;
+            float avgDamp = data.Settings != null
+                ? (MathF.Max(0f, data.Settings.Damping.X) + MathF.Max(0f, data.Settings.Damping.Y) + MathF.Max(0f, data.Settings.Damping.Z)) / 3f
+                : 0f;
+            float baseDamp = data.HasClusters ? 3.2f : 4.2f;
+            _damping = Math.Clamp(baseDamp + avgDamp * 0.4f, 2.2f, 8.0f);
 
             var pivotSum = Vector3.Zero;
             int pinnedCount = 0;
@@ -97,6 +114,14 @@ namespace LbpArchiveToolkit.Rendering
                     continue;
                 }
 
+                if (!_hasClusters)
+                {
+                    // Spring-only meshes (leaves, flowers, fur, tassels) carry smooth per-vertex flexibility
+                    // weights in posStream byte 15 (1 - stiffness), bending naturally from pinned base to tip.
+                    _bendWeight[i] = Math.Clamp(data.Mass[i], 0f, 1f);
+                    continue;
+                }
+
                 float proj = Vector3.Dot(_rest[i] - _pivot, _axis);
                 if (proj <= 0f)
                 {
@@ -114,7 +139,30 @@ namespace LbpArchiveToolkit.Rendering
             }
         }
 
-        public bool Step(double timeSeconds, Matrix4x4 localWorld)
+        internal static float ResolveAmbientBreezeScale(LbpResourceRef? softPhysSettingsRef, LbpSoftPhysSettings? settings = null, bool hasClusters = true)
+        {
+            if (settings != null)
+            {
+                if (settings.WindStrength > 0.01f)
+                    return Math.Clamp(0.45f + settings.WindStrength * 0.03f, 0.45f, 1.35f);
+                // Furry dice (string_shoe.sph) has WindStrength=0 but small non-zero Wind=(0,0.137,0)
+                // and strong gravity Force=(0,-15.44,0), so keep a gentle idle swing when Wind is present.
+                if (settings.Wind.LengthSquared() > 1e-4f)
+                    return 0.65f;
+                return 0f;
+            }
+
+            if (softPhysSettingsRef is { IsGuid: true } r)
+            {
+                // Known no-wind presets from blurayguids.map when .sph failed to load.
+                if (r.Guid is 0x00019bc2u or 0x00020dc5u) // cloth/no_wind.sph, cloth/no_wind_low.sph
+                    return 0f;
+            }
+            // Spring-only foliage/fur meshes without explicit .sph settings stay still until the Earth moves.
+            return hasClusters ? 1f : 0f;
+        }
+
+        public bool Step(double timeSeconds, Matrix4x4 localWorld, Vector3 inertialKickWorld = default)
         {
             if (double.IsNaN(_lastTime))
             {
@@ -128,34 +176,53 @@ namespace LbpArchiveToolkit.Rendering
 
             float dt = (float)Math.Clamp(rawDt, 1.0 / 240.0, 1.0 / 30.0);
 
-            // Cache local gravity vector once (localWorld is immutable for the binding's lifetime).
-            if (!_hasLocalGrav)
+            // Cache inverse localWorld & local gravity vector once (localWorld is immutable for the binding's lifetime).
+            if (!_hasLocalCache)
             {
-                Matrix4x4.Invert(localWorld, out var invWorld);
-                var g = Vector3.TransformNormal(new Vector3(0f, -1f, 0f), invWorld);
+                Matrix4x4.Invert(localWorld, out _invWorld);
+                var g = Vector3.TransformNormal(new Vector3(0f, -1f, 0f), _invWorld);
                 _localGrav = g.LengthSquared() > 1e-8f ? Vector3.Normalize(g) : new Vector3(0f, -1f, 0f);
-                _hasLocalGrav = true;
+                _hasLocalCache = true;
             }
             var localGrav = _localGrav;
 
-            float worldSwayA = MathF.Sin((float)(timeSeconds * 1.15 + _phaseSeed)) * 0.19f +
-                               MathF.Sin((float)(timeSeconds * 2.10 + _phaseSeed * 1.6)) * 0.05f;
-            float worldSwayB = MathF.Cos((float)(timeSeconds * 0.90 + _phaseSeed * 0.7)) * 0.13f;
+            float tWind = (float)timeSeconds * _windFreq;
+            float worldSwayA = (MathF.Sin(tWind * 1.15f + _phaseSeed) * 0.19f +
+                                MathF.Sin(tWind * 2.10f + _phaseSeed * 1.6f) * 0.05f) * _ambientBreezeScale;
+            float worldSwayB = MathF.Cos(tWind * 0.90f + _phaseSeed * 0.7f) * 0.13f * _ambientBreezeScale;
+
+            // Project Earth-rotation inertial velocity into local tangent axes so loose props lag behind drags.
+            // Preserve world-space velocity magnitude (avoid multiplying by 1/earthScale from _invWorld).
+            float inertiaA = 0f;
+            float inertiaB = 0f;
+            float kickMag = inertialKickWorld.Length();
+            if (kickMag > 1e-4f)
+            {
+                var localKick = Vector3.TransformNormal(inertialKickWorld, _invWorld);
+                float localLen = localKick.Length();
+                if (localLen > 1e-6f)
+                {
+                    var localKickDir = localKick / localLen;
+                    float scaled = MathF.Min(kickMag * 0.26f, 0.58f);
+                    inertiaA = Math.Clamp(Vector3.Dot(localKickDir, _tangentA) * scaled, -0.58f, 0.58f);
+                    inertiaB = Math.Clamp(Vector3.Dot(localKickDir, _tangentB) * scaled, -0.58f, 0.58f);
+                }
+            }
 
             // Bias resting lean slightly toward gravity (capped so props never clip awkwardly into mounts).
             float gravBiasA = Math.Clamp(Vector3.Dot(localGrav, _tangentA) * 0.22f, -0.26f, 0.26f);
             float gravBiasB = Math.Clamp(Vector3.Dot(localGrav, _tangentB) * 0.22f, -0.26f, 0.26f);
 
-            float targetA = gravBiasA + worldSwayA;
-            float targetB = gravBiasB + worldSwayB;
+            float targetA = Math.Clamp(gravBiasA + worldSwayA + inertiaA, -0.62f, 0.62f);
+            float targetB = Math.Clamp(gravBiasB + worldSwayB + inertiaB, -0.62f, 0.62f);
 
             // Critically damped spring-pendulum integration (calm, silky smooth, zero blur).
-            const float stiffness = 11.0f;
-            const float damping = 3.2f;
+            float stiffness = _stiffness;
+            float damping = _damping;
             _velA += ((targetA - _angleA) * stiffness - _velA * damping) * dt;
             _velB += ((targetB - _angleB) * stiffness - _velB * damping) * dt;
-            _angleA = Math.Clamp(_angleA + _velA * dt, -0.52f, 0.52f);
-            _angleB = Math.Clamp(_angleB + _velB * dt, -0.52f, 0.52f);
+            _angleA = Math.Clamp(_angleA + _velA * dt, -0.62f, 0.62f);
+            _angleB = Math.Clamp(_angleB + _velB * dt, -0.62f, 0.62f);
 
             var fullRot =
                 Quaternion.CreateFromAxisAngle(_tangentB, _angleA) *

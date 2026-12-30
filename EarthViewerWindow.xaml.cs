@@ -19,9 +19,12 @@ namespace LbpArchiveToolkit
     public partial class EarthViewerWindow : Window
     {
         private const double GlobeRadius = 1.65;
-        private const double DefaultDistance = 5.4;
-        private const double MinDistance = 2.65;
-        private const double MaxDistance = 10.5;
+        // Exact RSX Earth View framing (ilovei6v6i & adria22-12-2002): D/R = 9400 / 3276.7 = 2.869
+        // at vFOV = 1.0 rad (hFOV = 88.326° at 16:9), Moon R = 0.506 * R_earth = 0.835.
+        private const double DefaultDistance = 4.73;
+        private const double MinDistance = 2.40;
+        private const double MaxDistance = 12.0;
+        private const double MoonRadius = 0.835;
 
         private sealed class BadgeVisualRefs
         {
@@ -321,25 +324,17 @@ namespace LbpArchiveToolkit
             atmosphereHalo.Height = haloSize;
         }
 
-        private void RebuildPolaroid()
-        {
-            if (!_viewModel.ShowAvatar || _viewModel.CreatorAvatarSource == null)
-            {
-                polaroidVisual.Content = null;
-                _d3dRenderer?.SetPolaroid(null, default, default, default, default, 0, 0, 0, 0, 0);
-                RequestRender();
-                return;
-            }
+        private static ImageSource? _defaultAvatarPlaceholder;
 
-            var earthAsset = _viewModel.ShowLayers ? _viewModel.RealEarthAsset : null;
+        private Vector3D GetPolaroidUnitNormal()
+        {
             var userInfo = _viewModel.UserInfo;
-            Vector3D unitNormal;
             if (userInfo != null && userInfo.HasLocation && (userInfo.LocationX != 0 || userInfo.LocationY != 0))
             {
                 var avatarMode = _viewModel.ProjectionMode == EarthProjectionMode.SignedInt16
                     ? EarthProjectionMode.SignedInt16
                     : EarthProjectionMode.SphericalUInt16;
-                unitNormal = EarthGeometryHelper.LocationToUnitVector(
+                return EarthGeometryHelper.LocationToUnitVector(
                     userInfo.LocationX,
                     userInfo.LocationY,
                     avatarMode,
@@ -348,10 +343,96 @@ namespace LbpArchiveToolkit
                     hasLocation: true,
                     out _);
             }
-            else
+            return new Vector3D(0, 1, 0);
+        }
+
+        private static ImageSource GetDefaultAvatarPlaceholder()
+        {
+            if (_defaultAvatarPlaceholder != null)
+                return _defaultAvatarPlaceholder;
+
+            const int dim = 256;
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
             {
-                unitNormal = new Vector3D(0, 1, 0);
+                var bgBrush = new RadialGradientBrush(
+                    Color.FromRgb(0x4A, 0x52, 0x48),
+                    Color.FromRgb(0x16, 0x1A, 0x16))
+                {
+                    Center = new Point(0.5, 0.42),
+                    GradientOrigin = new Point(0.5, 0.42),
+                    RadiusX = 0.65,
+                    RadiusY = 0.65
+                };
+                dc.DrawRectangle(bgBrush, null, new Rect(0, 0, dim, dim));
+
+                // Subtle diagonal diamond-grid backing matching LBP's blank Polaroid.
+                var gridPen = new Pen(new SolidColorBrush(Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF)), 1.5);
+                for (int k = -dim; k <= dim * 2; k += 44)
+                {
+                    dc.DrawLine(gridPen, new Point(k, 0), new Point(k + dim, dim));
+                    dc.DrawLine(gridPen, new Point(k + dim, 0), new Point(k, dim));
+                }
+
+                // Soft burlap Sackboy silhouette (shoulders + head + stitch + button eyes + smile).
+                var bodyBrush = new RadialGradientBrush(
+                    Color.FromRgb(0x9C, 0x7A, 0x54),
+                    Color.FromRgb(0x4E, 0x3A, 0x26))
+                {
+                    Center = new Point(0.45, 0.35),
+                    GradientOrigin = new Point(0.45, 0.35),
+                    RadiusX = 0.7,
+                    RadiusY = 0.7
+                };
+                dc.DrawEllipse(bodyBrush, null, new Point(dim * 0.5, dim * 0.96), dim * 0.31, dim * 0.24);
+                dc.DrawEllipse(bodyBrush, null, new Point(dim * 0.5, dim * 0.50), dim * 0.285, dim * 0.265);
+
+                // Stitched brow seam.
+                var stitchPen = new Pen(new SolidColorBrush(Color.FromArgb(0xB0, 0x2E, 0x21, 0x16)), 3.0)
+                {
+                    DashStyle = new DashStyle([3.0, 2.5], 0)
+                };
+                dc.DrawLine(stitchPen, new Point(dim * 0.30, dim * 0.31), new Point(dim * 0.70, dim * 0.31));
+
+                // Glossy dark button eyes.
+                var eyeBrush = new SolidColorBrush(Color.FromRgb(0x10, 0x10, 0x12));
+                var glintBrush = new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
+                dc.DrawEllipse(eyeBrush, null, new Point(dim * 0.39, dim * 0.45), 11, 13);
+                dc.DrawEllipse(eyeBrush, null, new Point(dim * 0.61, dim * 0.45), 11, 13);
+                dc.DrawEllipse(glintBrush, null, new Point(dim * 0.375, dim * 0.425), 3.0, 3.0);
+                dc.DrawEllipse(glintBrush, null, new Point(dim * 0.595, dim * 0.425), 3.0, 3.0);
+
+                // Happy open smile.
+                var mouthGeo = new StreamGeometry();
+                using (var ctx = mouthGeo.Open())
+                {
+                    ctx.BeginFigure(new Point(dim * 0.33, dim * 0.56), isFilled: true, isClosed: true);
+                    ctx.QuadraticBezierTo(new Point(dim * 0.50, dim * 0.76), new Point(dim * 0.67, dim * 0.56), isStroked: true, isSmoothJoin: true);
+                    ctx.QuadraticBezierTo(new Point(dim * 0.50, dim * 0.61), new Point(dim * 0.33, dim * 0.56), isStroked: true, isSmoothJoin: true);
+                }
+                mouthGeo.Freeze();
+                dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(0x18, 0x0E, 0x0C)), null, mouthGeo);
             }
+
+            var rtb = new RenderTargetBitmap(dim, dim, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            rtb.Freeze();
+            _defaultAvatarPlaceholder = rtb;
+            return rtb;
+        }
+
+        private void RebuildPolaroid()
+        {
+            if (!_viewModel.ShowAvatar)
+            {
+                polaroidVisual.Content = null;
+                _d3dRenderer?.SetPolaroid(null, default, default, default, default, 0, 0, 0, 0, 0);
+                RequestRender();
+                return;
+            }
+
+            var earthAsset = _viewModel.ShowLayers ? _viewModel.RealEarthAsset : null;
+            Vector3D unitNormal = GetPolaroidUnitNormal();
 
             double surfaceRadius = earthAsset != null
                 ? LbpCommonMeshes.SampleSurfaceRadius(earthAsset, unitNormal, GlobeRadius)
@@ -367,16 +448,19 @@ namespace LbpArchiveToolkit
             var right = baseRight * cosT + baseUp * sinT;
             var up = -baseRight * sinT + baseUp * cosT;
 
-            const double frameHalfW = 0.38;
-            const double frameHalfH = 0.415;
-            const double frameHalfThick = 0.010;
-            const double photoHalf = 0.335;
+            // Matched to real-game ima_taka polaroid ratio (~25.1% of globe diameter, vs ~33.8% previously).
+            const double frameHalfW = 0.285;
+            const double frameHalfH = 0.310;
+            const double frameHalfThick = 0.008;
+            const double photoHalf = 0.250;
             // Shift the photo slightly upward inside the frame for the classic thicker polaroid bottom chin.
-            const double photoOffsetY = 0.030;
+            const double photoOffsetY = 0.022;
 
-            double centerDist = surfaceRadius + 0.14 + frameHalfThick;
+            double centerDist = surfaceRadius + 0.11 + frameHalfThick;
             var cardCenter = new Point3D(frontNormal.X * centerDist, frontNormal.Y * centerDist, frontNormal.Z * centerDist);
-            ImageSource avatarImg = CenterCropSquare(_viewModel.CreatorAvatarSource);
+            ImageSource avatarImg = _viewModel.CreatorAvatarSource != null
+                ? CenterCropSquare(_viewModel.CreatorAvatarSource)
+                : GetDefaultAvatarPlaceholder();
 
             if (_useD3D11 && _d3dRenderer != null)
             {
@@ -782,7 +866,7 @@ namespace LbpArchiveToolkit
 
             if (_useD3D11 && _d3dRenderer != null)
             {
-                _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: 0.50, editorColorArgb: _viewModel.RealMoonEditorColor);
+                _d3dRenderer.SetMoonAsset(_viewModel.RealMoonAsset, targetRadius: MoonRadius, editorColorArgb: _viewModel.RealMoonEditorColor);
                 RebuildMoonStickerOverlay();
                 RebuildMoonDecorations();
                 RequestRender();
@@ -791,12 +875,12 @@ namespace LbpArchiveToolkit
 
             var moonModel = LbpCommonMeshes.BuildModelGroup(
                 _viewModel.RealMoonAsset,
-                targetRadius: 0.50,
+                targetRadius: MoonRadius,
                 Color.FromRgb(180, 186, 198),
                 animatedBindings: _moonAnimatedMaterials);
             var wrapper = new Model3DGroup
             {
-                Transform = new TranslateTransform3D(2.70, 0.56, -1.95)
+                Transform = new TranslateTransform3D(2.519, 0.085, -2.104)
             };
             wrapper.Children.Add(moonModel);
             _moonCameraTransform = new MatrixTransform3D(_lightsCameraTransform.Matrix);
@@ -841,7 +925,7 @@ namespace LbpArchiveToolkit
                 return;
             }
 
-            _d3dRenderer.SetMoonDecorations(_viewModel.LoadedMoonDecorations, _viewModel.RealMoonAsset, moonRadius: 0.50);
+            _d3dRenderer.SetMoonDecorations(_viewModel.LoadedMoonDecorations, _viewModel.RealMoonAsset, moonRadius: MoonRadius);
             RequestRender();
         }
 
@@ -981,12 +1065,16 @@ namespace LbpArchiveToolkit
             Func<Vector3D, double>? surfaceSampler = earthAsset != null
                 ? dir => LbpCommonMeshes.SampleSurfaceRadius(earthAsset, dir, GlobeRadius)
                 : null;
+            Vector3D? polaroidNormal = _viewModel.ShowAvatar ? GetPolaroidUnitNormal() : null;
+            double polaroidAvoidAng = _viewModel.ShowAvatar ? (0.36 / Math.Max(0.2, GlobeRadius)) : 0.0;
             var resolved = EarthGeometryHelper.ResolveSlotPositions(
                 _viewModel.VisibleSlots,
                 _viewModel.ProjectionMode,
                 GlobeRadius,
                 surfaceSampler,
-                _viewModel.ShowPins);
+                _viewModel.ShowPins,
+                avoidNormal: polaroidNormal,
+                avoidAngularRadius: polaroidAvoidAng);
 
             if (_useD3D11 && _d3dRenderer != null)
             {
@@ -1030,31 +1118,36 @@ namespace LbpArchiveToolkit
                 }
 
                 // Circular border ring sits slightly behind the icon disc to avoid Z-fighting.
-                double borderPad = badge.HalfWidth * 0.14;
-                var frameCenter = badge.BadgeCenter - badge.UnitNormal * 0.006;
+                bool isMmPick = slot.Level.IsMmPick;
+                double borderPad = badge.HalfWidth * (isMmPick ? 0.06 : 0.14);
+                var frameCenter = badge.BadgeCenter - badge.UnitNormal * (isMmPick ? badge.HalfWidth * 0.032 : 0.006);
 
-                if (slot.Level.IsMmPick)
+                if (isMmPick)
                 {
-                    var rosetteCenter = badge.BadgeCenter - badge.UnitNormal * 0.012;
-                    var rosetteMesh = EarthGeometryHelper.BuildOrientedScallopedDisc(
-                        rosetteCenter,
+                    var (ribbonMesh, innerRimMesh) = EarthGeometryHelper.BuildPleatedRosette(
+                        badge.BadgeCenter,
                         badge.UnitNormal,
                         badge.Right,
                         badge.Up,
-                        badge.HalfWidth + borderPad * 1.15,
-                        badge.HalfWidth * 0.11,
-                        lobes: 12);
-                    var rosetteMat = new MaterialGroup();
-                    rosetteMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 62, 142))));
-                    rosetteMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(110, 18, 56))));
-                    rosetteMat.Freeze();
-                    var rosetteModel = new GeometryModel3D(rosetteMesh, rosetteMat) { BackMaterial = rosetteMat };
-                    group.Children.Add(rosetteModel);
+                        badge.HalfWidth,
+                        pleats: 26);
+
+                    var ribbonMat = new MaterialGroup();
+                    ribbonMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(158, 28, 107))));
+                    ribbonMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(36, 5, 26))));
+                    ribbonMat.Freeze();
+                    group.Children.Add(new GeometryModel3D(ribbonMesh, ribbonMat) { BackMaterial = ribbonMat });
+
+                    var rimMat = new MaterialGroup();
+                    rimMat.Children.Add(new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(209, 56, 199))));
+                    rimMat.Children.Add(new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(115, 20, 107))));
+                    rimMat.Freeze();
+                    group.Children.Add(new GeometryModel3D(innerRimMesh, rimMat) { BackMaterial = rimMat });
                 }
 
                 Color frameColor = GetBadgeFrameColor(slot);
 
-                if (_viewModel.UseAuthenticBadges)
+                if (_viewModel.UseAuthenticBadges && !isMmPick)
                 {
                     var badgeAsset = slot.IsAdventurePlanet
                         ? (_viewModel.AdventureBadgeAsset ?? _viewModel.LevelBadgeAsset)
@@ -1288,8 +1381,10 @@ namespace LbpArchiveToolkit
 
         private static Color GetBadgeFrameColor(EarthSlotItem slot)
         {
-            if (slot.IsAdventurePlanet || slot.Level.IsMmPick)
+            if (slot.IsAdventurePlanet)
                 return Color.FromRgb(255, 212, 71); // Gold
+            if (slot.Level.IsMmPick)
+                return Color.FromRgb(208, 62, 198); // Rosette inner rim magenta
 
             return slot.GameVersion switch
             {
@@ -1666,6 +1761,33 @@ namespace LbpArchiveToolkit
             double delta = -e.Delta * 0.0022;
             _distance = Math.Clamp(_distance + delta, MinDistance, MaxDistance);
             ApplyCamera();
+        }
+
+        private void ViewportContainer_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            double availW = e.NewSize.Width;
+            double availH = e.NewSize.Height;
+            if (availW <= 0 || availH <= 0) return;
+
+            const double targetAspect = 16.0 / 9.0;
+            double targetW, targetH;
+            if (availW / availH > targetAspect)
+            {
+                targetH = availH;
+                targetW = availH * targetAspect;
+            }
+            else
+            {
+                targetW = availW;
+                targetH = availW / targetAspect;
+            }
+
+            if (double.IsNaN(viewportHost.Width) || Math.Abs(viewportHost.Width - targetW) > 0.25 ||
+                double.IsNaN(viewportHost.Height) || Math.Abs(viewportHost.Height - targetH) > 0.25)
+            {
+                viewportHost.Width = targetW;
+                viewportHost.Height = targetH;
+            }
         }
 
         private void ViewportHost_SizeChanged(object sender, SizeChangedEventArgs e)

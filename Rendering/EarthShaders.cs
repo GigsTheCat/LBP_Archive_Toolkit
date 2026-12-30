@@ -616,8 +616,10 @@ namespace LbpArchiveToolkit.Rendering
                     float3 iceBase = gAmbientColor.rgb * 0.85 + lerp(gRimColor.rgb * 0.95, gRimColor2.rgb * 1.15, skyBand);
                     float3 fallbackIce = iceBase * (0.12 + 0.30 * rimBand) + sunCol * (0.04 + ridge * 0.25);
                     float3 refracted = lerp(fallbackIce, bgCol, bgAlpha);
-                    color = (prod * (nTerm * nTerm)) + (albedo * refracted) + (lighting * 2.0) + emissive;
-                    color = saturate(color * exposure);
+                    // Match cwlib brdf.cg GLASS line 783: apply tintcol/exposure only to diffuse*cbuf,
+                    // keeping prod*n^2 and lighting*2.0 uncrushed on dark themes.
+                    color = (prod * (nTerm * nTerm)) + (albedo * refracted * exposure) + (lighting * 2.0) + emissive;
+                    color = saturate(color);
                 }
                 else
                 {

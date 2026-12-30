@@ -242,8 +242,14 @@ namespace LbpArchiveToolkit.Utils
                     indexBufferSize < 0 || vertexStreamSize < 0)
                     return null;
 
-                var primitives = new List<StaticMeshPrimitiveInfo>(primCount);
-                for (int i = 0; i < primCount; i++)
+                // cwlib StaticMeshInfo.java:113-114 serializes primitives and nodes with serializer.arraylist(),
+                // each of which has its own leading i32 element count.
+                int arrPrimCount = r.ReadI32();
+                if (arrPrimCount < 0 || arrPrimCount > 4096 || arrPrimCount != primCount)
+                    return null;
+
+                var primitives = new List<StaticMeshPrimitiveInfo>(arrPrimCount);
+                for (int i = 0; i < arrPrimCount; i++)
                 {
                     _ = r.ReadV4(); // min
                     _ = r.ReadV4(); // max
@@ -255,8 +261,12 @@ namespace LbpArchiveToolkit.Utils
                     primitives.Add(new StaticMeshPrimitiveInfo(gmat, vertexStart, indexStart, numIndices, primType));
                 }
 
+                int arrNodeCount = r.ReadI32();
+                if (arrNodeCount < 0 || arrNodeCount > 16384 || arrNodeCount != nodeCount)
+                    return null;
+
                 // Skip StaticMeshTreeNode entries: min(v3=12) + firstChild(2) + nextSibling(2) + max(v3=12) + firstPrim(2) + numPrims(2) = 32 bytes each
-                long skipNodes = (long)nodeCount * 32;
+                long skipNodes = (long)arrNodeCount * 32;
                 if (r.Position + skipNodes + 4 > limit)
                     return null;
                 r.Position += (int)skipNodes;
@@ -272,6 +282,94 @@ namespace LbpArchiveToolkit.Utils
             {
                 return null;
             }
+        }
+
+        internal static string DiagnoseParseFailure(byte[]? raw)
+        {
+            if (raw == null || raw.Length < 12) return $"too-short({raw?.Length ?? 0}B)";
+            string magic = Encoding.ASCII.GetString(raw, 0, 3);
+            byte method = raw[3];
+            if (method != (byte)'b' && method != (byte)'e') return $"bad-method('{magic}{(char)method}')";
+            int pos = 4;
+            int head = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(pos, 4)); pos += 4;
+            int depOff = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(pos, 4)); pos += 4;
+            if (depOff < 0 || depOff > raw.Length) return $"bad-depOff={depOff} len={raw.Length}";
+            if (!TryReadDependencies(raw, raw.Length, depOff, out var deps)) return $"bad-deps at {depOff} len={raw.Length}";
+
+            if (string.Equals(magic, "SMH", StringComparison.Ordinal) && head >= 0x189)
+            {
+                int version = head & 0xFFFF;
+                var r = new LbpBinaryReader(raw, 0) { Position = pos };
+                try
+                {
+                    _ = r.ReadResourceDescriptor(version, ResTypeTexture);
+                    _ = r.ReadResourceDescriptor(version, ResTypeTexture);
+                    _ = r.ReadResourceDescriptor(version, ResTypeTexture);
+                    int primCount = r.ReadI32();
+                    int nodeCount = r.ReadI32();
+                    int idxBytes = r.ReadI32();
+                    int vtxBytes = r.ReadI32();
+                    if (primCount < 0 || primCount > 4096 || nodeCount < 0 || nodeCount > 16384 || idxBytes < 0 || vtxBytes < 0)
+                        return $"smh-bad-counts prim={primCount} node={nodeCount} idx={idxBytes} vtx={vtxBytes} depOff={depOff} deps={deps.Count}";
+                    int arrPrimCount = r.ReadI32();
+                    if (arrPrimCount != primCount)
+                        return $"smh-prim-count-mismatch header={primCount} array={arrPrimCount} depOff={depOff}";
+                    for (int i = 0; i < arrPrimCount; i++)
+                    {
+                        _ = r.ReadV4();
+                        _ = r.ReadV4();
+                        _ = r.ReadResourceDescriptor(version, 7);
+                        _ = r.ReadI32();
+                        _ = r.ReadI32();
+                        _ = r.ReadI32();
+                        _ = r.ReadByte();
+                    }
+                    int arrNodeCount = r.ReadI32();
+                    if (arrNodeCount != nodeCount)
+                        return $"smh-node-count-mismatch header={nodeCount} array={arrNodeCount} depOff={depOff}";
+                    long skipNodes = (long)arrNodeCount * 32;
+                    if (r.Position + skipNodes + 4 > depOff)
+                        return $"smh-node-oob pos={r.Position} skip={skipNodes} depOff={depOff} prim={primCount} node={nodeCount}";
+                    r.Position += (int)skipNodes;
+                    int marker = r.ReadI32();
+                    if (marker != 0x48454C50)
+                    {
+                        int helpOff = -1;
+                        for (int h = 12; h <= depOff - 4; h++)
+                        {
+                            if (raw[h] == 0x48 && raw[h + 1] == 0x45 && raw[h + 2] == 0x4C && raw[h + 3] == 0x50)
+                            {
+                                helpOff = h;
+                                break;
+                            }
+                        }
+                        int afterHdrPos = pos;
+                        return $"smh-bad-marker=0x{marker:X8} pos={r.Position - 4} helpOff={helpOff} diff={helpOff - (r.Position - 4)} depOff={depOff} prim={primCount} node={nodeCount} idx={idxBytes} vtx={vtxBytes} deps={deps.Count} headHex={Convert.ToHexString(raw, afterHdrPos, Math.Min(64, depOff - afterHdrPos))}";
+                    }
+                    pos = r.Position;
+                }
+                catch (Exception ex)
+                {
+                    return $"smh-hdr-ex={ex.GetType().Name}:{ex.Message} pos={r.Position} depOff={depOff}";
+                }
+
+                // Check compressed payload header
+                int p = pos;
+                if (p + 4 > depOff) return $"smh-payload-short pos={pos} depOff={depOff}";
+                ushort flag = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(p, 2));
+                ushort chunks = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(p + 2, 2));
+                long totalDecomp = 0;
+                p += 4;
+                if ((long)chunks * 4 > depOff - p) return $"smh-chunks-oob flag=0x{flag:X} chunks={chunks} pos={pos} depOff={depOff}";
+                for (int i = 0; i < chunks; i++)
+                {
+                    totalDecomp += BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(p + 2, 2));
+                    p += 4;
+                }
+                return $"smh-payload-fail flag=0x{flag:X} chunks={chunks} totalDecomp={totalDecomp} pos={pos} depOff={depOff} max={MaxDecompressedBytes}";
+            }
+
+            return $"unknown-fail magic='{magic}{(char)method}' head=0x{head:X} depOff={depOff} deps={deps.Count}";
         }
 
         private static bool TryReadDependencies(byte[] buf, int len, int tableOffset, out List<LbpResourceRef> deps)

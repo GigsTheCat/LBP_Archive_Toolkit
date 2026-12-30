@@ -185,11 +185,38 @@ public sealed class EarthD3D11ShaderTests
         };
 
         var resolved = EarthGeometryHelper.ResolveSlotPositions(slots, EarthProjectionMode.SphericalUInt16, globeRadius: 1.65);
-        Assert.Equal(0.195, resolved[0].HalfWidth, 4);
-        Assert.Equal(0.195 * 0.85, resolved[1].HalfWidth, 4);
-        Assert.Equal(0.195 * 1.28, resolved[2].HalfWidth, 4);
+        Assert.Equal(0.165, resolved[0].HalfWidth, 4);
+        Assert.Equal(0.165 * 0.85, resolved[1].HalfWidth, 4);
+        Assert.Equal(0.165 * 1.28, resolved[2].HalfWidth, 4);
         Assert.True(resolved[1].HalfWidth < resolved[0].HalfWidth);
         Assert.True(resolved[2].HalfWidth > resolved[0].HalfWidth);
+    }
+
+    [Fact]
+    public void BuildPleatedRosette_BuildsFlatShadedCollarTailsAndInnerRimBehindIcon()
+    {
+        var center = new System.Windows.Media.Media3D.Point3D(0, 0, 1.71);
+        var normal = new System.Windows.Media.Media3D.Vector3D(0, 0, 1);
+        var right = new System.Windows.Media.Media3D.Vector3D(1, 0, 0);
+        var up = new System.Windows.Media.Media3D.Vector3D(0, 1, 0);
+        const double badgeRadius = 0.165;
+        const int pleats = 26;
+
+        var (ribbon, rim) = EarthGeometryHelper.BuildPleatedRosette(center, normal, right, up, badgeRadius, pleats);
+
+        // 52 front pleat quads + 52 outer skirt quads + 2 tails (4 tris each)
+        Assert.Equal((pleats * 2 * 2 * 4) + (2 * 4 * 3), ribbon.Positions.Count);
+        Assert.Equal(ribbon.Positions.Count, ribbon.Normals.Count);
+        Assert.True(ribbon.TriangleIndices.Count > 0);
+        Assert.True(rim.Positions.Count > 0);
+        Assert.Equal(rim.Positions.Count, rim.Normals.Count);
+
+        double maxRibbonZ = ribbon.Positions.Max(p => p.Z);
+        double minRibbonY = ribbon.Positions.Min(p => p.Y);
+        double maxRimZ = rim.Positions.Max(p => p.Z);
+        Assert.True(maxRibbonZ < center.Z, $"Ribbon front ({maxRibbonZ}) should stay behind badge icon ({center.Z}).");
+        Assert.True(maxRimZ < center.Z, $"Inner rim ({maxRimZ}) should stay behind badge icon ({center.Z}).");
+        Assert.True(minRibbonY < -badgeRadius * 2.0, "Swallowtail ribbon tails should extend cleanly below the pleated collar.");
     }
 
     [Fact]
@@ -1558,6 +1585,8 @@ public sealed class EarthD3D11ShaderTests
         Assert.Contains("albedo * refracted", EarthShaders.MainHlsl);
         Assert.Contains("iceBase * (0.12 + 0.30 * rimBand) + sunCol * (0.04 + ridge * 0.25)", EarthShaders.MainHlsl);
         Assert.DoesNotContain("ridge * 1.35", EarthShaders.MainHlsl);
+        Assert.Contains("color = (prod * (nTerm * nTerm)) + (albedo * refracted * exposure) + (lighting * 2.0) + emissive;", EarthShaders.MainHlsl);
+        Assert.DoesNotContain("color = saturate(color * exposure);", EarthShaders.MainHlsl);
     }
 
     [Fact]
@@ -2379,18 +2408,20 @@ public sealed class EarthD3D11ShaderTests
     [Fact]
     public void EarthD3D11Renderer_FogParams_MatchBrdfCgScalingAndStrength()
     {
-        // Dense close fog (e.g. FogNear = 0, FogFar = 4000) reaches the planet at full strength (1.0).
+        // Dense close fog (e.g. FogNear = 0, FogFar = 4000) reaches the planet at full strength (1.0),
+        // scaled by GlobeRadius / RSX Earth radius (1.65 / 3276.7).
+        float expectedScale = 1.65f / EarthD3D11Renderer.LbpEarthWorldRadius;
         var closeFog = EarthD3D11Renderer.ComputePlanetFogParams(0f, 4000f, 1.65f);
         Assert.True(closeFog.HasFogRange);
         Assert.Equal(0f, closeFog.FogNear, 4);
-        Assert.Equal(4.0f, closeFog.FogFar, 4);
+        Assert.Equal(4000f * expectedScale, closeFog.FogFar, 4);
         Assert.Equal(1.0f, closeFog.FogStrength, 4);
 
-        // JimmyJ75-style fog (5593..38866) starts just beyond default camera distance 5.4.
+        // JimmyJ75-style fog (5593..38866) starts just in front of the Earth at RSX camera distance 4.73.
         var jimmy = EarthD3D11Renderer.ComputePlanetFogParams(5593f, 38866f, 1.65f);
         Assert.True(jimmy.HasFogRange);
-        Assert.Equal(5.593f, jimmy.FogNear, 3);
-        Assert.Equal(38.866f, jimmy.FogFar, 3);
+        Assert.Equal(5593f * expectedScale, jimmy.FogNear, 3);
+        Assert.Equal(38866f * expectedScale, jimmy.FogFar, 3);
         Assert.Equal(1.0f, jimmy.FogStrength, 4);
 
         // Degenerate raw range (FogFar <= FogNear) disables fog instead of comparing raw Far to scaled Near.
@@ -2462,6 +2493,31 @@ public sealed class EarthD3D11ShaderTests
         Assert.Equal(-1, mat.OpacityTextureSlot);
         Assert.True(mat.OpacityConstant.HasValue);
         Assert.Equal(0.5f, mat.OpacityConstant!.Value, 3);
+    }
+
+    [Fact]
+    public void GlassMode1WithOpacityConstant_IsTreatedAsSolidGlassPerBrdfCg()
+    {
+        // Mirrors ima_taka icicles: layer=0xC0 (GLASS), mode=1 (alpha blend), OPACITY=COLOR(0.10), no opTex.
+        var icicles = new LbpMaterialData
+        {
+            AlphaLayer = 0xC0,
+            AlphaMode = 1,
+            HasOpacityPort = true,
+            OpacityConstant = 0.10f
+        };
+        Assert.True(EarthD3D11Renderer.IsSolidGlassMaterial(icicles, hasOpacityTex: false, isAdditive: false));
+        Assert.False(EarthD3D11Renderer.IsSolidGlassMaterial(icicles, hasOpacityTex: true, isAdditive: false));
+
+        // Contrast with vic_lab_wall_lamp_glassy.gmat (layer=0x80, mode=4, OPACITY=COLOR(0.50)).
+        var lampGlass = new LbpMaterialData
+        {
+            AlphaLayer = 0x80,
+            AlphaMode = 4,
+            HasOpacityPort = true,
+            OpacityConstant = 0.50f
+        };
+        Assert.False(EarthD3D11Renderer.IsSolidGlassMaterial(lampGlass, hasOpacityTex: false, isAdditive: false));
     }
 
     [Fact]
@@ -2844,5 +2900,109 @@ public sealed class EarthD3D11ShaderTests
         Assert.True(anim.EvaluateSkinMatrices(bones, actual, 0.02, preSkin, preInv, scratchG, scratchC));
         Assert.Equal(expected[0], actual[0]);
         Assert.Equal(expected[1], actual[1]);
+    }
+
+    [Fact]
+    public void EarthSoftbodySolver_RespectsNoWindAndReactsToEarthMotionInertia()
+    {
+        var noWindRef = new LbpResourceRef(0x00019bc2u, "", 14);
+        var defaultRef = new LbpResourceRef(0x00000d84u, "", 14);
+        Assert.Equal(0f, EarthSoftbodySolver.ResolveAmbientBreezeScale(noWindRef));
+        Assert.Equal(0f, EarthSoftbodySolver.ResolveAmbientBreezeScale(new LbpResourceRef(0x00020dc5u, "", 14)));
+        Assert.Equal(1f, EarthSoftbodySolver.ResolveAmbientBreezeScale(defaultRef));
+        Assert.Equal(1f, EarthSoftbodySolver.ResolveAmbientBreezeScale(null));
+
+        // Vertical hanging chain aligned straight down world -Y so gravity bias is zero.
+        var rest = new[]
+        {
+            new System.Windows.Media.Media3D.Point3D(0, 0, 0),
+            new System.Windows.Media.Media3D.Point3D(0, -100, 0)
+        };
+        var springs = new[] { new LbpSoftbodySpring(0, 1, 100f) };
+        var mass = new[] { 0f, 1f };
+
+        var noWindSolver = new EarthSoftbodySolver(new LbpSoftbodyData(rest, springs, mass, noWindRef));
+        var scaledWorld = System.Numerics.Matrix4x4.CreateScale(0.001f);
+
+        Assert.False(noWindSolver.Step(0.0, scaledWorld));
+        for (int i = 1; i <= 10; i++)
+            Assert.True(noWindSolver.Step(i * 0.016, scaledWorld));
+
+        // Without motion or wind, the free tip stays stationary.
+        Assert.InRange(noWindSolver.Positions[1].X, -1e-4f, 1e-4f);
+        Assert.InRange(noWindSolver.Positions[1].Z, -1e-4f, 1e-4f);
+
+        // With Earth-motion inertia kick, the free tip deflects smoothly without exploding.
+        var kick = new System.Numerics.Vector3(2.0f, 0f, 0f);
+        for (int i = 11; i <= 30; i++)
+            Assert.True(noWindSolver.Step(i * 0.016, scaledWorld, kick));
+
+        float deflectedX = MathF.Abs(noWindSolver.Positions[1].X);
+        Assert.True(deflectedX > 1.0f && deflectedX < 60.0f, $"Unexpected tip deflection X={deflectedX}");
+    }
+
+    [Fact]
+    public void LbpSoftPhysSettings_TryParse_ParsesRealSsptSamples()
+    {
+        byte[] curtain = System.Text.Encoding.UTF8.GetBytes(
+            "SSPt\nDamping\t0,0,0\nCollideDamping\t0,0,0\nForce\t0,0,3\nWind\t0,1,5\nWindStrength\t25\nWindScale\t0,0,1\nWindFrequency\t1\nBoundingBoxMultiplier\t1\nSpringIterations\t10\n");
+        var c = LbpSoftPhysSettings.TryParse(curtain);
+        Assert.NotNull(c);
+        Assert.Equal(25f, c!.WindStrength);
+        Assert.Equal(new System.Numerics.Vector3(0, 1, 5), c.Wind);
+        Assert.Equal(new System.Numerics.Vector3(0, 0, 3), c.Force);
+        Assert.True(c.HasWind);
+        Assert.True(EarthSoftbodySolver.ResolveAmbientBreezeScale(null, c) > 0.5f);
+
+        byte[] dice = System.Text.Encoding.UTF8.GetBytes(
+            "SSPt\nDamping\t0,0,0\nCollideDamping\t0.239316,0,0\nForce\t0,-15.441,0\nWind\t0,0.136752,0\nWindStrength\t0\nWindScale\t1,1,1\nWindFrequency\t1\nSpringIterations\t10\n");
+        var d = LbpSoftPhysSettings.TryParse(dice);
+        Assert.NotNull(d);
+        Assert.Equal(0f, d!.WindStrength);
+        Assert.Equal(-15.441f, d.Force.Y, 3);
+        Assert.True(EarthSoftbodySolver.ResolveAmbientBreezeScale(null, d) > 0f);
+
+        byte[] still = System.Text.Encoding.UTF8.GetBytes("SSPt\nDamping\t2,2,2\nWind\t0,0,0\nWindStrength\t0\n");
+        var s = LbpSoftPhysSettings.TryParse(still);
+        Assert.NotNull(s);
+        Assert.Equal(0f, EarthSoftbodySolver.ResolveAmbientBreezeScale(null, s));
+    }
+
+    [Fact]
+    public void EarthSoftbodySolver_SpringOnlyMesh_StaysStillWhenIdleAndBendsPerVertexOnMotion()
+    {
+        var rest = new[]
+        {
+            new System.Windows.Media.Media3D.Point3D(0, 0, 0),
+            new System.Windows.Media.Media3D.Point3D(0, -50, 0),
+            new System.Windows.Media.Media3D.Point3D(0, -100, 0)
+        };
+        var springs = new[]
+        {
+            new LbpSoftbodySpring(0, 1, 50f),
+            new LbpSoftbodySpring(1, 2, 50f)
+        };
+        // posStream-derived mass: root pinned (0), mid half-flex (0.5), tip free (1.0)
+        var mass = new[] { 0f, 0.5f, 1f };
+
+        Assert.Equal(0f, EarthSoftbodySolver.ResolveAmbientBreezeScale(null, null, hasClusters: false));
+        var solver = new EarthSoftbodySolver(new LbpSoftbodyData(rest, springs, mass, HasClusters: false));
+        var world = System.Numerics.Matrix4x4.CreateScale(0.001f);
+
+        Assert.False(solver.Step(0.0, world));
+        for (int i = 1; i <= 15; i++)
+            Assert.True(solver.Step(i * 0.016, world));
+
+        Assert.InRange(solver.Positions[1].X, -1e-4f, 1e-4f);
+        Assert.InRange(solver.Positions[2].X, -1e-4f, 1e-4f);
+
+        var kick = new System.Numerics.Vector3(2.0f, 0f, 0f);
+        for (int i = 16; i <= 35; i++)
+            Assert.True(solver.Step(i * 0.016, world, kick));
+
+        Assert.Equal(0f, solver.BendWeights[0]);
+        Assert.Equal(0.5f, solver.BendWeights[1]);
+        Assert.Equal(1.0f, solver.BendWeights[2]);
+        Assert.True(MathF.Abs(solver.Positions[2].X) > MathF.Abs(solver.Positions[1].X));
     }
 }

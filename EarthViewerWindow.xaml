@@ -182,22 +182,24 @@
             </ContentControl>
 
             <!-- Center Column: 3D Earth Viewport -->
-            <Border x:Name="viewportBorder" Grid.Column="2" CornerRadius="14" ClipToBounds="True" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2"
-                    MouseLeftButtonDown="Viewport_MouseLeftButtonDown"
-                    MouseLeftButtonUp="Viewport_MouseLeftButtonUp"
-                    MouseMove="Viewport_MouseMove"
-                    MouseWheel="Viewport_MouseWheel"
-                    MouseLeave="Viewport_MouseLeave"
-                    Cursor="Hand">
-                <Border.Background>
-                    <RadialGradientBrush x:Name="viewportBgBrush" Center="0.5,0.45" RadiusX="0.78" RadiusY="0.78">
-                        <GradientStop x:Name="bgStopInner" Color="#19233D" Offset="0.0"/>
-                        <GradientStop x:Name="bgStopMid" Color="#0D1224" Offset="0.58"/>
-                        <GradientStop x:Name="bgStopOuter" Color="#060811" Offset="1.0"/>
-                    </RadialGradientBrush>
-                </Border.Background>
-
-                <Grid x:Name="viewportHost" SizeChanged="ViewportHost_SizeChanged">
+            <Border x:Name="viewportBorder" Grid.Column="2" CornerRadius="14" ClipToBounds="True"
+                    BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="2" Background="#060811">
+                <Grid x:Name="viewportContainer" Background="#060811" SizeChanged="ViewportContainer_SizeChanged">
+                    <Grid x:Name="viewportHost" HorizontalAlignment="Center" VerticalAlignment="Center" ClipToBounds="True"
+                          SizeChanged="ViewportHost_SizeChanged"
+                          MouseLeftButtonDown="Viewport_MouseLeftButtonDown"
+                          MouseLeftButtonUp="Viewport_MouseLeftButtonUp"
+                          MouseMove="Viewport_MouseMove"
+                          MouseWheel="Viewport_MouseWheel"
+                          MouseLeave="Viewport_MouseLeave"
+                          Cursor="Hand">
+                        <Grid.Background>
+                            <RadialGradientBrush x:Name="viewportBgBrush" Center="0.5,0.45" RadiusX="0.78" RadiusY="0.78">
+                                <GradientStop x:Name="bgStopInner" Color="#19233D" Offset="0.0"/>
+                                <GradientStop x:Name="bgStopMid" Color="#0D1224" Offset="0.58"/>
+                                <GradientStop x:Name="bgStopOuter" Color="#060811" Offset="1.0"/>
+                            </RadialGradientBrush>
+                        </Grid.Background>
                     <!-- Procedural Starfield -->
                     <Canvas x:Name="starfieldCanvas" IsHitTestVisible="False"/>
 
@@ -220,7 +222,8 @@
                     <!-- Native WPF 3D Viewport (runtime fallback if D3D11/D3D9Ex interop is unavailable) -->
                     <Viewport3D x:Name="earthViewport" ClipToBounds="True">
                         <Viewport3D.Camera>
-                            <PerspectiveCamera x:Name="earthCamera" FieldOfView="42" NearPlaneDistance="0.1" FarPlaneDistance="200"/>
+                            <!-- hFOV 88.326° at 16:9 matches exact RSX Earth View vFOV = 1.0 rad (57.2958°). -->
+                            <PerspectiveCamera x:Name="earthCamera" FieldOfView="88.326" NearPlaneDistance="0.1" FarPlaneDistance="200"/>
                         </Viewport3D.Camera>
 
                         <ModelVisual3D x:Name="lightsVisual">
@@ -289,6 +292,7 @@
                             </Style>
                         </TextBlock.Style>
                     </TextBlock>
+                    </Grid>
                 </Grid>
             </Border>
 

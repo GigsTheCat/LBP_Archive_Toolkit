@@ -29,6 +29,10 @@ namespace LbpArchiveToolkit.Utils
         public const uint MoonMeshGuid = 15982;
         public const uint MoonShadowMeshGuid = 145741;
 
+        private static readonly ConcurrentDictionary<string, byte> _loggedSoftPhysRefs = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, byte> _loggedSoftbodyMeshes = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, LbpSoftPhysSettings?> _softPhysCache = new(StringComparer.OrdinalIgnoreCase);
+
         public sealed record AnimatedMaterialBinding(
             ImageBrush? DiffuseBrush,
             SolidColorBrush? EmissiveBrush,
@@ -550,7 +554,98 @@ namespace LbpArchiveToolkit.Utils
             }
 
             if (loadedPrimitives.Count == 0) return null;
-            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds, SoftbodyData: meshData.SoftbodyData, RawMeshData: keepRawForAnim ? rawMeshData : null);
+            var softbodyData = meshData.SoftbodyData;
+            if (softbodyData?.SoftPhysSettingsRef is { } sphRef)
+            {
+                var sph = await FetchSoftPhysSettingsAsync(meshRefHex, sphRef, client, preferredGame, token).ConfigureAwait(false);
+                if (sph != null)
+                    softbodyData = softbodyData with { Settings = sph };
+            }
+            if (softbodyData != null && !softbodyData.HasActiveSimulation && _loggedSoftbodyMeshes.TryAdd(meshRefHex, 0))
+            {
+                LogManager.LogInfo(
+                    $"SoftbodyInactive({meshRefHex})",
+                    $"springs={softbodyData.Springs.Length} mass={softbodyData.Mass.Length}/{meshData.NumVerts} sph={softbodyData.SoftPhysSettingsRef?.DisplayKey ?? "none"} diag=({meshData.SoftbodyDiag ?? "none"})");
+            }
+            else if (IsSoftbodySuspectMesh(meshRefHex) && _loggedSoftbodyMeshes.TryAdd(meshRefHex, 0))
+            {
+                LogManager.LogInfo(
+                    $"SoftbodyDiag({meshRefHex})",
+                    $"bones={meshData.Bones.Length} nv={meshData.NumVerts} active={softbodyData?.HasActiveSimulation == true} clusters={softbodyData?.HasClusters} sph={softbodyData?.SoftPhysSettingsRef?.DisplayKey ?? "none"} diag=({meshData.SoftbodyDiag ?? "none"})");
+            }
+            return new LoadedLbpMeshAsset(loadedPrimitives, meshData.BoundsCenter, meshData.BoundsRadius, meshData.Bones, boneLocalPoses, meshData.DecalUvBounds, SoftbodyData: softbodyData, RawMeshData: keepRawForAnim ? rawMeshData : null);
+        }
+
+        private static bool IsSoftbodySuspectMesh(string meshRefHex)
+        {
+            string k = meshRefHex.TrimStart('0').ToLowerInvariant();
+            return k is "2222" or "140ed" or "321eb" or "2795" or "14ea5" or "5bbe6" or "2a7ed" or "2a8ba";
+        }
+
+        private static async Task<LbpSoftPhysSettings?> FetchSoftPhysSettingsAsync(
+            string meshRefHex,
+            LbpResourceRef sphRef,
+            HttpClient client,
+            int preferredGame,
+            CancellationToken token)
+        {
+            string key = sphRef.DisplayKey;
+            if (_softPhysCache.TryGetValue(key, out var cached))
+                return cached;
+
+            LbpSoftPhysSettings? parsed = null;
+            try
+            {
+                byte[]? bytes = await AssetDownloader.FetchResourceBytesAsync(
+                    key, client, preferredGame, maxBytes: 512 * 1024, token).ConfigureAwait(false);
+                if (bytes != null && bytes.Length > 0)
+                {
+                    parsed = LbpSoftPhysSettings.TryParse(bytes);
+                }
+
+                if (_loggedSoftPhysRefs.TryAdd(key, 0))
+                {
+                    if (bytes == null || bytes.Length == 0)
+                    {
+                        LogManager.LogInfo($"SoftPhys({meshRefHex} -> {key})", "Fetch returned null/empty.");
+                    }
+                    else if (parsed != null)
+                    {
+                        LogManager.LogInfo(
+                            $"SoftPhys({meshRefHex} -> {key})",
+                            $"SSPt Wind=({parsed.Wind.X:G3},{parsed.Wind.Y:G3},{parsed.Wind.Z:G3}) WindStr={parsed.WindStrength:G3} WindFreq={parsed.WindFrequency:G3} Force=({parsed.Force.X:G3},{parsed.Force.Y:G3},{parsed.Force.Z:G3}) Damp=({parsed.Damping.X:G3},{parsed.Damping.Y:G3},{parsed.Damping.Z:G3})");
+                    }
+                    else
+                    {
+                        int headLen = Math.Min(16, bytes.Length);
+                        string headHex = Convert.ToHexString(bytes, 0, headLen);
+                        string headAscii = new string(Array.ConvertAll(bytes[..headLen], b => b is >= 32 and <= 126 ? (char)b : '.'));
+                        LogManager.LogInfo(
+                            $"SoftPhys({meshRefHex} -> {key})",
+                            $"Unparsed {bytes.Length}B head=0x{headHex} ('{headAscii}') preview='{FormatPrintablePreview(bytes, 140)}'");
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                LogManager.Log($"SoftPhys({meshRefHex} -> {key})", ex);
+            }
+
+            _softPhysCache[key] = parsed;
+            return parsed;
+        }
+
+        private static string FormatPrintablePreview(byte[] data, int maxLen)
+        {
+            int n = Math.Min(maxLen, data.Length);
+            var chars = new char[n];
+            for (int i = 0; i < n; i++)
+            {
+                byte b = data[i];
+                chars[i] = b is >= 32 and <= 126 ? (char)b : b is (byte)'\r' or (byte)'\n' or (byte)'\t' ? ' ' : '.';
+            }
+            return new string(chars);
         }
 
         /// <summary>

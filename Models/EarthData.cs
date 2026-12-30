@@ -27,6 +27,8 @@ namespace LbpArchiveToolkit.Models
         public ushort LocationY { get; init; }
         public bool HasLocation { get; init; }
         public bool IsAdventurePlanet { get; init; }
+        public int LevelType { get; init; }
+        public bool IsVersus => LevelType == 6; // cwlib LevelType.VERSUS = 6
         public uint BackgroundGuid { get; init; }
         public int GameVersion { get; init; }
 
@@ -72,8 +74,9 @@ namespace LbpArchiveToolkit.Models
         {
             get
             {
-                var parts = new List<string>(5);
+                var parts = new List<string>(6);
                 if (IsAdventurePlanet) parts.Add("Adventure");
+                if (IsVersus) parts.Add("Versus");
                 if (Level.IsMmPick) parts.Add("MM Pick");
                 if (Level.IsSubLevel) parts.Add("Sub-level");
                 if (Level.IsLocked) parts.Add("Locked");

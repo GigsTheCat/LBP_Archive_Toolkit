@@ -1378,7 +1378,7 @@ namespace LbpArchiveToolkit.Utils
                     (buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]);
 
             static bool IsUnitFloat(float v, float max = 1.01f) =>
-                float.IsFinite(v) && v >= -0.001f && v <= max;
+                float.IsFinite(v) && (v == 0f || (v >= 1e-4f && v <= max));
 
             // Anchor on CameraSettings' leading 4x 1.0f floats (0x3F800000) immediately following
             // targetGlobalSettings (20B), fromGlobalSettings (20B), blendFactor (4B),
